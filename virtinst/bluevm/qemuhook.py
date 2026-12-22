@@ -16,8 +16,9 @@ Only VMs with blueVM's metadata are its business. At "prepare" it refuses
 a VM that would take a device the host needs (guard_domain()), then adds
 the huge pages that the VM lacks to the kernel's pool; at "release" it
 gives exactly those pages back. A ledger file in /run/bluevm/hugepages
-records them, written before each change of the pool, so an interruption
-at any point can be finished later and no page is given back twice.
+records them, written before each change of the pool: after an
+interruption at any point the next operation, of whichever VM, finishes
+it, and no page is given back twice.
 
 Everything else ends with exit status 0 and without output: a hook that
 fails stops the start of a VM, or kills a running one at "reconnect", and
@@ -96,6 +97,9 @@ MESSAGES = {
     "unsupported-memory": (
         "VM '{name}' uses {feature}, which blueVM does not support: a blueVM VM has a fixed "
         "memory size and one huge page size for all of it."
+    ),
+    "no-huge-pages": (
+        "VM '{name}' needs huge pages, but the kernel that runs now does not support them."
     ),
     "page-size-unsupported": (
         "this host has no huge pages of {size} KiB; it has the sizes {sizes} (KiB)."
@@ -555,6 +559,14 @@ class PoolIO:
 #####################################
 
 
+def _split_lines(text):
+    """
+    The lines of a file from the kernel. It escapes line feeds in a path, but
+    not the other characters that splitlines() takes for the end of a line.
+    """
+    return [line for line in (text or "").split("\n") if line]
+
+
 def _parse_int(text, base=10):
     """``text`` as a number, or None"""
     try:
@@ -595,7 +607,7 @@ class Pool:
 def parse_meminfo(text):
     """{name: number} of /proc/meminfo; sizes are in KiB"""
     values = {}
-    for line in (text or "").splitlines():
+    for line in _split_lines(text):
         match = re.match(r"^(\S+):\s+([0-9]+)(?:\s+kB)?$", line.strip())
         if match:
             values[match.group(1)] = int(match.group(2))
@@ -653,7 +665,7 @@ def hugetlbfs_mounts(reader):
     the size is None when the mount does not name one (the default size)
     """
     mounts = []
-    for line in (reader.read_text("/proc/mounts") or "").splitlines():
+    for line in _split_lines(reader.read_text("/proc/mounts")):
         fields = line.split(" ")
         if len(fields) < 4 or fields[2] != "hugetlbfs":
             continue
@@ -877,6 +889,8 @@ def parse_domain(data):
         _parse_filesystem(domain, filesystem)
     for device in root.findall("devices/input"):
         _parse_input(domain, device)
+    for tpm in root.findall("devices/tpm"):
+        _parse_tpm(domain, tpm)
     for model in root.findall("devices/video/model"):
         for name in ("vram", "ram", "vgamem", "vram64"):
             domain.video_kib += _size(model.get(name, "0"), name)
@@ -1046,6 +1060,15 @@ def _parse_input(domain, device):
         domain.unchecked.append(("input device %s" % path, "input"))
 
 
+def _parse_tpm(domain, tpm):
+    """The TPM of the host, unless libvirt emulates one"""
+    backend = tpm.find("backend[@type='passthrough']")
+    if backend is not None:
+        device = backend.find("device")
+        path = None if device is None else device.get("path")
+        domain.unchecked.append(("TPM device %s" % (path or "/dev/tpm0"), "tpm"))
+
+
 ######################
 # The host inventory #
 ######################
@@ -1142,7 +1165,7 @@ def _add_mounts(inventory, reader):
     if text is None:
         inventory.errors.append("cannot read /proc/self/mountinfo")
         return
-    for line in text.splitlines():
+    for line in _split_lines(text):
         fields = line.split(" ")
         try:
             # Optional fields come before the "-"
@@ -1177,8 +1200,8 @@ def _add_swaps(inventory, reader):
     if text is None:
         inventory.errors.append("cannot read /proc/swaps")
         return
-    for line in text.splitlines()[1:]:
-        fields = line.split()
+    for line in _split_lines(text)[1:]:
+        fields = re.split(r"[ \t]+", line)
         # A swap file is on a mounted file system
         if len(fields) > 1 and fields[1] == "partition":
             name = _name_of_path(reader, _unescape(fields[0]))
@@ -1496,7 +1519,10 @@ def guard_domain(domain, inventory, functions, sources):
     errors += [_guard_block(text, inventory, sources.get(key)) for text, key in checked]
     for path, readonly in domain.dir_sources:
         if not readonly and _is_boot_path(path):
-            what = "a writable share lets the VM change what the host boots from"
+            what = (
+                "a writable share lets the VM change what the host boots from; share it "
+                "read-only, or share another directory"
+            )
             errors.append(HookError("host-storage", source=path, what=what))
     for hostdev in domain.usb_hostdevs:
         source = _usb_text(*hostdev)
@@ -1523,6 +1549,9 @@ _STATES = {
     "vm": ("allocating", "starting", "running", "releasing"),
     "manual": ("allocating", "allocated", "releasing"),
 }
+# Saved before the pool changes and replaced or deleted before the lock is let
+# go: whoever takes it and finds one knows that an operation did not get there
+_UNFINISHED = ("allocating", "releasing")
 _MANUAL_KEY_RE = re.compile(r"^manual-[1-9][0-9]*$")
 
 
@@ -1916,8 +1945,8 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
 def _shrink_back(entry, io, ledger):
     """
     Give back what a failed _grow_pool() got. The ledger goes only when the
-    pool is back: else it stays "allocating", and the release that libvirt
-    runs after a failed prepare tries again.
+    pool is back: else it stays "allocating", and the next operation tries
+    again, most likely the release that libvirt runs after a failed prepare.
     """
     size, before = entry["page_kib"], entry["persistent_before"]
     reason = "the kernel kept them"
@@ -1937,7 +1966,8 @@ def _release_entry(entry, io, ledger, lines):
     how many. The "releasing" state is written before the pool is lowered,
     so a run that finds it can tell whether that happened. The pages of
     other ledgers stay, also when somebody changed the pool by hand. After
-    HookError "pool-write-failed" the ledger is still there.
+    HookError "pool-write-failed" the ledger is still there, and the next
+    release tries again.
     """
     key, size = entry_key(entry), entry["page_kib"]
     persistent = io.read_pool(size).persistent
@@ -1963,12 +1993,49 @@ def _release_entry(entry, io, ledger, lines):
     try:
         io.set_persistent(size, target)
     except OSError as e:
+        # Nothing changed. "releasing" is right only until somebody else
+        # changes the pool, so go back to a state that stays right.
+        state = "running" if entry["kind"] == "vm" else "allocated"
+        ledger.save(dict(entry, state=state, added=persistent - target))
         raise HookError("pool-write-failed", size=size, error=str(e)) from e
     pool = io.read_pool(size)
     if pool.nr > target:
         lines.info("%d pages are still in use; the kernel frees them later" % (pool.nr - target))
     ledger.delete(key)
     return persistent - target
+
+
+def _finish_interrupted(io, ledger, lines, own=None):
+    """
+    What everything that changes a pool does first, under the lock: undo the
+    operations that did not get to their end, but leave that of the key
+    ``own`` to the caller. Returns {key: the pages given back, or the
+    exception}.
+
+    Anybody may do it: an operation keeps the lock until it is over, so this
+    one is. And it cannot wait: the numbers in its ledger fit the pool as it
+    left it, and after one more change nobody can tell which pages are whose.
+    A failure is only logged; it is no reason to refuse the start of a VM.
+    """
+    _note_problems(ledger, lines)
+    results = {}
+    for item in ledger.files():
+        key, entry = item.key, item.entry
+        if item.status != "valid" or entry["state"] not in _UNFINISHED or key == own:
+            continue
+        try:
+            results[key] = _release_entry(entry, io, ledger, lines)
+        except Exception as e:
+            results[key] = e
+            error = e if isinstance(e, HookError) else "%s: %s" % (type(e).__name__, e)
+            what = "cannot finish an interrupted operation of %s: %s" % (key, error)
+            lines.error(printable(what))
+        else:
+            lines.info(
+                "finished an interrupted operation of %s; gave back %d huge pages of %d KiB"
+                % (key, results[key], entry["page_kib"])
+            )
+    return results
 
 
 def _capacity_error(domain, code, numbers, needed, size, mem):
@@ -1991,9 +2058,11 @@ def prepare_pages(domain, io, ledger, log):
     default = io.default_page_kib()
     size = domain.page_kib or default
     sizes = io.page_sizes()
+    if size is None or not sizes:
+        raise HookError("no-huge-pages", name=domain.name)
     if size not in sizes:
-        text = ", ".join(str(item) for item in sizes) or "none"
-        raise HookError("page-size-unsupported", size=size or 0, sizes=text)
+        text = ", ".join(str(item) for item in sizes)
+        raise HookError("page-size-unsupported", size=size, sizes=text)
     if size != default and not io.hugetlbfs_mounted(size):
         raise HookError("no-hugetlbfs-mount", size=size)
     needed = pages_needed(domain.memory_kib, size)
@@ -2018,7 +2087,7 @@ def prepare_pages(domain, io, ledger, log):
     lines = _Lines()
     try:
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
-            _note_problems(ledger, lines)
+            _finish_interrupted(io, ledger, lines, own=domain.uuid)
             old = ledger.load(domain.uuid)
             if old is not None:
                 freed = _release_entry(old, io, ledger, lines)
@@ -2071,7 +2140,6 @@ def mark_started(uuid, ledger, log):
 
 def _release_locked(key, io, ledger, lines):
     """_release_entry() for the ledger of ``key``, if it has one"""
-    _note_problems(ledger, lines)
     entry = ledger.load(key)
     if entry is None:
         return {"freed": 0}
@@ -2092,6 +2160,7 @@ def release_pages(key, io, ledger, log):
             lines.info("no huge pages to give back")
             return {"freed": 0}
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
+            _finish_interrupted(io, ledger, lines, own=key)
             return _release_locked(key, io, ledger, lines)
     finally:
         lines.flush(log)
@@ -2114,7 +2183,7 @@ def alloc_manual(io, ledger, page_kib, pages, log):
     lines = _Lines()
     try:
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
-            _note_problems(ledger, lines)
+            _finish_interrupted(io, ledger, lines, own=key)
             old = ledger.load(key)
             if old is not None:
                 raise HookError("manual-exists", pages=old["added"], size=page_kib)
@@ -2135,12 +2204,15 @@ def free_manual(io, ledger, page_kib, log):
     "vm-starting" while a VM starts that may count on them; checked under
     the lock, because it can start after the caller looked.
     """
+    key = manual_key(page_kib)
     lines = _Lines()
     try:
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
+            # Before the check: a VM whose "prepare" died does not start
+            _finish_interrupted(io, ledger, lines, own=key)
             if ledger.pending_need(page_kib):
                 raise HookError("vm-starting", size=page_kib)
-            return _release_locked(manual_key(page_kib), io, ledger, lines)
+            return _release_locked(key, io, ledger, lines)
     finally:
         lines.flush(log)
 
@@ -2151,19 +2223,24 @@ def release_stale(io, ledger, candidates, log):
     longer run. ``candidates`` are the "vm" entries that the caller read
     before it asked libvirt, without those of running VMs. Under the lock an
     entry that is not the same any more is left alone, and so is one of a VM
-    that may still be starting. Returns a dict for each candidate: ``key``,
+    that may still be starting. Interrupted operations are finished whatever
+    their age, candidates or not. Returns a dict for each candidate: ``key``,
     ``freed`` and ``kept`` ("changed", "starting" or None).
     """
     results = []
     lines = _Lines()
     try:
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
-            _note_problems(ledger, lines)
+            finished = _finish_interrupted(io, ledger, lines)
             for candidate in candidates:
                 key = entry_key(candidate)
                 result = {"key": key, "freed": 0, "kept": None}
                 results.append(result)
-                if candidate["kind"] != "vm" or ledger.load(key) != candidate:
+                if isinstance(finished.get(key), Exception):
+                    raise finished[key]
+                if key in finished:
+                    result["freed"] = finished[key]
+                elif candidate["kind"] != "vm" or ledger.load(key) != candidate:
                     result["kept"] = "changed"
                 elif ledger.is_starting(candidate):
                     result["kept"] = "starting"

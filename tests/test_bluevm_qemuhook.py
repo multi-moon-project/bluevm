@@ -12,6 +12,7 @@ test-driver connection.
 """
 
 import ast
+import contextlib
 import errno
 import fcntl
 import functools
@@ -51,9 +52,10 @@ GIB_PAGE = 1048576
 DEFAULT_PAGES = 12288
 INSTALL_PAGES = 8192
 
-# The VM of the golden profiles, and another one
+# The VM of the golden profiles, and two others
 UUID = "00000000-1111-2222-3333-444444444444"
 OTHER = "00000000-1111-2222-3333-555555555555"
+THIRD = "00000000-1111-2222-3333-666666666666"
 MANUAL = "manual-2048"
 
 RTX = fakes.SysfsBuilder.RTX
@@ -173,6 +175,13 @@ def _reference(builder):
     builder.reference_host(fresh=False)
     for bdf in (RTX, RTX_AUDIO):
         builder.bind(bdf, "vfio-pci", "vfio_pci")
+
+
+def _only_pages(builder):
+    """A host with 128 GiB, huge pages and nothing else, for tests that run a lot on it"""
+    builder.mkdir("/run")
+    builder.meminfo(128 * GIB, 120 * GIB)
+    builder.hugepage_pool(SIZE)
 
 
 class Host:
@@ -380,6 +389,7 @@ def test_bluevm_qemuhook_messages():
     codes = {
         "bad-xml",
         "unsupported-memory",
+        "no-huge-pages",
         "page-size-unsupported",
         "no-hugetlbfs-mount",
         "host-too-small",
@@ -665,6 +675,17 @@ DEVICES = {
     "input-passthrough": (
         "<input type='passthrough' bus='virtio'><source evdev='/dev/input/event3'/></input>",
         {"unchecked": [("input device /dev/input/event3", "input")]},
+    ),
+    "tpm": ("<tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm>", {}),
+    "tpm-passthrough": (
+        "<tpm model='tpm-crb'><backend type='passthrough'><device path='/dev/tpm1'/></backend>"
+        "</tpm>",
+        {"unchecked": [("TPM device /dev/tpm1", "tpm")]},
+    ),
+    # libvirt takes this one when the XML names none
+    "tpm-passthrough-default": (
+        "<tpm model='tpm-tis'><backend type='passthrough'/></tpm>",
+        {"unchecked": [("TPM device /dev/tpm0", "tpm")]},
     ),
 }
 
@@ -1383,7 +1404,8 @@ def test_bluevm_qemuhook_main(monkeypatch, capsys):
 
 def test_bluevm_qemuhook_meminfo(host):
     text = (
-        "MemTotal:       32768 kB\nHugePages_Total:       5\nOdd line\nX: -1 kB\nMemAvailable: 9 kB"
+        "MemTotal:       32768 kB\nHugePages_Total:       5\nOdd line\x0cMemFree: 1 kB\n"
+        "X: -1 kB\nMemAvailable: 9 kB"
     )
     expected = {"MemTotal": 32768, "HugePages_Total": 5, "MemAvailable": 9}
     assert qemuhook.parse_meminfo(text) == expected
@@ -1695,7 +1717,7 @@ def test_bluevm_qemuhook_pool_write_refused(host, capsys, number):
 
 
 def test_bluevm_qemuhook_release_refused(host, capsys):
-    # The ledger stays, and says what the next one has to do
+    # The ledger stays, with the pages that are still to be given back
     host.set_pool(7)
     host.prepare()
     host.started()
@@ -1705,15 +1727,46 @@ def test_bluevm_qemuhook_release_refused(host, capsys):
     assert capsys.readouterr() == ("", "")
     assert len(host.errors()) == 1
     assert host.errors()[0].endswith("shows the denial. (pool-write-failed)")
-    assert host.ledgers() == {UUID: "releasing"}
+    assert host.ledgers() == {UUID: "running"}
+    assert host.ledger.load(UUID)["added"] == DEFAULT_PAGES - 7
     assert host.pool() == (DEFAULT_PAGES, DEFAULT_PAGES, 0)
     with pytest.raises(HookError) as excinfo:
         host.stale(UUID)
     assert excinfo.value.code == "pool-write-failed"
+    assert host.ledgers() == {UUID: "running"}
     host.io.raise_on_set = None
     assert host.stale(UUID) == [{"key": UUID, "freed": DEFAULT_PAGES - 7, "kept": None}]
     assert host.pool() == (7, 7, 0)
     assert not host.ledgers()
+
+
+def test_bluevm_qemuhook_releases_refused(big):
+    # SELinux denies more than one, and the pool changes before they can be
+    # repeated: each ledger still knows its own pages
+    big.set_pool(7)
+    big.prepare(16)
+    big.io.set_in_use(SIZE, INSTALL_PAGES)
+    big.started()
+    big.prepare(8, OTHER)
+    big.io.set_in_use(SIZE, 0)
+    big.io.raise_on_set = errno.EACCES
+    for uuid in (UUID, OTHER):
+        with pytest.raises(HookError) as excinfo:
+            big.release(uuid)
+        assert excinfo.value.code == "pool-write-failed"
+    assert big.ledgers() == {UUID: "running", OTHER: "running"}
+    big.io.raise_on_set = None
+    big.alloc(100)
+    big.io.raise_on_set = errno.EACCES
+    with pytest.raises(HookError):
+        big.free()
+    assert big.ledgers()[MANUAL] == "allocated"
+    big.io.raise_on_set = None
+    assert [result["freed"] for result in big.stale(UUID, OTHER)] == [INSTALL_PAGES - 7, 4096]
+    assert big.pool() == (107, 107, 0)
+    assert big.free()["freed"] == 100
+    assert big.pool() == (7, 7, 0)
+    assert not big.errors()
 
 
 def test_bluevm_qemuhook_retry_refused(host):
@@ -1815,11 +1868,17 @@ def test_bluevm_qemuhook_page_sizes(host, capsys):
 
 
 def test_bluevm_qemuhook_no_huge_pages(host, capsys):
-    # A kernel without huge pages
-    host.builder.remove("/sys/kernel/mm/hugepages")
+    # A kernel without huge pages, which says so in two places
+    one_gib = _domain(backing="<hugepages><page size='1' unit='GiB'/></hugepages>")
+    text = "blueVM hook: VM '%s' needs huge pages, but the kernel that runs now does not support"
     host.builder.write("/proc/meminfo", "MemTotal: 33554432 kB\nMemAvailable: 29360128 kB\n")
     assert host.run("prepare") == 1
-    assert "it has the sizes none (KiB)" in capsys.readouterr().err
+    assert capsys.readouterr().err.startswith(text % "win11-nvidia")
+    host.builder.remove("/sys/kernel/mm/hugepages")
+    for xml, name in ((None, "win11-nvidia"), (one_gib, "win11")):
+        assert host.run("prepare", xml) == 1
+        assert capsys.readouterr().err.startswith(text % name)
+        assert host.errors()[-1].endswith("(no-huge-pages)")
     assert host.run("prepare", _domain(backing="")) == 0
 
 
@@ -2055,11 +2114,11 @@ def test_bluevm_qemuhook_release_releasing(host, pool, expected, changed):
     assert bool(host.errors()) is changed
 
 
-@pytest.mark.parametrize("state", ["running", "releasing", "allocating", "starting"])
+@pytest.mark.parametrize("state", ["running", "starting"])
 def test_bluevm_qemuhook_release_protects_others(big, state):
     # Somebody lowered the pool by hand: another VM's pages still stay
     big.set_pool(150)
-    big.ledger.save(_entry(OTHER, needed=120, added=120, state=state, pool_at_release=0))
+    big.ledger.save(_entry(OTHER, needed=120, added=120, state=state))
     big.ledger.save(_entry())
     assert big.release()["freed"] == 30
     assert big.pool() == (120, 120, 0)
@@ -2087,47 +2146,70 @@ def test_bluevm_qemuhook_protected_pages(big):
     assert big.ledger.protected_pages(64) == 0
 
 
-def test_bluevm_qemuhook_same_size(big, monkeypatch):
+@pytest.mark.parametrize("foreign", [0, 1000])
+def test_bluevm_qemuhook_same_size(big, foreign):
     # T-NF-04: the release of a VM is cut off after its write, and then the
     # same number of pages is reserved by hand. The pool is as large as when
     # that release began, but none of the pages are the VM's any more.
+    big.set_pool(foreign)
     big.prepare()
     big.started()
-    with monkeypatch.context() as patch:
-        patch.setattr(big.ledger, "delete", _crash)
-        with pytest.raises(SimulatedCrash):
-            big.release()
-    assert big.pool() == (0, 0, 0)
-    assert big.ledger.load(UUID)["pool_at_release"] == DEFAULT_PAGES
-    big.alloc(DEFAULT_PAGES)
-    manual = big.ledger.load(MANUAL)
+    assert _interrupted(big, big.release, 2, "before")
+    assert big.pool() == (foreign, foreign, 0)
     left = big.ledger.load(UUID)
-    big.io.writes.clear()
-
-    assert big.stale(UUID) == [{"key": UUID, "freed": 0, "kept": None}]
+    assert (left["state"], left["pool_at_release"]) == ("releasing", DEFAULT_PAGES)
+    # So "alloc" finishes that release before it changes anything
+    big.log.lines.clear()
+    big.alloc(DEFAULT_PAGES - foreign)
+    text = "finished an interrupted operation of %s; gave back 0 huge pages of 2048 KiB"
+    assert big.log.lines == [
+        ("info", text % UUID),
+        ("info", "reserved %d huge pages of 2048 KiB" % (DEFAULT_PAGES - foreign)),
+    ]
     assert big.ledgers() == {MANUAL: "allocated"}
-    # The same when the VM starts again instead
-    big.ledger.save(left)
+    manual = big.ledger.load(MANUAL)
+    big.io.writes.clear()
+    results = qemuhook.release_stale(big.io, big.ledger, [left], big.log)
+    assert results == [{"key": UUID, "freed": 0, "kept": "changed"}]
     assert big.prepare()["added"] == 0
     big.release()
     assert not big.io.writes
-    assert big.pool() == (DEFAULT_PAGES, DEFAULT_PAGES, 0)
     assert big.ledger.load(MANUAL) == manual
-    assert big.free()["freed"] == DEFAULT_PAGES
-    assert big.pool() == (0, 0, 0)
+    assert big.free()["freed"] == DEFAULT_PAGES - foreign
+    assert big.pool() == (foreign, foreign, 0)
 
 
-def _interrupted(host, call, number, after):
+def test_bluevm_qemuhook_same_size_unfinished(big):
+    # The same when "alloc" could not finish the release: the pages that
+    # another ledger has added stay
+    big.alloc(DEFAULT_PAGES)
+    left = _entry(added=DEFAULT_PAGES, state="releasing", pool_at_release=DEFAULT_PAGES, target=0)
+    big.ledger.save(left)
+    big.io.writes.clear()
+    assert big.stale(UUID) == [{"key": UUID, "freed": 0, "kept": None}]
+    big.ledger.save(left)
+    assert big.prepare()["added"] == 0
+    assert not big.io.writes
+    assert big.ledgers() == {UUID: "starting", MANUAL: "allocated"}
+
+
+def _interrupted(host, call, number, how):
     """
     Run ``call`` and end it at its write ``number`` to the pool or a ledger,
-    ``after`` that write or before it. False when it has fewer.
+    "before" that write, "after" it or "halfway": the kernel makes no more
+    new pages when a signal comes. False when it has fewer writes.
     """
     count = itertools.count()
 
     def wrap(write):
         def interrupt(*args, **kwargs):
             this = next(count)
-            if this == number and not after:
+            if this == number and how == "halfway" and write.__name__ == "set_persistent":
+                size, pages = args
+                before = host.io.read_pool(size).persistent
+                if pages > before:
+                    write(size, (before + pages) // 2)
+            if this == number and how != "after":
                 _crash()
             result = write(*args, **kwargs)
             if this == number:
@@ -2216,42 +2298,54 @@ INTERRUPTED = {
 
 
 @pytest.mark.parametrize("name", INTERRUPTED)
-@pytest.mark.parametrize("in_use", [False, True])
-def test_bluevm_qemuhook_interrupted(tmp_path, name, in_use):
+@pytest.mark.parametrize("other", ["idle", "busy", "restarts"])
+def test_bluevm_qemuhook_interrupted(tmp_path, name, other):
     """
-    An operation that dies at any of its writes, before or after it, and
-    what cleans up later: the pool ends where it was, so its pages are
-    given back exactly once. Another VM and pages of nobody stay.
+    An operation that dies at any of its writes, and what cleans up later:
+    the pool ends where it was, so its pages are given back exactly once.
+    Another VM and pages of nobody stay, also when that VM stops and starts
+    again before the cleanup.
     """
     before, call, cleanup, writes = INTERRUPTED[name]
-    numbers = [None, *itertools.product(range(writes + 1), (False, True))]
-    for index, point in enumerate(numbers):
-        host = Host(tmp_path / str(index))
-        host.builder.meminfo(128 * GIB, 120 * GIB)
-        host.set_pool(300, free=100)
+    host = Host(tmp_path, build=_only_pages)
+    host.set_pool(300, free=100)
+    start = host.pool(), host.available()
+
+    def start_other():
         host.prepare(16, OTHER)
         host.started(OTHER)
-        if in_use:
-            host.io.set_in_use(SIZE, 200 + INSTALL_PAGES)
-        pool, available = host.pool(), host.available()
-        other = host.ledger.load(OTHER)
+        host.io.set_in_use(SIZE, 200 + (0 if other == "idle" else INSTALL_PAGES))
+
+    def stop_other():
+        host.io.set_in_use(SIZE, 200)
+        host.release(OTHER)
+
+    for point in [None, *itertools.product(range(writes + 1), ("before", "halfway", "after"))]:
+        start_other()
+        with_other = host.pool(), host.available(), host.ledger.load(OTHER)
         before(host)
         if point is None:
             # Not interrupted at all: this is what counts as its writes
             host.io.writes.clear()
             host.ledger.writes.clear()
-            _interrupted(host, functools.partial(call, host), None, False)
+            _interrupted(host, functools.partial(call, host), None, None)
             saved = [item for item in host.ledger.writes if item[0] != "lock"]
             assert len(host.io.writes + saved) == writes
         else:
             done = _interrupted(host, functools.partial(call, host), *point)
             assert done is (point[0] < writes), point
+        if other == "restarts":
+            stop_other()
+            start_other()
         cleanup(host)
-        assert host.pool() == pool, point
-        assert host.available() == available, point
         assert host.ledgers() == {OTHER: "running"}, point
-        assert host.ledger.load(OTHER) == other, point
+        if other != "restarts":
+            assert (host.pool(), host.available(), host.ledger.load(OTHER)) == with_other, point
+        stop_other()
+        assert (host.pool(), host.available()) == start, point
+        assert not host.ledgers(), point
         assert not host.errors(), point
+        host.io.contiguous_pages = host.io.after_compact_pages = None
 
 
 def test_bluevm_qemuhook_prepare_interrupted_state(big, monkeypatch):
@@ -2275,6 +2369,326 @@ def test_bluevm_qemuhook_release_interrupted_state(big, monkeypatch):
     entry = big.ledger.load(UUID)
     assert entry["state"] == "releasing"
     assert (entry["pool_at_release"], entry["target"]) == (DEFAULT_PAGES, 300)
+
+
+def test_bluevm_qemuhook_interrupted_then_release(big):
+    # A "prepare" that dies before its pages come has none that the release
+    # of another VM must leave in the pool
+    big.prepare(16)
+    big.io.set_in_use(SIZE, INSTALL_PAGES)
+    big.started()
+    assert _interrupted(big, functools.partial(big.prepare, 8, OTHER), 1, "before")
+    assert big.ledgers() == {UUID: "running", OTHER: "allocating"}
+    big.io.set_in_use(SIZE, 0)
+    big.log.lines.clear()
+    assert big.release() == {"freed": INSTALL_PAGES, "page_kib": SIZE}
+    assert big.pool() == (0, 0, 0)
+    # The "release" that libvirt runs after that "prepare" comes last
+    assert big.release(OTHER) == {"freed": 0}
+    text = "finished an interrupted operation of %s; gave back 0 huge pages of 2048 KiB"
+    assert big.log.lines == [
+        ("info", text % OTHER),
+        ("info", "gave back 8192 huge pages of 2048 KiB"),
+        ("info", "no huge pages to give back"),
+    ]
+
+
+def test_bluevm_qemuhook_interrupted_then_prepare(big):
+    # The pages that another VM adds after it are not its own, and neither
+    # are those that were there before both
+    big.set_pool(500)
+    assert _interrupted(big, functools.partial(big.prepare, 2), 1, "before")
+    assert big.prepare(2, OTHER)["added"] == 524
+    assert big.release() == {"freed": 0}
+    assert big.pool() == (1024, 1024, 0)
+    assert big.release(OTHER)["freed"] == 524
+    assert big.pool() == (500, 500, 0)
+
+
+def test_bluevm_qemuhook_finish_all(big):
+    # A crash leaves one such ledger, because the next operation begins with
+    # it. If there are more, all of them are finished, each in its own pool.
+    big.builder.hugepage_pool(GIB_PAGE, 5, 5)
+    big.set_pool(170)
+    big.ledger.save(_entry(OTHER, added=20, state="releasing", pool_at_release=170, target=150))
+    third = _entry(THIRD, added=9, state="allocating", persistent_before=3, target=12)
+    big.ledger.save(dict(third, page_kib=GIB_PAGE))
+    big.ledger.save(_manual_entry(added=50, state="allocating", persistent_before=100, target=150))
+    assert big.prepare(2)["added"] == 924
+    assert big.pool() == (1024, 1024, 0)
+    assert big.pool(GIB_PAGE) == (3, 3, 0)
+    assert big.ledgers() == {UUID: "starting"}
+    text = "finished an interrupted operation of %s; gave back %d huge pages of %d KiB"
+    assert [line for _level, line in big.log.lines] == [
+        text % (OTHER, 20, SIZE),
+        text % (THIRD, 2, GIB_PAGE),
+        text % (MANUAL, 50, SIZE),
+        "added 924 of 1024 huge pages of 2048 KiB (2.0 GiB)",
+    ]
+
+
+def _start_other(host):
+    host.prepare(8, OTHER)
+    host.io.set_in_use(SIZE, 4096)
+    host.started(OTHER)
+    host.io.set_in_use(SIZE, 0)
+
+
+# name: (what comes before the interruption, the operation after it, its result)
+FOLLOWING = {
+    "prepare": (
+        lambda host: None,
+        lambda host: host.prepare(8, OTHER),
+        # The pages of the other VM are still there, and look free
+        {"added": 0, "needed": 4096, "page_kib": SIZE},
+    ),
+    "release": (
+        _start_other,
+        lambda host: host.release(OTHER),
+        {"freed": 4096, "page_kib": SIZE},
+    ),
+    "alloc": (lambda host: None, lambda host: host.alloc(50), {"added": 50, "page_kib": SIZE}),
+    "free": (lambda host: host.alloc(50), Host.free, {"freed": 50, "page_kib": SIZE}),
+    "stale": (
+        _start_other,
+        lambda host: host.stale(OTHER),
+        [{"key": OTHER, "freed": 4096, "kept": None}],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", FOLLOWING)
+def test_bluevm_qemuhook_finish_refused(big, name):
+    # What cannot be finished is logged and stops nobody. Its ledger then
+    # says how many pages came, so that a later release finds them.
+    before, call, result = FOLLOWING[name]
+    before(big)
+    assert _interrupted(big, functools.partial(big.prepare, 24), 1, "halfway")
+    pages = big.ledger.load(UUID)["added"] // 2
+    answers = iter([errno.EACCES])
+    big.io.raise_on_set = lambda _page_kib, _count: next(answers, None)
+    assert call(big) == result
+    assert len(big.errors()) == 1
+    text = "cannot finish an interrupted operation of %s: cannot change the number of huge pages"
+    assert big.errors()[0].startswith(text % UUID)
+    entry = big.ledger.load(UUID)
+    assert (entry["state"], entry["added"]) == ("running", pages)
+    assert big.stale(UUID) == [{"key": UUID, "freed": pages, "kept": None}]
+    big.release(OTHER)
+    big.free()
+    assert big.pool() == (0, 0, 0)
+    assert not big.ledgers()
+    assert len(big.errors()) == 1
+
+
+def test_bluevm_qemuhook_finish_fails(big, monkeypatch):
+    # The same for an error that nobody expects
+    assert _interrupted(big, functools.partial(big.prepare, 16), 2, "before")
+    protected_pages = big.ledger.protected_pages
+    answers = iter([OSError(errno.EIO, "bad\nluck")])
+
+    def fail_once(*args, **kwargs):
+        for error in answers:
+            raise error
+        return protected_pages(*args, **kwargs)
+
+    monkeypatch.setattr(big.ledger, "protected_pages", fail_once)
+    assert big.prepare(8, OTHER)["added"] == 4096
+    text = "cannot finish an interrupted operation of %s: OSError: [Errno 5] bad\\x0aluck"
+    assert big.errors() == [text % UUID]
+    assert big.ledgers() == {UUID: "allocating", OTHER: "starting"}
+    assert big.release()["freed"] == INSTALL_PAGES
+    assert big.pool() == (4096, 4096, 0)
+
+
+def test_bluevm_qemuhook_stale_interrupted(big):
+    # Whoever holds the lock knows that they are over, so their age does not
+    # matter, and neither does whether the caller has seen them
+    interrupt = functools.partial(big.prepare, 8)
+    assert _interrupted(big, interrupt, 2, "before")
+    assert big.stale(UUID) == [{"key": UUID, "freed": 4096, "kept": None}]
+    assert _interrupted(big, interrupt, 2, "before")
+    assert big.stale() == []
+    assert big.pool() == (0, 0, 0)
+    assert not big.ledgers()
+    # A failure is one of the command only for what it was asked to release
+    big.io.raise_on_set = lambda _page_kib, count: None if count else errno.EACCES
+    assert _interrupted(big, interrupt, 2, "before")
+    with pytest.raises(HookError) as excinfo:
+        big.stale(UUID)
+    assert excinfo.value.code == "pool-write-failed"
+    big.ledger.save(dict(big.ledger.load(UUID), state="allocating"))
+    assert big.stale() == []
+    assert big.ledgers() == {UUID: "running"}
+    assert len(big.errors()) == 2
+
+
+class _Life:
+    """
+    What happens on a host, in an order that ``rng`` picks: VMs start and
+    stop, and pages are reserved by hand and given back. SELinux refuses the
+    pool writes of some hooks. One dies at the write ``number`` of all of
+    them (``how`` as for _interrupted()), and perhaps another one later.
+    """
+
+    def __init__(self, host, rng, number=None, how=None):
+        self.host = host
+        self.rng = rng
+        self.number, self.how = number, how
+        # How often a hook may not write to the pool
+        self.refusals = 0.15
+        pool = host.io.read_pool(SIZE)
+        # Pages of nobody, and how many of them somebody uses
+        self.foreign, self.in_use = pool.nr, pool.nr - pool.free
+        # {UUID: the pages that its QEMU will take, or has}
+        self.starting, self.running = {}, {}
+        # libvirt will say "release" for these later
+        self.late = []
+        # Something went wrong. A VM that is gone may have left its ledger:
+        # its pages look free, and when they go a QEMU that starts misses them.
+        self.trouble = False
+
+    def writes(self):
+        """How many writes the hook has made so far"""
+        saved = [item for item in self.host.ledger.writes if item[0] != "lock"]
+        return len(self.host.io.writes + saved)
+
+    def hook(self, call, *args):
+        """Run a hook or a command; False when it is refused or dies"""
+        done = []
+        number = None if self.number is None else self.number - self.writes()
+        refused = self.rng.random() < self.refusals
+        self.host.io.raise_on_set = errno.EACCES if refused else None
+        died = _interrupted(self.host, lambda: done.append(call(*args)), number, self.how)
+        if died:
+            self.number = self.rng.choice((None, self.writes() + self.rng.randrange(8)))
+        self.trouble = self.trouble or refused or died
+        return bool(done)
+
+    def use_pages(self):
+        self.host.io.set_in_use(SIZE, self.in_use + sum(self.running.values()))
+
+    # What can happen
+
+    def prepare(self, uuid):
+        self.late = [other for other in self.late if other != uuid]
+        gib = self.rng.choice((1, 2, 3))
+        if self.hook(self.host.prepare, gib, uuid):
+            self.starting[uuid] = gib * GIB // SIZE
+        else:
+            # libvirt says "release" now or, after hooks of other VMs, a
+            # little later. It never does when it was stopped as well.
+            self.rng.choice((self.release, self.late.append, str))(uuid)
+
+    def started(self, uuid):
+        pages = self.starting.pop(uuid)
+        if self.host.io.read_pool(SIZE).available < pages:
+            assert self.trouble, "QEMU does not find its pages"
+            self.release(uuid)
+            return
+        self.running[uuid] = pages
+        self.use_pages()
+        if not self.hook(self.host.started, uuid):
+            self.stop(uuid)
+
+    def stop(self, uuid):
+        del self.running[uuid]
+        # The memory of a QEMU that is gone may take a moment
+        if self.rng.random() < 0.7:
+            self.use_pages()
+        self.release(uuid)
+        self.use_pages()
+
+    def release(self, uuid):
+        self.late = [other for other in self.late if other != uuid]
+        self.hook(self.host.release, uuid)
+
+    def alloc(self):
+        self.hook(self.host.alloc, self.rng.choice((300, 700)))
+
+    def free(self):
+        self.hook(self.host.free)
+
+    def stale(self):
+        keys = [key for key in self.host.ledgers() if key != MANUAL and key not in self.running]
+        self.hook(self.host.stale, *keys)
+
+    def wait(self):
+        """Nobody can still wait for the pages of an old "prepare" after this"""
+        self.host.env.boottime.set(self.host.env.boottime() + 1000)
+
+    def step(self):
+        calls = [self.alloc, self.free, self.stale]
+        if not self.starting:
+            calls.append(self.wait)
+        for call, uuids in (
+            (self.prepare, sorted({UUID, OTHER, THIRD} - {*self.starting, *self.running})),
+            (self.started, self.starting),
+            (self.release, self.late),
+            (self.stop, self.running),
+        ):
+            calls += [functools.partial(call, uuid) for uuid in uuids]
+        self.rng.choice(calls)()
+        self.check()
+
+    def end(self):
+        """Every VM stops and every page is given back, at the latest when all goes well"""
+        for _attempt in range(2):
+            calls = [functools.partial(self.stop, uuid) for uuid in self.running]
+            calls += [functools.partial(self.release, uuid) for uuid in self.starting]
+            calls += [functools.partial(self.release, uuid) for uuid in self.late]
+            self.starting = {}
+            self.rng.shuffle(calls)
+            last = [self.free, self.stale]
+            self.rng.shuffle(last)
+            for call in (*calls, self.wait, *last):
+                call()
+                self.check()
+            self.number, self.refusals = None, 0
+
+    def check(self):
+        """
+        Every VM has its ledger, and the pool holds the pages of nobody and
+        those in the ledgers. Only an interrupted operation may have made
+        some of its pages and not all.
+        """
+        entries = [item.entry for item in self.host.ledger.files()]
+        kept = {e.get("uuid") for e in entries if e["state"] in ("starting", "running")}
+        assert kept >= {*self.starting, *self.running}
+        cut_off = [e["added"] for e in entries if e["state"] in ("allocating", "releasing")]
+        more = self.host.pool()[0] - self.foreign - sum(entry["added"] for entry in entries)
+        assert len(cut_off) <= 1
+        assert -sum(cut_off) <= more <= 0
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_bluevm_qemuhook_random_life(tmp_path, seed):
+    """
+    A random life once for each write that it has, with a hook that dies
+    there: after every step the pool holds what the ledgers say and each VM
+    has its own, so no page of a VM that runs ever goes; in the end the pool
+    is exactly as it was
+    """
+    host = Host(tmp_path, build=_only_pages)
+    if seed % 2:
+        host.set_pool(300, free=100)
+    start = host.pool(), host.available()
+
+    def live(number, how):
+        host.io.writes.clear()
+        host.ledger.writes.clear()
+        life = _Life(host, random.Random(seed), number, how)
+        for _ in range(8):
+            life.step()
+        life.end()
+        assert (host.pool(), host.available()) == start
+        assert not host.ledgers()
+        assert not [text for text in host.errors() if "cannot change the number" not in text]
+        return life.writes()
+
+    rng = random.Random(seed)
+    for number in range(live(None, None)):
+        live(number, rng.choice(("before", "halfway", "after")))
 
 
 ########################
@@ -2373,7 +2787,8 @@ def test_bluevm_qemuhook_free_keeps_vm_pages(big):
     ("change", "refused"),
     [
         ({"state": "starting"}, True),
-        ({"state": "allocating"}, True),
+        # Its "prepare" died, so it does not start any more
+        ({"state": "allocating"}, False),
         ({"state": "running"}, False),
         ({"state": "starting", "created": 100.0}, False),
         ({"state": "starting", "page_kib": GIB_PAGE}, False),
@@ -2408,14 +2823,13 @@ def test_bluevm_qemuhook_free_other_size(big):
 
 
 def test_bluevm_qemuhook_release_stale(big):
-    third = OTHER.replace("5", "6")
     for number, uuid in enumerate((UUID, OTHER), start=1):
         big.prepare(8, uuid)
         big.io.set_in_use(SIZE, number * 4096)
         big.started(uuid)
-    assert big.prepare(8, third)["added"] == 4096
+    assert big.prepare(8, THIRD)["added"] == 4096
     big.alloc(100)
-    candidates = [big.ledger.load(key) for key in (UUID, OTHER, third, MANUAL)]
+    candidates = [big.ledger.load(key) for key in (UUID, OTHER, THIRD, MANUAL)]
     # Two of them stopped. One starts again after the caller looked.
     big.io.set_in_use(SIZE, 0)
     big.release(OTHER)
@@ -2425,15 +2839,15 @@ def test_bluevm_qemuhook_release_stale(big):
     assert results == [
         {"key": UUID, "freed": 4096, "kept": None},
         {"key": OTHER, "freed": 0, "kept": "changed"},
-        {"key": third, "freed": 0, "kept": "starting"},
+        {"key": THIRD, "freed": 0, "kept": "starting"},
         # The pages reserved by hand are the business of "free"
         {"key": MANUAL, "freed": 0, "kept": "changed"},
     ]
-    assert big.ledgers() == {OTHER: "starting", third: "starting", MANUAL: "allocated"}
+    assert big.ledgers() == {OTHER: "starting", THIRD: "starting", MANUAL: "allocated"}
     assert big.log.lines[-1] == ("info", "%s: gave back 4096 huge pages" % UUID)
     # 900 s after its "prepare" the third one will not start any more
     big.env.boottime.set(1900.0)
-    assert big.stale(third) == [{"key": third, "freed": 4096, "kept": None}]
+    assert big.stale(THIRD) == [{"key": THIRD, "freed": 4096, "kept": None}]
     # One that is gone meanwhile
     results = qemuhook.release_stale(big.io, big.ledger, candidates[:1], big.log)
     assert results == [{"key": UUID, "freed": 0, "kept": "changed"}]
@@ -2551,24 +2965,34 @@ def test_bluevm_qemuhook_lock_file(host):
 
 
 class _WatchingLog(fakes.ListLog):
-    """A log that nobody may write to while the ledger lock is held"""
+    """
+    A log that nobody may write to while the ledger lock is held. It keeps
+    what did in ``under_lock``: the hook ignores whatever a log raises.
+    """
 
     def __init__(self, ledger):
         super().__init__()
         self._ledger = ledger
+        self.under_lock = []
+
+    def _watch(self, text):
+        if self._ledger.held:
+            self.under_lock.append(text)
 
     def info(self, text):
-        assert not self._ledger.held, text
+        self._watch(text)
         super().info(text)
 
     def error(self, text):
-        assert not self._ledger.held, text
+        self._watch(text)
         super().error(text)
 
 
 def test_bluevm_qemuhook_lock_covers(big, monkeypatch):
     # libvirt holds the lock of a VM while its hook waits for this one, so
-    # what happens under it must be complete, short, and call nobody
+    # what happens under it must be complete, short, and call nobody. The
+    # functions get the log itself here, as from bluevm-host: run_hook()
+    # would keep the lines until its end.
     calls = []
 
     def watch(target, name):
@@ -2593,34 +3017,38 @@ def test_bluevm_qemuhook_lock_covers(big, monkeypatch):
         assert {name for name, _held in calls} >= set(expected), calls
         assert not big.ledger.held
         assert big.log.lines
+        assert not big.log.under_lock
         calls.clear()
         big.log.lines.clear()
 
     everything = ("read_pool", "set_persistent", "save", "delete", "load", "files")
     big.io.contiguous_pages = 12000
     big.io.after_compact_pages = 12000
-    assert big.run("prepare") == 0
+    big.prepare()
     used(("read_pool", "pending_need", "set_persistent", "compact", "save", "load"))
-    assert big.run("started") == 0
+    # Once more, over the ledger of the run before
+    big.prepare()
+    used((*everything, "pending_need", "protected_pages"))
+    big.started()
     used(("load", "save"))
     big.io.set_in_use(SIZE, 100)
     calls.clear()
-    assert big.run("release") == 0
+    big.release()
     used((*everything, "protected_pages"))
     big.alloc(10)
     used(("read_pool", "set_persistent", "save", "load"))
     big.free()
     used((*everything, "pending_need", "protected_pages"))
-    candidates = []
     big.prepare(8)
-    candidates.append(big.ledger.load(UUID))
+    candidates = [big.ledger.load(UUID)]
     big.env.boottime.set(5000.0)
     calls.clear()
     qemuhook.release_stale(big.io, big.ledger, candidates, big.log)
     used((*everything, "protected_pages"))
     # Refused under the lock
     big.builder.meminfo(128 * GIB, GIB)
-    assert big.run("prepare") == 1
+    with pytest.raises(HookError):
+        big.prepare()
     used(("read_pool", "pending_need"))
 
 
@@ -3178,6 +3606,26 @@ def test_bluevm_qemuhook_inventory_swap(host):
     assert _inventory(host).errors == ["cannot find the swap device /dev/sdz1"]
 
 
+@pytest.mark.parametrize("char", list("\x0b\x0c\r\x1c\x1f\x85\xa0\u2028\u2029"), ids=ascii)
+def test_bluevm_qemuhook_inventory_odd_names(host, char):
+    # The kernel escapes a space, a tab, a line feed and a backslash in a
+    # path. Python takes these for the end of a line or for a space too.
+    name = "a%sb" % char
+    _add_disk(host)
+    _mount_dev(host, "8:1", "/mnt/" + name, "/dev/sda1")
+    host.builder.symlink("/dev/disk/by-label/" + name, "/dev/sda2")
+    host.builder.swaps(
+        [("/dev/disk/by-label/" + name, "partition", 1), ("/srv/a%spartition" % char, "file", 1)]
+    )
+    host.builder.mounts([("none", "/mnt/" + name, "hugetlbfs", "rw,pagesize=1024M")])
+    # HostFS reads in text mode, where a carriage return ends a line as well
+    inventory = qemuhook.host_inventory(host.io) if char == "\r" else _inventory(host)
+    assert not inventory.errors
+    assert inventory.storage_names["sda1"] == ["/mnt/" + name]
+    assert inventory.storage_names["sda2"] == ["swap"]
+    assert qemuhook.hugetlbfs_mounts(host.io) == [("/mnt/" + name, GIB_PAGE)]
+
+
 def test_bluevm_qemuhook_inventory_usb_disk(host):
     # A file system on a USB disk: the disk and its controller stay
     host.builder.pci("0000:06:00.0", 0xFFFE, 0x0006, 0x0C0330, driver="xhci_hcd", group=21)
@@ -3198,8 +3646,11 @@ def test_bluevm_qemuhook_inventory_usb_disk(host):
         }
     ]
     assert inventory.storage_pci["0000:06:00.0"] == ["/run/media/disk"]
+    # Every mount point is a reason
+    host.builder.symlink("/dev/disk/by-label/usb", "/dev/sdc1")
+    host.builder.swaps([("/dev/disk/by-label/usb", "partition", 1000)])
     assert host.guard(_usb(0xFFFE, 0x2001)) == [
-        ("host-storage", "USB device fffe:2001", "/run/media/disk")
+        ("host-storage", "USB device fffe:2001", "/run/media/disk, swap")
     ]
 
 
@@ -3237,6 +3688,7 @@ def test_bluevm_qemuhook_inventory_mounts(host):
         ("7:3", "squashfs", "/dev/loop3"),
     ):
         _mount_dev(host, devnum, "/mnt/" + fstype, source, fstype)
+    _mount(host, "\n90 60 0:54 / /mnt/after rw - tmpfs an-empty-line rw")
     inventory = _inventory(host)
     assert not inventory.errors
     assert inventory.storage_names["loop3"] == ["/mnt/squashfs"]
@@ -3334,6 +3786,7 @@ def test_bluevm_qemuhook_guard_passes(host):
         + _usb(0xFFFE, 0x1002)
         + _share("/srv/share")
         + "<input type='evdev'><source dev='/dev/input/event3'/></input>"
+        + DEVICES["tpm-passthrough"][0]
     )
     assert host.guard(devices) == []
     assert host.run("prepare", _domain(devices, backing="")) == 0
@@ -3342,6 +3795,7 @@ def test_bluevm_qemuhook_guard_passes(host):
         "prepare win11: not checked: volume win.img of pool default (disk volume)",
         "prepare win11: not checked: nbd:x (disk network)",
         "prepare win11: not checked: input device /dev/input/event3 (input)",
+        "prepare win11: not checked: TPM device /dev/tpm1 (tpm)",
     ]
     assert host.guard("") == []
 
@@ -3557,7 +4011,10 @@ def test_bluevm_qemuhook_guard_scsi(host):
     ],
 )
 def test_bluevm_qemuhook_guard_share(host, path, refused):
-    what = "a writable share lets the VM change what the host boots from"
+    what = (
+        "a writable share lets the VM change what the host boots from; share it read-only, or "
+        "share another directory"
+    )
     assert host.guard(_share(path)) == ([("host-storage", path, what)] if refused else [])
     # Reading it does no harm to the boot
     assert host.guard(_share(path, readonly=True)) == []
@@ -3680,6 +4137,17 @@ def test_bluevm_qemuhook_guard_unresolved(host, path):
     host.builder.symlink("/dev/loop", "/dev/loop")
     reason = "it is no block device that this host knows"
     assert host.guard(_block_disk(path)) == [("guard-unverified", path, reason)]
+
+
+def test_bluevm_qemuhook_guard_not_in_dev(host):
+    # A file that has the name of a free disk is not that disk
+    _add_disk(host)
+    host.builder.write("/tmp/sda1", "")
+    host.builder.symlink("/dev/disk/by-id/file", "/tmp/sda1")
+    assert host.guard(_block_disk("/dev/sda1")) == []
+    reason = "it is no block device that this host knows"
+    for path in ("/tmp/sda1", "/dev/disk/by-id/file"):
+        assert host.guard(_block_disk(path)) == [("guard-unverified", path, reason)]
 
 
 def test_bluevm_qemuhook_guard_images(host):
@@ -4273,6 +4741,171 @@ def test_bluevm_qemuhook_poolio_change_after_lookup(host, monkeypatch):
             pool_io.set_persistent(size, 5)
         assert excinfo.value.errno == number
     assert fakes.tree_snapshot(host.env.root) == before
+
+
+################
+# The root "/" #
+################
+
+
+class _MovedOS:
+    """
+    The module os for a hook whose "/" is the fake tree ``root``: the
+    functions that take a path add it, and what is not here is refused and
+    kept in ``refused``. So the hook can run with the root "/", as under
+    libvirt, and nothing reaches the real host.
+    """
+
+    # They take no path, or only change its text
+    HARMLESS = {"close", "fchmod", "fsencode", "fspath", "fstat", "fsync", "getpid", "read"}
+    HARMLESS |= {"strerror"}
+    HARMLESS_PATH = {"basename", "dirname", "isabs", "join", "normpath", "split"}
+
+    def __init__(self, root):
+        self._root = root
+        self.refused = []
+        self.path = types.SimpleNamespace()
+        for name in self.HARMLESS_PATH:
+            setattr(self.path, name, getattr(os.path, name))
+
+    def _refuse(self, what):
+        self.refused.append(what)
+        raise AssertionError("%s would reach the real host" % what)
+
+    def __getattr__(self, name):
+        if name in self.HARMLESS or name.startswith("O_"):
+            return getattr(os, name)
+        return self._refuse("os.%s" % name)
+
+    def _moved(self, path):
+        # Two slashes at the start are not "/" everywhere
+        if not path.startswith("/") or path.startswith("//"):
+            self._refuse("the path %r" % path)
+        return self._root + path
+
+    def lstat(self, path):
+        return os.lstat(self._moved(path))
+
+    def readlink(self, path):
+        return os.readlink(self._moved(path))
+
+    def open(self, path, flags, mode=0o777):
+        return os.open(self._moved(path), flags, mode)
+
+    def mkdir(self, path, mode):
+        os.mkdir(self._moved(path), mode)
+
+    def rename(self, source, target):
+        os.rename(self._moved(source), self._moved(target))
+
+    def unlink(self, path):
+        os.unlink(self._moved(path))
+
+    def listdir(self, fd):
+        return os.listdir(self._number(fd))
+
+    def open_file(self, fd, *args, **kwargs):
+        """The builtin open() of the hook, which only gets what os.open() gave"""
+        return open(self._number(fd), *args, **kwargs)
+
+    def _number(self, fd):
+        return fd if isinstance(fd, int) else self._refuse("the path %r" % fd)
+
+
+@contextlib.contextmanager
+def _root_moved_to(root):
+    """
+    A block in which "/" is ``root`` for the hook. Its tripwire is off, but
+    only there and only after the module os of the hook is replaced.
+    """
+    moved = _MovedOS(root)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(qemuhook, "os", moved)
+        patch.setattr(qemuhook, "open", moved.open_file, raising=False)
+        patch.setattr(qemuhook, "SyslogLog", None)
+        patch.setattr(qemuhook, "_tripwire_armed", lambda: False)
+        yield
+    assert not moved.refused
+    # And it is on again
+    for factory in (qemuhook.PoolIO, qemuhook.Ledger):
+        with fakes.expect_violations("HookTripwire"):
+            with pytest.raises(HookTripwire):
+                factory("/")
+
+
+class _EasyKernel(qemuhook.PoolIO):
+    """A PoolIO for the tree of ``host``, where the kernel has every page that it is asked for"""
+
+    def __init__(self, host, root):
+        super().__init__(root, trusted_uid=os.getuid())
+        self._host = host
+
+    def set_persistent(self, page_kib, count):
+        super().set_persistent(page_kib, count)
+        assert _content(self._host, POOL + "nr_hugepages").startswith(b"%d\n" % count)
+        self._host.set_pool(count, page_kib)
+
+
+def _with_root(host, root):
+    """What the hook reads of ``host``, says and does, when its root is ``root``"""
+    host.builder.remove("/run/bluevm")
+    pool_io = _EasyKernel(host, root)
+    ledger = qemuhook.Ledger(root, trusted_uid=os.getuid(), boottime=lambda: 1000.0)
+    assert pool_io.root == ledger.root == root
+    log = fakes.ListLog()
+    seen = [
+        vars(qemuhook.host_inventory(pool_io)),
+        qemuhook.hugetlbfs_mounts(pool_io),
+        qemuhook.read_meminfo(pool_io),
+        {size: repr(pool) for size, pool in qemuhook.read_pools(pool_io).items()},
+    ]
+    for hostpath in ("/", "/run", "/dev/nvme0n1p1", "/sys/class/block/nvme0n1p2/dev", "/gone/x"):
+        seen.append((pool_io.exists(hostpath), pool_io.listdir(hostpath)))
+        seen.append(pool_io.read_text(hostpath, "none"))
+
+    def run(operation, devices=""):
+        argv = ["qemu", "win11", operation, dict(OPERATIONS)[operation], "-"]
+        data = io.BytesIO(_domain(devices).encode("utf-8"))
+        return qemuhook.run_hook(argv, data, io=pool_io, ledger=ledger, log=log)
+
+    for bdf in sorted(name for name in host.builder.devpaths if qemuhook.BDF_RE.match(name)):
+        seen.append((bdf, pool_io.pci_function(bdf)))
+        assert run("prepare", _pci(bdf)) in (0, 1)
+        assert run("release", _pci(bdf)) == 0
+    seen.append([run("prepare", _block_disk(path)) for path in ("/dev/nvme0n1p1", "/dev/gone")])
+    # Twice, so that the second one finds the ledger of the first
+    for operation in ("prepare", "prepare", "started", "release"):
+        assert run(operation) == 0
+        names = os.listdir(host.local(qemuhook.LEDGER_DIR))
+        files = {name: _content(host, "%s/%s" % (qemuhook.LEDGER_DIR, name)) for name in names}
+        seen.append((operation, pool_io.read_pool(SIZE).nr, files))
+    expected = [(DEFAULT_PAGES, [UUID + ".json"])] * 3 + [(0, [])]
+    assert [(pages, list(files)) for _operation, pages, files in seen[-4:]] == expected
+    return seen + log.lines
+
+
+@pytest.mark.parametrize("build", [_reference, _b550])
+def test_bluevm_qemuhook_real_root(tmp_path, build):
+    # libvirt runs the hook with the root "/", and every other test with one
+    # that has a name: both must read, say and do the same
+    host = Host(tmp_path, build)
+    expected = _with_root(host, host.env.root)
+    with _root_moved_to(host.env.root):
+        assert _with_root(host, "/") == expected
+    # Only the real root may have links with an absolute target, and ".."
+    # does not leave it
+    links = {"/dev/one": "/dev/nvme0n1p1", "/dev/two": "../../../dev/nvme0n1p1"}
+    for name, target in links.items():
+        os.symlink(target, host.local(name))
+    named = _EasyKernel(host, host.env.root)
+    with _root_moved_to(host.env.root):
+        real = _EasyKernel(host, "/")
+        for name in links:
+            assert real.resolve(name) == "/dev/nvme0n1p1"
+            assert real.exists(name)
+    for name in links:
+        with pytest.raises(ValueError, match="leaves the root"):
+            named.resolve(name)
 
 
 #############
