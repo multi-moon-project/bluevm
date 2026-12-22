@@ -375,9 +375,9 @@ class Step:
         self.transaction = None
         # Translated notes for the result; not in the record
         self.messages = []
-        # True until apply() begins to change something. When a step fails
-        # before that, maybe at what another program has just put there,
-        # there is nothing of blueVM's to undo.
+        # True from before snapshot() until apply() begins to change
+        # something. When a step fails before that, maybe at what another
+        # program has put there, there is nothing of blueVM's to undo.
         self.untouched = False
 
     @property
@@ -389,7 +389,10 @@ class Step:
         raise NotImplementedError
 
     def snapshot(self, env, txdir):
-        """Fill ``before`` and make the backups"""
+        """
+        Fill ``before`` and make the backups. One that fails is not undone,
+        so it changes nothing outside ``txdir``.
+        """
         raise NotImplementedError
 
     def apply(self, env, txdir):
@@ -710,23 +713,25 @@ class FileStep(Step):
         if self.before is None:
             return []
         try:
-            if self._stage(env, env.writer.state(self.path)):
-                return []
+            state = env.writer.state(self.path)
         except HostWriteError as e:
             return [str(e)]
+        # The undo leaves alone whatever is now in the place of a stray
+        if not self._restorable() or self._stage(env, state):
+            return []
         return [_("%(path)s was changed after bluevm-host changed it.") % {"path": self.path}]
 
     def preview_undo(self, env):
         if self.before is None or env.writer.state(self.path).same_as(self.before):
             summary = _("Already undone: %(path)s") % {"path": self.path}
             return [_undo_line(self.change_id, self.kind, self.path, "done", summary)]
+        if not self._restorable():
+            summary = _("Keep %(path)s removed (a leftover temporary file)") % {"path": self.path}
+            return [_undo_line(self.change_id, self.kind, self.path, "keep", summary)]
         if not self.before.exists:
             summary = _("Remove %(path)s") % {"path": self.path}
             params = {"sha256": self.content_sha256}
             return [Change(self.change_id, self.kind, "remove", self.path, params, summary)]
-        if not self._restorable():
-            summary = _("Keep %(path)s removed (a leftover temporary file)") % {"path": self.path}
-            return [_undo_line(self.change_id, self.kind, self.path, "keep", summary)]
         summary = _("Restore %(path)s from the backup taken on %(date)s") % {
             "path": self.path,
             "date": self.transaction.created[:10],
@@ -742,7 +747,7 @@ class FileStep(Step):
     def undo(self, env, txdir):
         # First: a partial copy may fill the filesystem that the backup needs
         env.writer.remove_temp_files(self.path)
-        if self.before is None:
+        if not self._comes_back():
             return
         state = env.writer.state(self.path)
         stage = self._stage(env, state)
@@ -752,7 +757,7 @@ class FileStep(Step):
         elif not self.before.exists:
             # Fails when someone else changed the file: there is no backup of that
             env.writer.remove(self.path, expect=self._wanted(env))
-        elif self._restorable():
+        else:
             if stage is None and state.exists:
                 self._keep_aside(env, txdir)
             self._copy_back(env, txdir)
@@ -791,8 +796,10 @@ class FileStep(Step):
         commands = ["sudo rm -f " + shlex.quote(path) for path in gone]
         if self._needs_backup(env) and not self.repair_notes(env, txdir):
             path = shlex.quote(self.path)
+            # Without -T, install would copy the file into a directory that
+            # is in its place, and exit with 0
             commands.append(
-                "sudo install -m %04o -o %d -g %d %s %s && sudo restorecon %s"
+                "sudo install -T -m %04o -o %d -g %d %s %s && sudo restorecon %s"
                 % (
                     self.before.mode,
                     self.before.uid,
@@ -884,6 +891,10 @@ class DirStep(Step):
         self.mode = None if remove else mode
         # What make_dir() returned; on disk only once the step is applied
         self.created = None
+        # True while an undo makes the directory again, in the record before
+        # it begins. make_dir() leaves the mode 0700 when it stops halfway,
+        # and nothing else tells that from a directory that somebody closed.
+        self.half_made = False
 
     @property
     def target(self):
@@ -932,16 +943,19 @@ class DirStep(Step):
     def _unmade(self, env, state):
         """
         True when the undo of a removal must make the directory, now
-        ``state``: it is missing, or it has another mode and is empty or as
-        an undo that stopped inside make_dir() leaves it. Into that one the
-        undo of another step may have put its file since.
+        ``state``: it is missing, an undo stopped inside make_dir(), or it
+        was removed and somebody made an empty one with another mode. The
+        undo of another step may have put its file into a half-made one.
         """
         if not state.exists:
             return True
         if state.mode == self.before.mode:
             return False
-        half_made = (state.mode, state.uid) == (0o700, env.trusted_uid)
-        return half_made or not env.writer.list_dir(self.path)
+        if self.half_made and (state.mode, state.uid) == (0o700, env.trusted_uid):
+            return True
+        # Left in place by apply(): its mode is the business of others
+        kept = self.after is not None and self.after.exists
+        return not kept and not env.writer.list_dir(self.path)
 
     def _still_there(self, env):
         """The problem of an empty directory that should be gone, as a list"""
@@ -967,6 +981,9 @@ class DirStep(Step):
             return []
         try:
             state = env.writer.state(self.path)
+            if self.before.exists and state.ftype == "dir":
+                # Looks into it, and HostWriter refuses one that is not safe
+                self._unmade(env, state)
         except HostWriteError as e:
             return [str(e)]
         if state.exists and state.ftype != "dir":
@@ -1000,9 +1017,12 @@ class DirStep(Step):
         state = env.writer.state(self.path)
         if self._unmade(env, state):
             env.writer.remove_dir_if_empty(self.path)
+            self.half_made = True
+            _quietly(self.transaction.save)
             env.writer.make_dir(self.path, self.before.mode, finish=True)
         elif not _label_is_good(env, self.path, state, self.before):
             env.labeler.restore(self.path)
+        self.half_made = False
 
     def verify_undone(self, env):
         if not self._concerned():
@@ -1040,6 +1060,8 @@ class DirStep(Step):
             before=_state_json(self.before),
             after=_state_json(self.after),
         )
+        if self.half_made:
+            data["half_made"] = True
         return data
 
     @classmethod
@@ -1053,6 +1075,7 @@ class DirStep(Step):
         if not _is_flag(data.get("created")):
             raise RecordInvalid(_("a directory step does not say who made the directory."))
         step.created = data.get("created")
+        step.half_made = bool(data.get("half_made"))
         step.before = _loaded_state(data, "before")
         step.after = _loaded_state(data, "after")
         step.load_status(data)
@@ -1123,6 +1146,7 @@ _FIELD_CHECKS = {
     "config_created": lambda value: isinstance(value, bool),
     "derived": lambda value: isinstance(value, bool),
     "gid": lambda value: _is_int(value) and value >= 0,
+    "half_made": lambda value: isinstance(value, bool),
     "image": _is_image,
     "index": lambda value: _is_int(value) and value >= 0,
     "kernels": _is_kernels,
@@ -2313,8 +2337,8 @@ def _apply_steps(env, run, tx, plan, notes):
         for step in tx.steps:
             env.check_cancel()
             env.active_step = step
-            step.snapshot(env, tx.txdir)
             step.untouched = True
+            step.snapshot(env, tx.txdir)
             tx.set_status(step, "snapshotted")
             tx.set_status(step, "applying")
             step.untouched = False
@@ -2476,9 +2500,9 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
         message = _("Needs root: only root can read the record of %(txid)s.") % {"txid": txid}
         return TxResult(None, txid, hostcli.EXIT_NEEDS_ROOT, [message])
     found = find(env, store, txid)
+    if found.lagging and not dry_run and container_refusal(env) is None:
+        return _settle(env, store, txid, found, find)
     if found.done is not None:
-        if found.lagging and not dry_run and container_refusal(env) is None:
-            return _settle(env, store, txid, found, find)
         return found.done
     refusal = container_refusal(env)
     refusals = found.plan.refusals + ([refusal] if refusal is not None else [])
@@ -2511,7 +2535,10 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
 
 
 def _settle(env, store, txid, found, find):
-    """Nothing to do, but the journal lags behind: only the bookkeeping changes"""
+    """
+    Nothing to undo or to close, but the journal lags behind: only the
+    bookkeeping changes
+    """
     store.ensure_layout()
     try:
         with _Run.locked(env, store, boot=False, cancellable=True):
@@ -2521,10 +2548,12 @@ def _settle(env, store, txid, found, find):
         return _busy(found.state, txid)
     except hostrun.Cancelled as e:
         return _cancelled(e, found.state, txid)
-    if found.done is None:
-        # It had only started when it was looked at, and has gone on since
-        return _plan_changed(found.plan, found.state, txid)
-    return found.done
+    if found.done is not None:
+        return found.done
+    if found.plan.refusals:
+        return _refused(found.plan, found.plan.refusals, found.state, txid)
+    # It had only started when it was looked at, and has gone on since
+    return _plan_changed(found.plan, found.state, txid)
 
 
 def _find_record(store, txid):
@@ -2549,7 +2578,10 @@ def _find_record(store, txid):
             _("The record of %(txid)s is missing.") % {"txid": txid},
             _("See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."),
         )
-        return _Found(plan=Plan("rollback", refusals=[refusal])), None
+        # As long as the journal lists it as open or invalid, every preview
+        # without root is refused
+        lagging = journaled not in (None, "lost")
+        return _Found(plan=Plan("rollback", refusals=[refusal]), lagging=lagging), None
     if entry["state"] in CLOSED_STATES:
         message = _("Nothing to do: %(txid)s is already %(state)s.") % {
             "txid": txid,

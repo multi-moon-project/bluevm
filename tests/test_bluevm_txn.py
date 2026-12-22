@@ -454,6 +454,12 @@ def _put(env, hostpath, data, mode=0o600):
     os.chmod(path, mode)
 
 
+def _make_dir(env, hostpath, mode):
+    """Make a directory as another program would"""
+    os.mkdir(_local(env, hostpath))
+    os.chmod(_local(env, hostpath), mode)
+
+
 def _record_path(txid):
     return txn.TxStore.txdir(txid) + "/" + txn.RECORD_NAME
 
@@ -885,12 +891,55 @@ def test_bluevm_txn_step_fails(hosts, ops, index, phase):
     record = _record(env, txid)
     assert record["state"] == "failed-restored"
     assert record["failure"] == {"step": index, "error": "It broke.", "cancelled": False}
-    assert _statuses(env, txid) == ["undone"] * (index + 1) + ["pending"] * (3 - index)
+    # A snapshot changes nothing on the host, so there is nothing to undo
+    last = "failed" if phase == "snapshot" else "undone"
+    assert _statuses(env, txid) == ["undone"] * index + [last] + ["pending"] * (3 - index)
     assert record["applied_at"] is None
     _agree(env, txid, "failed-restored")
     # Nothing is left in the way of the next change
     ops.plans["test-mixed"] = _mixed
     _run(env, *MIXED)
+
+
+@pytest.mark.parametrize("before", [0, 1])
+@pytest.mark.parametrize("kind", ["mode", "symlink"])
+def test_bluevm_txn_snapshot_refuses(hosts, ops, kind, before):
+    # The directory was not safe before the command began. The step cannot
+    # even look at its file, so there is nothing to undo, no manual step and
+    # nothing in the way of the next change. A step before it is undone.
+    env = hosts()
+    if kind == "mode":
+        _make_dir(env, QEMU_D, 0o775)
+        reason = "its group can write to it."
+    else:
+        _make_dir(env, HOOKS + "/elsewhere", 0o755)
+        os.symlink("elsewhere", _local(env, QEMU_D))
+        reason = "it is a symlink or not a directory."
+    start = fakes.host_tree(env.root)
+
+    def plan(env):
+        steps = [txn.FileStep(A, NEW_A, marker=MARKER), txn.FileStep(HOOK, NEW_HOOK, 0o755)]
+        return _plan("test-mixed", env, steps[1 - before :])
+
+    ops.plans["test-mixed"] = plan
+    env.faults = fakes.FaultPlan(record=True)
+    obj = _json(env, *MIXED, wanted=hostcli.EXIT_FAILED_RESTORED)
+    writes = [each for each in env.faults.passed if (each["point"], each["path"]) == ("rename", A)]
+    assert [each["phase"] for each in writes] == ["apply", "undo"] * before
+    assert obj["result"]["messages"] == [
+        "The change failed: %s is not safe to use: %s" % (QEMU_D, reason),
+        "The previous state was restored.",
+    ]
+    assert obj["result"]["manual_steps"] == []
+    assert fakes.host_tree(env.root) == start
+    txid = _only_txid(env)
+    assert _statuses(env, txid) == ["undone"] * before + ["failed"]
+    step = _record(env, txid)["steps"][-1]
+    assert (step["untouched"], step["before"]) == (True, None)
+    _agree(env, txid, "failed-restored")
+    assert "%d. file %s: failed" % (before, HOOK) in _run(env, "history", txid).splitlines()
+    assert "is already failed-restored" in _run(env, "rollback", txid, "--yes")
+    _run(env, *OTHER_CHANGE)
 
 
 def test_bluevm_txn_final_verification(hosts, ops):
@@ -1059,10 +1108,14 @@ def _by_hand(env, commands):
                 os.makedirs(_local(env, words[4]), exist_ok=True)
                 os.chmod(_local(env, words[4]), int(words[3], 8))
             elif words[0] == "install":
-                assert (words[1], words[3], words[5]) == ("-m", "-o", "-g")
-                assert (words[4], words[6]) == (str(os.getuid()), str(os.getgid()))
-                shutil.copyfile(_local(env, words[7]), _local(env, words[8]))
-                os.chmod(_local(env, words[8]), int(words[2], 8))
+                assert (words[1], words[2], words[4], words[6]) == ("-T", "-m", "-o", "-g")
+                assert (words[5], words[7]) == (str(os.getuid()), str(os.getgid()))
+                backup, path = _local(env, words[8]), _local(env, words[9])
+                # Like the tool, which then fails when a directory is there
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+                shutil.copyfile(backup, path)
+                os.chmod(path, int(words[3], 8))
             elif words[:2] == ["rm", "-r"]:
                 shutil.rmtree(_local(env, words[2]))
             elif words[0] == "rm":
@@ -1545,12 +1598,31 @@ def test_bluevm_txn_directory_removal(hosts, ops):
     assert (changes[0]["action"], changes[0]["params"]) == ("create", {"mode": 0o750})
     _run(env, "rollback", txid, "--yes")
     assert fakes.host_tree(env.root) == start
+    # An empty one that somebody has made since gets the earlier mode
+    env = make()
+    txid = _apply(env, *MIXED)
+    _make_dir(env, QEMU_D, 0o700)
+    assert _dir_change(env, txid) == ("create", {"mode": 0o750})
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == start
+    # Nobody can tell what is in one that is not safe: refused, no error
+    env = make()
+    txid = _apply(env, *MIXED)
+    _make_dir(env, QEMU_D, 0o775)
+    for option in ("--dry-run", "--yes"):
+        [(code, message, _advice)] = _refusals(env, "rollback", txid, option)
+        text = "%s is not safe to use: its group can write to it." % QEMU_D
+        assert (code, message) == ("drift", text)
     # In use: left alone, and there is nothing to undo
     env = make()
     _put(env, QEMU_D + "/their-hook", "x\n", 0o755)
     start = fakes.host_tree(env.root)
     out = _run(env, *MIXED)
     assert "The directory %s is not empty; it was left in place." % QEMU_D in out
+    assert fakes.host_tree(env.root) == start
+    # From then on its mode is the business of others, also one that is not safe
+    os.chmod(_local(env, QEMU_D), 0o775)
+    start = fakes.host_tree(env.root)
     [txid] = fakes.txid_dirs(env.root)
     assert "Already undone: " + QEMU_D in _run(env, "rollback", txid, "--yes")
     assert fakes.host_tree(env.root) == start
@@ -1564,16 +1636,25 @@ def test_bluevm_txn_directory_removal(hosts, ops):
             matrix.check(run, point)
 
 
+def _hook_removed(env):
+    """The plan that removes the hook and then its directory"""
+    steps = [txn.FileStep(HOOK, remove=True), txn.DirStep(QEMU_D, remove=True)]
+    return _plan("test-mixed", env, steps)
+
+
+def _dir_change(env, txid):
+    """(action, params) of QEMU_D in the preview of the rollback"""
+    changes = _json(env, "rollback", txid, "--dry-run")["plan"]["changes"]
+    [change] = [change for change in changes if change["target"] == QEMU_D]
+    return change["action"], change["params"]
+
+
 @pytest.mark.parametrize("point", ["chown", "chmod", "fsync-dir", "label"])
 def test_bluevm_txn_directory_half_made(hosts, ops, point):
     # The undo of a removal fails inside make_dir(), and the undo of the next
     # step puts the hook into what is there. Neither the next rollback nor
     # the commands take that for a directory of somebody else.
-    def plan(env):
-        steps = [txn.FileStep(HOOK, remove=True), txn.DirStep(QEMU_D, remove=True)]
-        return _plan("test-mixed", env, steps)
-
-    ops.plans["test-mixed"] = plan
+    ops.plans["test-mixed"] = _hook_removed
     env = hosts()
     os.mkdir(_local(env, QEMU_D))
     os.chmod(_local(env, QEMU_D), 0o755)
@@ -1587,6 +1668,7 @@ def test_bluevm_txn_directory_half_made(hosts, ops, point):
     assert _read(env, HOOK) == NEW_HOOK.encode()
     half_made = point in ("chown", "chmod")
     assert _mode(env, QEMU_D) == (0o700 if half_made else 0o755)
+    assert _record(env, txid)["steps"][1]["half_made"] is True
     problem = "%s is not back in its earlier state." % QEMU_D
     assert (problem in obj["result"]["messages"]) is half_made
     commands = obj["result"]["manual_steps"]
@@ -1599,6 +1681,7 @@ def test_bluevm_txn_directory_half_made(hosts, ops, point):
     _run(env, "rollback", txid, "--yes")
     assert fakes.host_tree(env.root) == start
     assert env.labeler.check(QEMU_D)
+    assert "half_made" not in _record(env, txid)["steps"][1]
     _agree(env, txid, "rolled-back")
     env = make()
     _by_hand(env, commands[:-1])
@@ -1609,6 +1692,108 @@ def test_bluevm_txn_directory_half_made(hosts, ops, point):
     os.chmod(_local(env, QEMU_D), 0o711)
     _run(env, "rollback", txid, "--yes")
     assert _mode(env, QEMU_D) == 0o711
+
+
+@pytest.mark.parametrize("point", ["chown", "chmod"])
+@pytest.mark.parametrize("kept", [False, True])
+def test_bluevm_txn_directory_half_made_by_a_crash(hosts, ops, kept, point):
+    # The record says so before the undo makes it. Nothing else could, once
+    # another program has put a file into it.
+    ops.plans["test-mixed"] = _hook_removed
+    their_hook = QEMU_D + "/their-hook"
+    env = hosts()
+    _make_dir(env, QEMU_D, 0o755)
+    _put(env, HOOK, NEW_HOOK, 0o755)
+    if kept:
+        _put(env, their_hook, "x\n", 0o755)
+    txid = _apply(env, *MIXED)
+    if kept:
+        # Not by bluevm-host, which left it in place
+        shutil.rmtree(_local(env, QEMU_D))
+    env = _crash(env, ["rollback", txid, "--yes"], point, path=QEMU_D)
+    assert _mode(env, QEMU_D) == 0o700
+    _put(env, their_hook, "x\n", 0o755)
+    assert _dir_change(env, txid) == ("create", {"mode": 0o755})
+    _run(env, "rollback", txid, "--yes")
+    assert _mode(env, QEMU_D) == 0o755
+    assert _read(env, HOOK) == NEW_HOOK.encode()
+    assert "half_made" not in _record(env, txid)["steps"][1]
+
+
+def test_bluevm_txn_directory_half_made_unsaved(hosts, ops, monkeypatch):
+    # On a full disk the record cannot say so. Like every other bookkeeping
+    # that fails, this does not stop the undo.
+    ops.plans["test-mixed"] = _hook_removed
+    env = hosts()
+    _make_dir(env, QEMU_D, 0o755)
+    _put(env, HOOK, NEW_HOOK, 0o755)
+    start = fakes.host_tree(env.root)
+    txid = _apply(env, *MIXED)
+    write = getattr(txn.TxStore, "_write_record")
+
+    def only_first(store, record):
+        if {step["status"] for step in record["steps"]} != {"applied"}:
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        write(store, record)
+
+    argv = ["rollback", txid, "--yes"]
+    with monkeypatch.context() as patch:
+        patch.setattr(txn.TxStore, "_write_record", only_first)
+        out = _run(env, *argv, wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+    assert "but the record of %s could not be closed." % txid in out
+    assert fakes.host_tree(env.root) == start
+    _agree(env, txid, "rolling-back")
+    _run(env, *argv)
+    assert fakes.host_tree(env.root) == start
+    _agree(env, txid, "rolled-back")
+
+
+@pytest.mark.parametrize("kind", ["kept", "kept and empty", "new", "undone"])
+def test_bluevm_txn_directory_closed_by_others(hosts, ops, kind):
+    # Somebody gives the directory the mode 0700: the one that stayed because
+    # of another hook, a new one, or the one that an undo has made again. It
+    # looks like one that is half made, but no undo opens it, also not one
+    # that runs again after a failure or a crash.
+    ops.plans["test-mixed"] = _hook_removed
+    their_hook = QEMU_D + "/their-hook"
+    env = hosts()
+    _make_dir(env, QEMU_D, 0o755)
+    _put(env, HOOK, NEW_HOOK, 0o755)
+    hook = fakes.host_tree(env.root)[HOOK]
+    if kind.startswith("kept"):
+        _put(env, their_hook, "x\n", 0o755)
+    txid = _apply(env, *MIXED)
+    assert os.path.isdir(_local(env, QEMU_D)) is kind.startswith("kept")
+    if kind == "new":
+        _make_dir(env, QEMU_D, 0o755)
+    elif kind == "undone":
+        env.faults.at("undo:0:undo")
+        _run(env, "rollback", txid, "--yes", wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+        assert _mode(env, QEMU_D) == 0o755
+    if kind == "kept and empty":
+        os.unlink(_local(env, their_hook))
+    else:
+        _put(env, their_hook, "x\n", 0o755)
+    os.chmod(_local(env, QEMU_D), 0o700)
+    # Only the hook comes back
+    wanted = dict(fakes.host_tree(env.root), **{HOOK: hook})
+    make = _copies(env)
+    argv = ["rollback", txid, "--yes"]
+    for stop in ("never", "failure", "crash"):
+        env = make()
+        if stop == "failure":
+            env.faults.at("undo:0:undo")
+            _run(env, *argv, wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+        elif stop == "crash":
+            env = _crash(env, argv, "undo:1:undo")
+        assert _dir_change(env, txid) == ("ensure", {"undo": "done"}), stop
+        _details, commands = _abandon_details(env, txid)
+        assert not [command for command in commands if "install -d" in command], stop
+        env.faults = None
+        out = _run(env, *argv)
+        assert "Already undone: %s\n" % QEMU_D in out, stop
+        assert fakes.host_tree(env.root) == wanted, stop
+        _agree(env, txid, "rolled-back")
 
 
 @pytest.mark.usefixtures("ops")
@@ -1767,8 +1952,9 @@ class _RandomHost:
         return bool(states) and states[-1] in txn.OPEN_STATES
 
 
-# In 13 and 24 a signal cancels a rollback before it begins
-@pytest.mark.parametrize("seed", [*range(14), 24])
+# In 13 and 24 a signal cancels a rollback before it begins. In 239 one fails
+# and crashes while it makes a removed directory again.
+@pytest.mark.parametrize("seed", [*range(14), 24, 239])
 def test_bluevm_txn_random_commands(hosts, ops, seed):
     # Every matrix crashes once. Here things go wrong again and again, also
     # in the undo of what went wrong. Whatever happens, the host is at one
@@ -2284,6 +2470,32 @@ def test_bluevm_txn_abandon_applied(hosts):
     assert fakes.host_tree(env.root) == start
 
 
+@pytest.mark.usefixtures("ops")
+def test_bluevm_txn_directory_in_place_of_a_file(hosts):
+    # Without -T, "install" would put the backup into the directory and exit
+    # with 0, and nobody would look again after --abandon
+    env = hosts()
+    start = fakes.host_tree(env.root)
+    txid = _apply(env, *MIXED)
+    _leave(env, A, "dir")
+    [(code, _message, advice)] = _refusals(env, "rollback", txid, "--yes")
+    assert (code, "--abandon" in advice) == ("drift", True)
+    _details, commands = _abandon_details(env, txid)
+    backup = txn.TxStore.txdir(txid) + "/backup/2-0.bin"
+    owner = (os.getuid(), os.getgid())
+    assert commands[1] == "sudo install -T -m 0644 -o %d -g %d %s %s && sudo restorecon %s" % (
+        *owner,
+        backup,
+        A,
+        A,
+    )
+    with pytest.raises(IsADirectoryError):
+        _by_hand(env, commands)
+    os.rmdir(_local(env, A))
+    _by_hand(env, commands)
+    assert fakes.host_tree(env.root) == start
+
+
 def _abandon_details(env, txid):
     """(details, commands) in the preview of --abandon"""
     [change] = _json(env, "rollback", txid, "--abandon", "--dry-run")["plan"]["changes"]
@@ -2360,14 +2572,62 @@ def test_bluevm_txn_no_record(hosts):
             advice = _refused_by(env, "record-missing", LOST, *argv)
             assert advice == "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."
             _reconcile(env)
+    # It blocks nothing, and --abandon would not find it: --last is silent
+    out = _run(env, "rollback", "--last", "--yes")
+    assert out == "Nothing to do: no transaction is applied or unfinished.\n"
     assert _refused_by(env, "record-missing", TXID, "rollback", TXID, "--yes")
     # An unreadable journal cannot tell either
     _put(env, txn.JOURNAL, "{", 0o644)
     assert _refused_by(env, "record-missing", ORPHAN, "rollback", ORPHAN, "--dry-run")
 
 
+@pytest.mark.parametrize(
+    ("state", "option"),
+    [("applying", []), ("applying", ["--abandon"]), ("invalid", ["--abandon"])],
+    ids=["crash", "crash-abandon", "removed"],
+)
+def test_bluevm_txn_directory_deleted(hosts, ops, state, option):
+    # Somebody deleted the directory of a transaction that blocks others:
+    # after a crash, or because --abandon said so. A user sees only the
+    # journal, which still lists it. The commands that the preview names
+    # bring that up to date, although there is nothing left to close.
+    if state == "applying":
+        env = _open_mixed(hosts())
+        txid, code = _only_txid(env), "open-transaction"
+        shutil.rmtree(_local(env, txn.TxStore.txdir(txid)))
+    else:
+        _exits(ops)
+        env = hosts()
+        txid, code = EXIT_TXIDS[0], "record-invalid"
+        txn.TxStore(env).ensure_layout()
+        _put(env, txn.TxStore.txdir(txid), "not a directory")
+        _run(env, *EXIT_B)
+        advice = _refused_by(env, code, txid, "rollback", txid, "--abandon", "--yes")
+        _by_hand(env, advice.split("'")[1::2])
+    assert txid not in fakes.txid_dirs(env.root)
+    user = _as_user(env)
+    preview = (OTHER_CHANGE[0], "--dry-run")
+    argv = ["rollback", txid, *option]
+    advice = _refused_by(user, code, txid, *preview)
+    assert "'sudo bluevm-host %s'" % " ".join(argv) in advice
+    # A dry run changes nothing, and neither does a run that gets no lock
+    assert _refused_by(env, "record-missing", txid, *argv, "--dry-run")
+    with _locked(env):
+        _run(env, *argv, "--yes", wanted=hostcli.EXIT_BUSY)
+    assert fakes.journal_states(env)[txid] == state
+    advice = _refused_by(env, "record-missing", txid, *argv, "--yes")
+    assert advice == "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."
+    assert fakes.journal_states(env)[txid] == "lost"
+    assert _json(user, *preview)["plan"]["refusals"] == []
+    _agree(env, txid, "lost")
+    # Once the journal says so, there is nothing to wait for
+    with _locked(env):
+        assert _refused_by(env, "record-missing", txid, *argv, "--yes")
+
+
 @pytest.mark.usefixtures("ops")
-def test_bluevm_txn_rollback_while_starting(hosts):
+@pytest.mark.parametrize("damaged", [False, True])
+def test_bluevm_txn_rollback_while_starting(hosts, damaged):
     # The directory is empty because another bluevm-host has only just made
     # it. Its record is there once that one lets go of the lock.
     env = hosts()
@@ -2376,11 +2636,15 @@ def test_bluevm_txn_rollback_while_starting(hosts):
 
     @contextlib.contextmanager
     def meanwhile():
-        _put(env, _record_path(TXID), json.dumps(_data(TXID)))
+        _put(env, _record_path(TXID), "{" if damaged else json.dumps(_data(TXID)))
         with guard():
             yield
 
     env.signal_guard = meanwhile
+    if damaged:
+        assert _refused_by(env, "record-invalid", TXID, "rollback", TXID, "--yes")
+        _agree(env, TXID, "invalid")
+        return
     obj = _json(env, "rollback", TXID, "--yes", wanted=hostcli.EXIT_PLAN_CHANGED)
     assert obj["result"]["state"] == "applied"
     assert obj["plan"]["notes"] == ["Nothing had been changed yet: only the record is closed."]
@@ -3237,25 +3501,32 @@ def test_bluevm_txn_changed_before_the_write(hosts, ops, index, path, kind, late
 
 
 @pytest.mark.usefixtures("ops")
-@pytest.mark.parametrize("how", ["label", "io"])
+@pytest.mark.parametrize("how", ["label", "io", "verify"])
 def test_bluevm_txn_write_fails_at_its_end(hosts, how):
     # The new file is already there when HostWriter reports its error: this
     # step has changed something, and it is undone
     env = hosts()
     start = fakes.host_tree(env.root)
+    index = 1
     if how == "label":
         fakes.FakeRestorecon.mislabel(env, HOOK, sticky=True)
         error = "%s did not get the SELinux label of the policy." % HOOK
-    else:
+    elif how == "io":
         error = "It broke."
         fail = _raise(hostwrite.HostWriteError(HOOK, "io", error))
         env.faults = _Meddler(HOOK, fail, "fsync-dir")
+    else:
+        # Another program changes the mode before HostWriter reads the file
+        # back. The error comes after the change, although others caused it.
+        index = 2
+        error = "%s does not have the content, mode and owner that were written." % A
+        env.faults = _Meddler(A, lambda env: os.chmod(_local(env, A), 0o600), "verify")
     out = _run(env, *MIXED, wanted=hostcli.EXIT_FAILED_RESTORED)
     assert "The change failed: " + error in out
     assert "The previous state was restored." in out
     assert fakes.host_tree(env.root) == start
     txid = _only_txid(env)
-    assert _statuses(env, txid) == ["undone", "undone", "pending", "pending"]
+    assert _statuses(env, txid) == ["undone"] * (index + 1) + ["pending"] * (3 - index)
     assert not [step for step in _record(env, txid)["steps"] if "untouched" in step]
 
 
@@ -3455,6 +3726,50 @@ def test_bluevm_txn_stray_removal(hosts, ops):
     obj = _json(env, *MIXED, wanted=hostcli.EXIT_FAILED_RESTORED)
     assert obj["result"]["manual_steps"] == []
     assert _read(env, stray) == b"#!/usr/bin/true\n"
+
+
+@pytest.mark.parametrize("how", ["applied", "crash", "gone"])
+@pytest.mark.parametrize("kind", ["file", "dir", "symlink"])
+def test_bluevm_txn_stray_comes_back(hosts, ops, kind, how):
+    # Whatever somebody puts where a stray was, later or after a crash: it
+    # stays, and it does not keep the rollback from the other files. That is
+    # so too for a stray that was gone before the step could remove it.
+    stray = QEMU_D + "/.bluevm-bluevm.0123abcd.tmp"
+    ops.plans["test-mixed"] = lambda env: _plan(
+        "test-mixed",
+        env,
+        [txn.FileStep(stray, remove=True), txn.FileStep(A, NEW_A, marker=MARKER)],
+    )
+    env = hosts()
+    _make_dir(env, QEMU_D, 0o755)
+    if how != "gone":
+        _put(env, stray, "#!/usr/bin/false\n", 0o755)
+    wanted = fakes.host_tree(env.root)
+    if how == "applied":
+        txid = _apply(env, *MIXED)
+    else:
+        # The 4th record is the one that says that step 0 is applied
+        point = {"path": A} if how == "crash" else {"path": "*/" + txn.RECORD_NAME, "nth": 4}
+        env = _crash(env, MIXED, "rename", **point)
+        txid = _only_txid(env)
+        done = ["applied", "applying"] if how == "crash" else ["applying", "pending"]
+        assert _statuses(env, txid) == done
+    assert _read(env, stray) is None
+    _leave(env, stray, kind)
+    wanted[stray] = fakes.host_tree(env.root)[stray]
+    make = _copies(env)
+    change = _json(env, "rollback", txid, "--dry-run")["plan"]["changes"][-1]
+    assert (change["target"], change["action"]) == (stray, "ensure")
+    assert change["params"] == {"undo": "keep"}
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == wanted
+    _agree(env, txid, "rolled-back")
+    # Below a directory that is not safe, nobody can tell what is there
+    env = make()
+    os.chmod(_local(env, QEMU_D), 0o775)
+    [(code, message, _advice)] = _refusals(env, "rollback", txid, "--yes")
+    text = "%s is not safe to use: its group can write to it." % QEMU_D
+    assert (code, message) == ("drift", text)
 
 
 @pytest.mark.usefixtures("ops")
@@ -4092,6 +4407,11 @@ def test_bluevm_txn_container(hosts):
     code, out, _err = fakes.assert_read_only(env, ["rollback", ORPHAN])
     text = "Nothing to do: %s stopped before it changed anything\n"
     assert (code, out) == (hostcli.EXIT_OK, text % ORPHAN)
+    shutil.rmtree(_local(env, txn.TxStore.txdir(txid)))
+    for option in ([], ["--abandon"]):
+        code, out, _err = fakes.assert_read_only(env, ["rollback", txid, "--json", *option])
+        codes = [item["code"] for item in json.loads(out)["plan"]["refusals"]]
+        assert (code, codes) == (hostcli.EXIT_REFUSED, ["record-missing", "container"])
 
 
 @pytest.mark.usefixtures("ops")
@@ -4366,6 +4686,7 @@ def test_bluevm_txn_validation(record):
         (("steps", 4, "seed_sha256"), HEX),
         (("steps", 4, "purpose"), "regenerate"),
         (("steps", 3, "untouched"), True),
+        (("steps", 0, "half_made"), True),
     ):
         assert _why_invalid(_with(record, path, value), txid) == "valid", (path, value)
 
@@ -4481,6 +4802,7 @@ _BAD_FIELDS = [
     ("config_created", (1, "yes")),
     ("derived", (1, "yes")),
     ("gid", (-1, "0", True)),
+    ("half_made", (1, "yes")),
     (
         "image",
         (5, "", "/etc/passwd", "/boot/vmlinuz-6.1", "/boot/../etc/x", "boot/initramfs-x.img"),
