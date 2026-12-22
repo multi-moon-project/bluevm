@@ -1064,18 +1064,17 @@ def test_bluevm_hostwrite_sync(tmp_path, monkeypatch):
         assert caught.value.errno == errno.EIO
     monkeypatch.undo()
     assert fakes.tree_snapshot(env.root) == before
-    # The rules are those of a write
-    for path in ("/etc/passwd", "/boot/initramfs-1.img.tmp", "/boot"):
-        with _refused("not-allowed", path):
-            env.writer.sync(path)
+    # It changes nothing: no active step and no entry in the allowlist
+    env.active_step = None
+    build.write("/etc/passwd", OLD)
+    for path in (IMAGE, "/etc/passwd"):
+        env.writer.sync(path)
     with _refused("missing", VFIO):
         env.writer.sync(VFIO)
     build.symlink(VFIO, IMAGE)
-    with _refused("unsafe-path", VFIO):
-        env.writer.sync(VFIO)
-    env.active_step = None
-    with pytest.raises(hostrun.HostChangeOutsideStep):
-        env.writer.sync(IMAGE)
+    for path in (VFIO, "/boot"):
+        with _refused("unsafe-path", path):
+            env.writer.sync(path)
 
 
 ##########

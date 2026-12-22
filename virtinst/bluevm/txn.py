@@ -112,6 +112,7 @@ STEP_KINDS = {
     "file": "virtinst.bluevm.txn:FileStep",
     "hook": "virtinst.bluevm.hooks:HookStep",
     "initramfs": "virtinst.bluevm.vfio:InitramfsStep",
+    "kernel-args": "virtinst.bluevm.bootargs:KernelArgsStep",
     "service-reload": "virtinst.bluevm.hooks:ServiceReloadStep",
 }
 # Steps of these kinds change kernel arguments or initramfs images: a

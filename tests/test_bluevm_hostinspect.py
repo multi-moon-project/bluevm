@@ -138,6 +138,7 @@ def test_bluevm_hostinspect_read_only(tmp_path, euid):
         "etc_cmdline": (env.hostfs,),
         "grub_cmdline": (env.hostfs,),
         "mkconfig_cmdline": (env.hostfs,),
+        "cmdline_problems": (env.hostfs,),
         "parse_grubby_info": ("index=0\n",),
         "kernel_present": (env.hostfs, NEWEST),
         "installed_kernels": (env.hostfs,),
@@ -584,7 +585,7 @@ def test_bluevm_hostinspect_boot_unreadable(tmp_path):
     builder.mkdir("/boot/loader/entries/broken.conf")
     boot = hostinspect.boot_snapshot(env)
     assert boot.entries == entries == []
-    assert not boot.reasons
+    assert boot.reasons == ["no-boot-entries"]
     assert not boot.complete
     assert len(boot.notes) == 1
     assert boot.notes[0].startswith("Could not check the boot entries for $kernelopts: ")

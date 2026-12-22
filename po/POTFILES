@@ -177,6 +177,7 @@ ui/bluevm-hostcheck.ui
 ui/bluevm-setup.ui
 ui/bluevm-window.ui
 ui/bluevm-wizard.ui
+virtinst/bluevm/bootargs.py
 virtinst/bluevm/cpulist.py
 virtinst/bluevm/detect.py
 virtinst/bluevm/hooks.py

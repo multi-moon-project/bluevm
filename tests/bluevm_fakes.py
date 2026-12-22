@@ -3217,6 +3217,41 @@ SysfsBuilder.input_device = _input_device
 SysfsBuilder.bluetooth_adapter = _bluetooth_adapter
 
 
+################################
+# Slice S4: setup-iommu        #
+################################
+
+STEP_SAMPLES["kernel-args"] = {
+    "kind": "kernel-args",
+    "status": "applied",
+    "add": ["intel_iommu=on"],
+    "remove": [],
+    "replaced": ["intel_iommu=off"],
+    "before": {
+        "entries": [
+            {
+                "id": "0123456789abcdef0123456789abcdef-6.18.1-300.fc45.x86_64",
+                "kernel": "/boot/vmlinuz-6.18.1-300.fc45.x86_64",
+                "args": ["root=UUID=5f1d0b8e", "ro", "intel_iommu=off"],
+            }
+        ],
+        "default": "0",
+        "cmdline": None,
+        "grub": [],
+        "seed": ["root=UUID=5f1d0b8e", "ro", "intel_iommu=off"],
+    },
+    "recovery": {
+        "text": "If the computer does not start after the restart:",
+        "inverse": [
+            "grubby",
+            "--update-kernel=ALL",
+            "--remove-args=intel_iommu=on",
+            "--args=intel_iommu=off",
+        ],
+    },
+}
+
+
 #################################################
 # Slice S5: dracut, lsinitrd, the early binding #
 #################################################

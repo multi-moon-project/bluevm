@@ -22,6 +22,7 @@ docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.2, has the design.
 
 import shlex
 
+from . import bootargs
 from . import hostinspect
 from . import hostrun
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
@@ -114,7 +115,14 @@ def _backend_reason_text(code):
         ),
         hostinspect.REASON_NO_GRUBBY: _("grubby is missing or not trusted"),
         hostinspect.REASON_NOT_RPM: _("rpm does not confirm that grubby is the Fedora package"),
+        hostinspect.REASON_NO_ENTRIES: _(
+            "grubby lists no boot entry, so /boot is empty or not mounted"
+        ),
     }[code]
+
+
+def _mount_boot_advice():
+    return _("Mount /boot, so that 'sudo grubby --info=ALL' lists the boot entries.")
 
 
 def check_boot_backend(env, _conn):
@@ -129,6 +137,8 @@ def check_boot_backend(env, _conn):
         lines = [_("bluevm-host cannot change kernel parameters or the initramfs on this host:")]
         lines += ["%s: %s" % (code, _backend_reason_text(code)) for code in boot.reasons]
         advice = _("Use the tool of the distribution for kernel parameters and the initramfs.")
+        if boot.reasons == [hostinspect.REASON_NO_ENTRIES]:
+            advice = _mount_boot_advice()
         detail = "\n".join(lines + boot.notes)
         return [CheckResult(CHECK_BOOT_BACKEND, STATUS_WARNING, title, detail, advice)]
     detail = "\n".join([_("GRUB with BLS entries managed by grubby.")] + boot.notes)
@@ -164,8 +174,11 @@ def _domain_type_text(state):
 
 
 def _values(args, key):
-    """The values of the arguments ``key``=... in ``args``, as a tuple"""
-    return tuple(arg[len(key) + 1 :] for arg in args if arg.startswith(key + "="))
+    """
+    The values of the arguments ``key``=... in ``args``, as a tuple. Also a
+    ``key`` without a value has one, "": grubby replaces it like the others.
+    """
+    return tuple(arg[len(key) + 1 :] for arg in args if arg.partition("=")[0] == key)
 
 
 def _present(arguments, lists):
@@ -192,17 +205,29 @@ class _Parameters:
     the files that grubby changes together with the boot entries. booted,
     files: the arguments of these two parts.
     reasons: why bluevm-host cannot change them (BootSnapshot.reasons).
+    problems: the hostinspect.FileProblems, for which grubby must not run;
+    none with a reason.
     entries: the arguments of each boot entry, none when they are not known,
     as without root. default_entry: those of the default one, or None.
     known: every list of arguments that this run can read.
     """
 
-    __slots__ = ("places", "booted", "files", "reasons", "entries", "default_entry", "known")
+    __slots__ = (
+        "places",
+        "booted",
+        "files",
+        "reasons",
+        "problems",
+        "entries",
+        "default_entry",
+        "known",
+    )
 
-    def __init__(self, places, boot):
+    def __init__(self, places, boot, problems):
         self.places = places
         self.booted, *self.files = places.values()
         self.reasons = boot.reasons
+        self.problems = problems
         # With a reason these may not be the entries that the host boots
         entries = [] if boot.reasons else boot.entries or []
         default = [entry.args for entry in entries if entry.index == boot.default_index]
@@ -247,6 +272,16 @@ def _change_advice(params, remove, add=None):
     return text % {"add": add, "remove": " ".join(remove)}
 
 
+def _repair_first(params, advice):
+    """``advice``, or what has to be repaired before grubby can follow it"""
+    if params.reasons == [hostinspect.REASON_NO_ENTRIES]:
+        return _mount_boot_advice()
+    if not params.problems:
+        return advice
+    repairs = [problem.advice for problem in params.problems]
+    return " ".join([*repairs, _("Then run 'sudo bluevm-host check' again.")])
+
+
 def _settings(params, covered, entry=None):
     """
     The settings that a command changes, as lines of text; ``covered`` holds
@@ -257,10 +292,10 @@ def _settings(params, covered, entry=None):
     places = dict(params.places)
     if entry is not None:
         places[_("default boot entry")] = entry
-    prefixes = tuple(arg.partition("=")[0] + "=" for arg in covered)
+    keys = {arg.partition("=")[0] for arg in covered}
     lines = []
     for place, args in places.items():
-        found = " ".join(arg for arg in args if arg.startswith(prefixes))
+        found = " ".join(arg for arg in args if arg.partition("=")[0] in keys)
         lines.append("%s: %s" % (place, printable(found) or _("none")))
     shown = {arg for args in places.values() for arg in args}
     others = dict.fromkeys(arg for args in params.entries for arg in args if arg not in shown)
@@ -295,10 +330,12 @@ def _iommu_change(params, lines, advice, setup=False):
             _("bluevm-host cannot change kernel parameters on this host (%(reasons)s).")
             % {"reasons": ", ".join(params.reasons)}
         ]
+    elif params.problems:
+        lines = lines + [problem.message for problem in params.problems]
     elif setup:
         advice = _("Run 'sudo bluevm-host setup-iommu', then restart the computer.")
         return STATUS_ERROR, "\n".join(lines), advice, _ACTION_SETUP_IOMMU
-    return STATUS_ERROR, "\n".join(lines), advice, None
+    return STATUS_ERROR, "\n".join(lines), _repair_first(params, advice), None
 
 
 def _iommu_restart(params, covered, configured, detail, advice):
@@ -318,6 +355,7 @@ def _iommu_restart(params, covered, configured, detail, advice):
         return _iommu_change(params, [header] + _settings(params, covered, entry), advice)
     text = _("Restart the computer.")
     if entry is None:
+        advice = _repair_first(params, advice)
         text = _("Restart the computer. If the IOMMU stays off: %(advice)s") % {"advice": advice}
     return STATUS_WARNING, detail, text, None
 
@@ -359,7 +397,7 @@ def _amd_iommu_off(state, params):
     if _removable(present, params):
         lines = [_("The kernel parameters turn the IOMMU off: %(parameters)s.") % parameters]
         emptied = _GRUB_ARGS in params.places and set(params.places[_GRUB_ARGS]) <= set(present)
-        if emptied and not params.reasons:
+        if emptied and not params.reasons and not params.problems:
             lines.append(
                 _(
                     "bluevm-host does not change this, because GRUB_CMDLINE_LINUX in "
@@ -432,7 +470,7 @@ def check_iommu_params(env, _conn):
     Whether the IOMMU is on, and what turns it on: the rules of
     setup-iommu's planner (section 6.1), from world-readable files. As root,
     the boot entries only decide whether a restart helps and what a command
-    has to cover.
+    has to cover. The planner itself has the last word on setup-iommu.
     """
     title = _("IOMMU kernel parameters")
     state = hostinspect.iommu_state(env.hostfs)
@@ -454,7 +492,14 @@ def check_iommu_params(env, _conn):
     elif state.vendor in ("amd", "intel"):
         rules = _amd_iommu_off if state.vendor == "amd" else _intel_iommu_off
         boot = hostinspect.boot_snapshot(env)
-        status, detail, advice, action = rules(state, _Parameters(places, boot))
+        problems = [] if boot.reasons else hostinspect.cmdline_problems(env.hostfs)
+        params = _Parameters(places, boot, problems)
+        status, detail, advice, action = rules(state, params)
+        refusals = bootargs.setup_refusals(env) if action else []
+        if refusals:
+            detail = "\n".join([detail] + [refusal.message for refusal in refusals])
+            advice = " ".join(refusal.advice for refusal in refusals)
+            action = None
     else:
         status = STATUS_ERROR
         detail = _("The IOMMU is off, and this CPU is neither from AMD nor from Intel.")

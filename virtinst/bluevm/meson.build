@@ -1,6 +1,7 @@
 virtinst_bluevm_sources = files(
   '__init__.py',
   'artifacts.py',
+  'bootargs.py',
   'cpulist.py',
   'detect.py',
   'diskusers.py',

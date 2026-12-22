@@ -41,6 +41,7 @@ REASON_KERNELOPTS = "kernelopts"
 REASON_NO_BLS = "no-bls"
 REASON_NO_GRUBBY = "no-grubby"
 REASON_NOT_RPM = "not-rpm"
+REASON_NO_ENTRIES = "no-boot-entries"
 BACKEND_REASONS = (
     REASON_OSTREE,
     REASON_SDUBBY,
@@ -49,6 +50,7 @@ BACKEND_REASONS = (
     REASON_NO_BLS,
     REASON_NO_GRUBBY,
     REASON_NOT_RPM,
+    REASON_NO_ENTRIES,
 )
 
 # The packages that blueVM needs from the distribution
@@ -91,8 +93,14 @@ _GRUBBY_FIELD_RE = re.compile(r'(kernel|args|root|initrd|title|id)="(.*)"')
 _GRUBBY_ANSWER_RE = re.compile(r"[0-9]{1,6}")
 _LIBVIRT_VERSION_RE = re.compile(r"\(libvirt\) ([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})")
 _LOCKDOWN_RE = re.compile(r"\[([a-z]+)\]")
+# The one form of this line that grubby changes without damage: it takes the
+# value from a shell and writes it back between double quotes as it is
+_PLAIN_GRUB_ARGS_RE = re.compile(r"""GRUB_CMDLINE_LINUX=(?:"([^"\\$`&]*)"|'([^'"\\$`&]*)')[ \t]*""")
+# The name of the variable, but not a reference to its value
+_GRUB_ARGS_NAME_RE = re.compile(r"(?<![\w${])GRUB_CMDLINE_LINUX(?!\w)")
 
 _GRUB_DEFAULTS = "/etc/default/grub"
+_ETC_CMDLINE = "/etc/kernel/cmdline"
 _ACPI_TABLES = "/sys/firmware/acpi/tables/"
 _IOMMU_GROUPS = "/sys/kernel/iommu_groups"
 _PCI_DEVICES = "/sys/bus/pci/devices"
@@ -266,7 +274,7 @@ def kernel_cmdline(hostfs):
 
 def etc_cmdline(hostfs):
     """The arguments in /etc/kernel/cmdline, or None when it does not exist"""
-    text = hostfs.read_text("/etc/kernel/cmdline")
+    text = hostfs.read_text(_ETC_CMDLINE)
     return None if text is None else parse_cmdline(text)
 
 
@@ -321,6 +329,112 @@ def mkconfig_cmdline(hostfs):
     variables = _grub_defaults(hostfs)[0] or {}
     names = ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT")
     return [arg for name in names for arg in parse_cmdline(variables.get(name))]
+
+
+class FileProblem:
+    """
+    Why grubby would damage a file in /etc that an update of all boot
+    entries changes too: a stable code, and translated sentences that say
+    what is wrong and how to repair it.
+    """
+
+    __slots__ = ("code", "message", "advice")
+
+    def __init__(self, code, message, advice):
+        self.code = code
+        self.message = message
+        self.advice = advice
+
+    def __repr__(self):
+        return "<FileProblem %s>" % self.code
+
+
+def _is_link(hostfs, hostpath):
+    try:
+        return stat.S_ISLNK(hostfs.lstat(hostpath).st_mode)
+    except OSError:
+        return False
+
+
+def _raw_lines(hostfs, hostpath):
+    """The lines of a file as they are, [] when it cannot be read"""
+    try:
+        text = hostfs.read_bytes(hostpath).decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return text.split("\n")
+
+
+def _plain_grub_args(lines):
+    """
+    The value of GRUB_CMDLINE_LINUX when one plain line sets it and no other
+    line names the variable, else None
+    """
+    named = [
+        number
+        for number, line in enumerate(lines)
+        if _GRUB_ARGS_NAME_RE.search(line) and not line.lstrip().startswith("#")
+    ]
+    if len(named) != 1 or (named[0] and lines[named[0] - 1].endswith("\\")):
+        return None
+    match = _PLAIN_GRUB_ARGS_RE.fullmatch(lines[named[0]])
+    return None if match is None else (match.group(1) or match.group(2) or "")
+
+
+def cmdline_problems(hostfs):
+    """
+    The FileProblems of /etc/default/grub and /etc/kernel/cmdline. grubby
+    exits 0 when it breaks one of them, and it keeps no copy. A
+    GRUB_CMDLINE_LINUX without an argument has none: grubby leaves it alone.
+    """
+    problems = []
+    args = grub_cmdline(hostfs)
+    if args is None and hostfs.exists(_GRUB_DEFAULTS):
+        message = _(
+            "A shell cannot read %(path)s, for example because a quotation mark is missing."
+        ) % {"path": _GRUB_DEFAULTS}
+        advice = _("Repair %(path)s.") % {"path": _GRUB_DEFAULTS}
+        problems.append(FileProblem("grub-default-format", message, advice))
+    elif args and _is_link(hostfs, _GRUB_DEFAULTS):
+        problems.append(_link_problem("grub-default-format", _GRUB_DEFAULTS))
+    elif args and parse_cmdline(_plain_grub_args(_raw_lines(hostfs, _GRUB_DEFAULTS))) != args:
+        message = _(
+            "GRUB_CMDLINE_LINUX in %(path)s is not one plain line with a quoted value, and "
+            "grubby would damage it."
+        ) % {"path": _GRUB_DEFAULTS}
+        advice = _(
+            'Write it in %(path)s as one line, GRUB_CMDLINE_LINUX="...", without the characters '
+            '" \\ $ ` and & between the quotes, and name the variable in no other line.'
+        ) % {"path": _GRUB_DEFAULTS}
+        problems.append(FileProblem("grub-default-format", message, advice))
+    args = etc_cmdline(hostfs)
+    if _is_link(hostfs, _ETC_CMDLINE):
+        problems.append(_link_problem("kernel-cmdline-format", _ETC_CMDLINE))
+    elif args is not None and not any(arg.startswith("root=") for arg in args):
+        message = _(
+            "%(path)s has no root= parameter. The next installed kernel takes its parameters "
+            "from this file and would not start."
+        ) % {"path": _ETC_CMDLINE}
+        advice = _(
+            "Write one line into %(path)s with the parameters of the running system: those in "
+            "/proc/cmdline without BOOT_IMAGE= and initrd=."
+        ) % {"path": _ETC_CMDLINE}
+        problems.append(FileProblem("kernel-cmdline-format", message, advice))
+    elif any(line.strip() for line in _raw_lines(hostfs, _ETC_CMDLINE)[1:]):
+        message = _(
+            "%(path)s has more than one line, and grubby would keep only the first one."
+        ) % {"path": _ETC_CMDLINE}
+        advice = _("Write all parameters of %(path)s into its first line.") % {"path": _ETC_CMDLINE}
+        problems.append(FileProblem("kernel-cmdline-format", message, advice))
+    return problems
+
+
+def _link_problem(code, hostpath):
+    message = _("%(path)s is a symbolic link, and bluevm-host changes only regular files.") % {
+        "path": hostpath
+    }
+    advice = _("Replace the link %(path)s with a copy of the file.") % {"path": hostpath}
+    return FileProblem(code, message, advice)
 
 
 ######################
@@ -744,6 +858,8 @@ def boot_snapshot(env):
         entries, default_index, default_error, default_advice = _read_entries(
             env, grubby, grub_variables
         )
+        if entries == []:
+            codes.add(REASON_NO_ENTRIES)
         if _uses_kernelopts(hostfs, entries, notes):
             codes.add(REASON_KERNELOPTS)
 

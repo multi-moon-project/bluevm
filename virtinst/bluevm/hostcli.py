@@ -59,6 +59,7 @@ SUBCOMMANDS = {
     "remove-hooks": ("virtinst.bluevm.hooks", "remove_hooks_operation"),
     "remove-vfio": ("virtinst.bluevm.vfio", "remove_vfio_operation"),
     "rollback": ("virtinst.bluevm.txncmd", "rollback_operation"),
+    "setup-iommu": ("virtinst.bluevm.bootargs", "setup_iommu_operation"),
     "setup-vfio": ("virtinst.bluevm.vfio", "setup_vfio_operation"),
 }
 

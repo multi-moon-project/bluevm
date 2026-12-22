@@ -574,14 +574,17 @@ class HostWriter:
 
     def sync(self, hostpath):
         """
-        Put the file ``hostpath``, which a program of the host wrote, and
-        its name on the disk. What the other methods write is there when
-        they return.
+        Put the file ``hostpath``, which another program wrote, and its name
+        on the disk. What the other methods write is there when they return.
+        The content does not change, so this needs neither an active step
+        nor an entry in WRITE_ALLOWLIST.
         """
-        path = self._authorize(hostpath, "write")
+        self._tripwire()
+        path = normalize(hostpath)
+        self.env.hostfs.check_access(path, "read")
         parent, name = os.path.split(path)
         with self._directory(parent, fire=path) as directory:
-            with self._reading(directory, name, path) as fd:
+            with self._reading(directory, name, path, trusted=False) as fd:
                 self._point("fsync", path)
                 with _os_errors(path):
                     os.fsync(fd)

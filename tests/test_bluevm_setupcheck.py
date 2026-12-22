@@ -23,7 +23,7 @@ import pytest
 
 from tests import bluevm_fakes as fakes
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcheck, hostcli, hostinspect, setupcheck
+from virtinst.bluevm import bootargs, hostcheck, hostcli, hostinspect, setupcheck
 
 OK = hostcheck.STATUS_OK
 WARNING = hostcheck.STATUS_WARNING
@@ -169,7 +169,7 @@ def _iommu(builder, vendor, table=True, booted="", etc=None, grub="", entry="", 
     if etc is None:
         builder.remove("/etc/kernel/cmdline")
     else:
-        builder.write("/etc/kernel/cmdline", "ro %s\n" % etc)
+        builder.write("/etc/kernel/cmdline", "root=UUID=x ro %s\n" % etc)
     grub = "" if grub is None else "rhgb " + grub
     builder.grub_defaults(GRUB_CMDLINE_LINUX='"%s"' % grub)
     _boot_entries(builder, entry)
@@ -1138,10 +1138,15 @@ def test_bluevm_setupcheck_iommu_rules(tmp_path, name):
         # Then those of the default entry are changed too
         _boot_entries(builder, places[1] if places[2] is None else places[2], places[0])
     assert _facts(_one(root, "iommu-params")) == answers["root"]
-    # Root that cannot read the default entry is told what the user is told
+    # Root that cannot read the default entry is told what the user is told,
+    # but setup-iommu has to see the entries
     for call in ("default-index", "info"):
         fakes.FakeGrubby(root).script(fail=[call])
-        assert _facts(_one(root, "iommu-params")) == answers["user"], call
+        facts = _facts(_one(root, "iommu-params"))
+        if call == "info" and finding == "setup":
+            assert (facts[0], facts[3]) == (ERROR, None)
+        else:
+            assert facts == answers["user"], call
     builder.write("/run/ostree-booted", "")
     for env in (root, user):
         assert _facts(_one(env, "iommu-params")) == answers["ostree"]
@@ -1274,7 +1279,9 @@ def _iommu_in_memory(monkeypatch, vendor):
     monkeypatch.setattr(hostinspect, "etc_cmdline", lambda _hostfs: facts["etc"])
     monkeypatch.setattr(hostinspect, "grub_cmdline", lambda _hostfs: facts["grub"])
     monkeypatch.setattr(hostinspect, "mkconfig_cmdline", lambda _hostfs: facts["grub"])
+    monkeypatch.setattr(hostinspect, "cmdline_problems", lambda _hostfs: [])
     monkeypatch.setattr(hostinspect, "boot_snapshot", lambda _env: facts["boot"])
+    monkeypatch.setattr(bootargs, "setup_refusals", lambda _env: [])
     env = SimpleNamespace(hostfs=None)
 
     def check(booted, etc, grub, entries=None, reasons=()):
