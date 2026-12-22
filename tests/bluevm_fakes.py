@@ -49,6 +49,7 @@ from tests import utils
 from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
 from virtinst.bluevm import hostcli, hostfs, hostrun, hostwrite, txn
 from virtinst.bluevm import qemuhook
+from virtinst.bluevm import hostclient
 from virtinst.bluevm.hostfs import HostFS
 
 FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
@@ -3935,3 +3936,105 @@ STEP_SAMPLES["service-reload"] = {
     "units": ["virtqemud.service", "libvirtd.service"],
     "reloaded": ["virtqemud.service"],
 }
+
+
+###############################
+# Slice S9: the pkexec client #
+###############################
+
+# (exit status, stderr) of pkexec itself, as pkexec 127 of Fedora 45 gave
+# them in the trial of 22 December 2026; stdout stayed empty
+PKEXEC_ANSWERS = {
+    "cancelled": (126, "Error executing command as another user: Request dismissed\n"),
+    "wrong-password": (
+        127,
+        "Error executing command as another user: Not authorized\n\n"
+        "This incident has been reported.\n",
+    ),
+    "no-agent": (
+        127,
+        "Error executing command as another user: No authentication agent found.\n",
+    ),
+    "refused-value": (
+        127,
+        "The value for environment variable LANGUAGE contains suspicious content\n\n"
+        "This incident has been reported.\n",
+    ),
+    "missing-helper": (
+        127,
+        "Error accessing /usr/bin/bluevm-host: No such file or directory\n",
+    ),
+}
+
+
+def user_env(env):
+    """The HostEnv of a normal user on the fake host of ``env``, at the same time"""
+    names = ("clock", "boottime", "disk_free", "selinux_access", "selinux_create")
+    shared = {name: getattr(env, name) for name in names}
+    return make_env(env.root, root=env.root, euid=1000, **shared)
+
+
+class FakeSpawn:
+    """
+    The spawn of hostclient. bluevm-host runs in this process on the fake
+    host of ``env``: as root behind pkexec, else as a normal user. ``calls``
+    holds (argv, keyword arguments) of each call. The coming calls take
+    their answer from ``answers`` instead, where None stands for a normal
+    run: a key of PKEXEC_ANSWERS, (exit status, stdout, stderr) with texts
+    or bytes, or an exception to raise.
+    """
+
+    def __init__(self, env=None, answers=()):
+        self.env = env
+        self.answers = list(answers)
+        self.calls = []
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        answer = self.answers.pop(0) if self.answers else None
+        if isinstance(answer, BaseException):
+            raise answer
+        if answer is None:
+            answer = self._bluevm_host(argv)
+        elif isinstance(answer, str):
+            code, stderr = PKEXEC_ANSWERS[answer]
+            answer = (code, "", stderr)
+        code, out, err = answer
+        return subprocess.CompletedProcess(argv, code, self._bytes(out), self._bytes(err))
+
+    @staticmethod
+    def _bytes(output):
+        return output.encode("utf-8") if isinstance(output, str) else output
+
+    def _bluevm_host(self, argv):
+        env = self.env
+        if argv[0] == hostclient.PKEXEC:
+            assert argv[1] == "--disable-internal-agent", argv
+            argv = argv[2:]
+        else:
+            env = user_env(env)
+        assert os.path.basename(argv[0]) == "bluevm-host", argv
+        return run_cli(env, argv[1:])
+
+
+def _apply_through_pkexec(_tmp_path):
+    def call():
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("BLUEVM_DEV_PKEXEC", "1")
+            hostclient.apply("remove-hooks", [], "sha256:" + "0" * 64)
+
+    return call
+
+
+HOST_DEFAULTS += [
+    (
+        "hostclient default_spawn",
+        lambda _tmp_path: lambda: hostclient.default_spawn([hostclient.PKEXEC, "--version"]),
+    ),
+    ("hostclient preview", lambda _tmp_path: lambda: hostclient.preview("history", [])),
+    ("hostclient apply", _apply_through_pkexec),
+    (
+        "hostclient helper_path of an installed blueVM",
+        lambda _tmp_path: lambda: hostclient.helper_path(False, prefix="/usr"),
+    ),
+]

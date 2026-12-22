@@ -373,9 +373,8 @@ def test_bluevm_registration_tmpfiles():
 
 
 def test_bluevm_registration_policy():
-    # The static rules of section 9.1 for the installed policy. S9's policy
-    # test adds that the exec.argv1 values equal SUBCOMMANDS, once every
-    # subcommand is registered; until then they hold every registered one.
+    # The static rules of section 9.1 for the installed policy; each
+    # subcommand has an action of its own, and no other action exists
     text = _read("data/bluevm/org.bluevm.host.policy.in")
     assert text.splitlines()[:4] == POLICY_HEADER
     assert "allow_gui" not in text
@@ -404,7 +403,7 @@ def test_bluevm_registration_policy():
         assert action_id == "org.bluevm.host." + annotations[1][1]
         argv1.append(annotations[1][1])
     assert len(argv1) == len(set(argv1))
-    assert set(_registry("SUBCOMMANDS")) <= set(argv1)
+    assert set(argv1) == set(_registry("SUBCOMMANDS"))
     # Rules files could grant without authentication: none is shipped
     assert not _relpaths("data/bluevm/*.rules")
     assert not [line for line in _read("data/bluevm/meson.build").splitlines() if ".rules" in line]

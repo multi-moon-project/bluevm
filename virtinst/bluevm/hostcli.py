@@ -506,6 +506,7 @@ def check_json(results):
                 "detail": result.detail,
                 "advice": result.advice,
                 "action": result.action,
+                "note": result.note,
             }
             for result in results
         ],

@@ -46,7 +46,7 @@ EXPECTED_EXIT_CODES = {
 BASE_KEYS = {"format", "tool", "version", "command", "privileged", "dry_run"}
 CHECK_KEYS = BASE_KEYS | {"results", "summary", "complete_view", "exit"}
 CHANGE_KEYS = BASE_KEYS | {"plan", "result", "exit"}
-RESULT_KEYS = {"id", "status", "title", "detail", "advice", "action"}
+RESULT_KEYS = {"id", "status", "title", "detail", "advice", "action", "note"}
 
 DEMO = "demo-change"
 DEMO_TARGET = "/etc/bluevm-demo.conf"
