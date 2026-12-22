@@ -343,12 +343,12 @@ Hasil Fase 1–3 berbeda dari rencana di [ROADMAP.md](ROADMAP.md) pada hal-hal b
 
 ## Kontrak helper host dan akses file host
 
-Bagian ini mencatat perilaku kode Fase 4 S1 yang sudah ada: diimplementasikan dan lulus tes sintetis pada 21 Desember 2026, tetapi belum dijalankan di Fedora atau hardware acuan. Rancangan lengkapnya ada di [rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md).
+Bagian ini mencatat perilaku kode Fase 4 S1 yang sudah ada: diimplementasikan dan lulus tes sintetis pada 21 Desember 2026. `check` sudah dijalankan di host acuan pada 22 Desember 2026, sebelum cek dari S2 ada. Rancangan lengkapnya ada di [rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md).
 
 ### `bluevm-host`
 
 - Subperintah yang sudah ada hanya `check`, dan `check` hanya membaca. Keluarannya teks, atau JSON dengan `--json` (`"format": 1`). Exit code: 0 semua OK, 4 ada peringatan, 5 ada error. Kode lain di `virtinst/bluevm/hostcli.py` (1–3 dan 6–11) disiapkan untuk operasi pengubah host berikutnya (S2–S8).
-- Registri di `hostcli.py`: `SUBCOMMANDS` memetakan nama subperintah ke modul dan fungsinya. `CHECK_PROVIDERS` masih kosong; slice berikutnya menambahkan fungsi `(env, conn)` yang mengembalikan daftar `CheckResult`.
+- Registri di `hostcli.py`: `SUBCOMMANDS` memetakan nama subperintah ke modul dan fungsinya. `CHECK_PROVIDERS` berisi fungsi `(env, conn)` yang mengembalikan daftar `CheckResult`. Isinya sekarang tujuh cek dari `setupcheck.py` (S2); slice berikutnya menyisipkan ceknya sesuai urutan bagian 4.2 rancangan. Cek hanya membaca host lewat `hostinspect.py`, yang mengembalikan data tanpa saran, dan memberi alasan untuk setiap nilai yang tidak bisa dibaca.
 - Keluaran bersifat best effort. Stream `None` (fd tertutup saat exec) diabaikan. Setelah `EPIPE` atau `EIO`, fd stream diarahkan ke `/dev/null`, sehingga flush saat keluar tidak mengubah exit code menjadi 120. `runcli()` mem-flush stdout dan stderr dengan cara yang sama sebelum keluar.
 - Teks check dan plan dipecah hanya pada `\n`. Karakter kontrol lain di-escape oleh `printable()`, jadi tidak ada nilai yang bisa memalsukan baris sendiri. Peringatan SEC-17 (kode dijalankan dari folder yang bukan milik root) juga masuk log privileged pada level INFO.
 - Koneksi libvirt helper selalu `qemu:///system`. `HostEnv` dan `Runner` di `virtinst/bluevm/hostrun.py` menjalankan prolog root: variabel lingkungan hanya dari daftar izin, semua sinyal direset, dan path alat tetap (`FIXED_ENV`, `TOOL_DIRS`). Selama pengaman tes aktif, root `HostEnv` harus absolut.
@@ -393,7 +393,7 @@ Aturan ini menjaga agar merge dari upstream tetap mudah.
 
    | Lokasi | Isi |
    |---|---|
-   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, serta helper host `hostcli.py` (CLI `bluevm-host`) dan `hostrun.py` (`HostEnv`, `Runner`, prolog root). Bisa dites dengan pytest |
+   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, serta helper host `hostcli.py` (CLI `bluevm-host`), `hostrun.py` (`HostEnv`, `Runner`, prolog root), `hostinspect.py` (pembacaan host), dan `setupcheck.py` (cek kesiapan). Bisa dites dengan pytest |
    | `virtManager/bluevm/` | UI GTK: Host Check, wizard passthrough, panel Looking Glass |
    | `ui/bluevm-*.ui` | File GtkBuilder baru |
    | `data/bluevm/` | Templat `bluevm-host.in`, kebijakan polkit `org.bluevm.host.policy.in`, entri tmpfiles `bluevm.tmpfiles.conf`, dan `meson.build`; hook libvirt menyusul |
