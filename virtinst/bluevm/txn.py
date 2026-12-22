@@ -57,6 +57,9 @@ INVALID_NAME = "record.json.invalid"
 
 LOCK_TIMEOUT = 30
 _LOCK_POLL = 0.1
+# Why HostWriter leaves something alone that is not what a step expected
+_FOREIGN_REASONS = ("changed", "missing", "unsafe-path")
+
 # Attempts to find a transaction directory that does not exist yet
 _TXID_TRIES = 100
 _TXID_TIME = "%Y%m%dT%H%M%SZ"
@@ -351,7 +354,9 @@ class Step:
     raises StepFailed, or any other exception, when it cannot do its job.
     verify_applied(), drift() and verify_undone() return problem texts,
     empty when all is well. undo() must cope with a change that was made
-    halfway and with one that is already undone.
+    halfway and with one that is already undone. What the user should know
+    although it is no problem, such as a failed reload that the undo can do
+    without, goes into ``messages``: the result stays a success.
     """
 
     kind = None
@@ -368,8 +373,12 @@ class Step:
         # of its own saves their progress with transaction.save().
         self.index = None
         self.transaction = None
-        # Translated lines for the result; not in the record
+        # Translated notes for the result; not in the record
         self.messages = []
+        # True until apply() begins to change something. When a step fails
+        # before that, maybe at what another program has just put there,
+        # there is nothing of blueVM's to undo.
+        self.untouched = False
 
     @property
     def target(self):
@@ -386,6 +395,22 @@ class Step:
     def apply(self, env, txdir):
         """Make the change and fill ``after``"""
         raise NotImplementedError
+
+    @contextlib.contextmanager
+    def _changing(self):
+        """
+        Around the one call of HostWriter that is the whole change of
+        apply(): from here on the step has to be undone, unless HostWriter
+        refused what another program had put at the path or above it
+        """
+        self.untouched = False
+        try:
+            yield
+        except HostWriteError as e:
+            # They come before the change, or when another program has already
+            # replaced the directory that make_dir() just made
+            self.untouched = e.reason in _FOREIGN_REASONS
+            raise
 
     def verify_applied(self, env):
         raise NotImplementedError
@@ -415,6 +440,14 @@ class Step:
         """The commands that finish the undo by hand; never translated"""
         return []
 
+    def repair_notes(self, env, txdir):  # pylint: disable=unused-argument
+        """
+        Translated lines about what no command can bring back, because its
+        backup is not good any more: the user repairs that by hand, then
+        closes the record with --abandon. manual_undo() leaves it out.
+        """
+        return []
+
     def state_lines(self, env):  # pylint: disable=unused-argument
         """Translated lines for --abandon: what is there now, before and after"""
         return []
@@ -431,6 +464,9 @@ class Step:
         data = {"index": self.index, "kind": self.kind, "status": self.status}
         if self.derived:
             data["derived"] = True
+        # Not while apply() may run: after a crash nobody could tell
+        if self.untouched and self.status != "applying":
+            data["untouched"] = True
         return data
 
     @classmethod
@@ -446,6 +482,7 @@ class Step:
             raise RecordInvalid(_("a step has an unknown status."))
         self.status = data["status"]
         self.index = data.get("index")
+        self.untouched = bool(data.get("untouched"))
 
 
 def _owner_text(uid, gid):
@@ -496,6 +533,16 @@ def _label_is_good(env, path, state, before):
     if not env.labeler.enabled() or (state.context and state.context == before.context):
         return True
     return env.labeler.check(path)
+
+
+def backup_is_good(env, hostpath, sha256):
+    """True when the backup ``hostpath`` is there and still has the content ``sha256``"""
+    try:
+        state = env.writer.state(hostpath)
+    except HostWriteError as e:
+        log.info("%s", e)
+        return False
+    return state.ftype == "file" and state.sha256 == sha256
 
 
 def _loaded_state(data, name):
@@ -603,6 +650,16 @@ class FileStep(Step):
         """False for a stray temp file: its removal is final (section 5.2)"""
         return "write" in hostwrite.allowed_operations(self.path)
 
+    def _comes_back(self):
+        """True when the earlier state has to be there again after the undo"""
+        return self.before is not None and self._restorable()
+
+    def _needs_backup(self, env):
+        """True as long as only the backup can bring the earlier file back"""
+        if not self._comes_back() or not self.before.exists:
+            return False
+        return not env.writer.state(self.path).same_as(self.before)
+
     def snapshot(self, env, txdir):
         state = env.writer.state(self.path)
         if state.exists:
@@ -625,14 +682,18 @@ class FileStep(Step):
         return _("%(path)s was changed by another program.") % {"path": self.path}
 
     def apply(self, env, txdir):
+        self.untouched = True
         if not env.writer.state(self.path).same_as(self.before):
             raise StepFailed(self._changed_text())
-        if not self.remove:
-            self.after = env.writer.atomic_write(self.path, self.content, self.mode)
+        if self.remove and not self.before.exists:
+            self.after = FileState(False)
             return
-        if self.before.exists:
-            env.writer.remove(self.path, expect=self.before)
-        self.after = FileState(False)
+        with self._changing():
+            if self.remove:
+                env.writer.remove(self.path, expect=self.before)
+                self.after = FileState(False)
+            else:
+                self.after = env.writer.atomic_write(self.path, self.content, self.mode)
 
     def verify_applied(self, env):
         state = env.writer.state(self.path)
@@ -708,41 +769,50 @@ class FileStep(Step):
     def _copy_back(self, env, txdir):
         backup = txdir + "/" + self.backup
         if env.writer.state(backup).sha256 != self.before.sha256:
-            raise StepFailed(_("The backup %(path)s is damaged.") % {"path": backup})
+            raise StepFailed(_("The backup %(path)s is missing or damaged.") % {"path": backup})
         env.writer.atomic_copy_in(
             backup, self.path, self.before.mode, owner=(self.before.uid, self.before.gid)
         )
 
-    def _is_undone(self, state):
-        """True for the earlier state, and for a stray that is gone for good"""
-        return state.same_as(self.before) or (not state.exists and not self._restorable())
-
     def verify_undone(self, env):
-        if self.before is None:
+        if not self._comes_back():
             return []
         state = env.writer.state(self.path)
-        if not self._is_undone(state):
+        if not state.same_as(self.before):
             return [_("%(path)s is not back in its earlier state.") % {"path": self.path}]
         if state.exists and not _label_is_good(env, self.path, state, self.before):
             return [_wrong_label(self.path)]
         return []
 
     def manual_undo(self, env, txdir):
-        if self.before is None or self._is_undone(env.writer.state(self.path)):
-            return []
-        path = shlex.quote(self.path)
-        if not self.before.exists:
-            return ["sudo rm -f " + path]
-        return [
-            "sudo install -m %04o -o %d -g %d %s %s && sudo restorecon %s"
-            % (
-                self.before.mode,
-                self.before.uid,
-                self.before.gid,
-                shlex.quote(txdir + "/" + self.backup),
-                path,
-                path,
+        gone = env.writer.temp_files(self.path)
+        if self._comes_back() and not self.before.exists and env.writer.state(self.path).exists:
+            gone.append(self.path)
+        commands = ["sudo rm -f " + shlex.quote(path) for path in gone]
+        if self._needs_backup(env) and not self.repair_notes(env, txdir):
+            path = shlex.quote(self.path)
+            commands.append(
+                "sudo install -m %04o -o %d -g %d %s %s && sudo restorecon %s"
+                % (
+                    self.before.mode,
+                    self.before.uid,
+                    self.before.gid,
+                    shlex.quote(txdir + "/" + self.backup),
+                    path,
+                    path,
+                )
             )
+        return commands
+
+    def repair_notes(self, env, txdir):
+        if not self._needs_backup(env):
+            return []
+        backup = txdir + "/" + self.backup
+        if backup_is_good(env, backup, self.before.sha256):
+            return []
+        return [
+            _("The backup %(backup)s cannot be used; repair %(path)s by hand first.")
+            % {"backup": backup, "path": self.path}
         ]
 
     def state_lines(self, env):
@@ -849,10 +919,11 @@ class DirStep(Step):
         self.before = state
 
     def apply(self, env, txdir):
-        if not self.remove:
-            self.created = env.writer.make_dir(self.path, self.mode)
-        elif not env.writer.remove_dir_if_empty(self.path):
-            self.messages.append(self._kept_text())
+        with self._changing():
+            if not self.remove:
+                self.created = env.writer.make_dir(self.path, self.mode)
+            elif not env.writer.remove_dir_if_empty(self.path):
+                self.messages.append(self._kept_text())
         self.after = env.writer.state(self.path)
 
     def _kept_text(self):
@@ -861,12 +932,16 @@ class DirStep(Step):
     def _unmade(self, env, state):
         """
         True when the undo of a removal must make the directory, now
-        ``state``: it is missing, or it is empty and has another mode, as
-        an undo that stopped inside make_dir() leaves it
+        ``state``: it is missing, or it has another mode and is empty or as
+        an undo that stopped inside make_dir() leaves it. Into that one the
+        undo of another step may have put its file since.
         """
         if not state.exists:
             return True
-        return state.mode != self.before.mode and not env.writer.list_dir(self.path)
+        if state.mode == self.before.mode:
+            return False
+        half_made = (state.mode, state.uid) == (0o700, env.trusted_uid)
+        return half_made or not env.writer.list_dir(self.path)
 
     def _still_there(self, env):
         """The problem of an empty directory that should be gone, as a list"""
@@ -925,7 +1000,7 @@ class DirStep(Step):
         state = env.writer.state(self.path)
         if self._unmade(env, state):
             env.writer.remove_dir_if_empty(self.path)
-            env.writer.make_dir(self.path, self.before.mode)
+            env.writer.make_dir(self.path, self.before.mode, finish=True)
         elif not _label_is_good(env, self.path, state, self.before):
             env.labeler.restore(self.path)
 
@@ -1059,6 +1134,7 @@ _FIELD_CHECKS = {
     "recovery": _is_recovery,
     "size": lambda value: _is_int(value) and value >= 0,
     "uid": lambda value: _is_int(value) and value >= 0,
+    "untouched": lambda value: isinstance(value, bool),
 }
 
 
@@ -1759,7 +1835,7 @@ class Transaction:
 
     def started(self):
         """The steps that may have changed the host"""
-        return [step for step in self.steps if step.status != "pending"]
+        return [step for step in self.steps if step.status != "pending" and not step.untouched]
 
     def _collect(self):
         self.record["steps"] = [step.to_json() for step in self.steps]
@@ -1792,7 +1868,7 @@ class Transaction:
 
 
 def _hostinspect():
-    """The host inspection: imported when it is needed, because another slice brings it"""
+    """The host inspection, which only a changing command needs"""
     return importlib.import_module(".hostinspect", __package__)
 
 
@@ -1802,19 +1878,13 @@ def container_refusal(env):
     the host's, or None. The engine asks before it writes anything; a plan
     that has it too shows it in a dry run.
     """
-    try:
-        found = _hostinspect().container_state(env)
-    except ModuleNotFoundError as e:
-        if e.name != __package__ + ".hostinspect":
-            raise
-        # A tree without the inspection slice, which no operation can use yet
-        return None
+    found = _hostinspect().container_state(env)
     if not found.inside:
         return None
     return Refusal(
         "container",
         _("bluevm-host is running inside a container (%(evidence)s).")
-        % {"evidence": found.evidence},
+        % {"evidence": ", ".join(found.evidence)},
         _("Run it on the host."),
     )
 
@@ -1823,9 +1893,6 @@ def _is_boot(plan):
     """True for a plan that changes kernel arguments or initramfs images"""
     kinds = {step.kind for step in plan.steps} | {change.kind for change in plan.changes}
     return bool(kinds & set(BOOT_KINDS))
-
-
-_DAEMON_NAMES = {"packagekitd": "PackageKit", "dnf5daemon-serv": "dnf5daemon"}
 
 
 class _Run:
@@ -1898,9 +1965,9 @@ class _Run:
 
     def watch_packages(self):
         """
-        For a boot operation: refuse while a package manager works, then
-        keep the rpm lock and scan again before every grubby and dracut
-        call. Returns (refusals, notes).
+        For a boot operation: refuse while a program works on boot files or
+        a package manager holds the rpm lock, then keep that lock and scan
+        again before every grubby and dracut call. Returns (refusals, notes).
         """
         env = self.env
         found = _hostinspect().package_managers(env)
@@ -1912,19 +1979,20 @@ class _Run:
             message = _("Another program holds the rpm transaction lock.")
             advice = _(
                 "A package manager, PackageKit or dnf5daemon is installing updates; wait until "
-                "it finishes, or stop PackageKit with 'pkcon quit'."
+                "it finishes, then run the command again."
             )
             return [Refusal("package-manager", message, advice)], []
         env.package_scan = lambda: [
             "%s (pid %d)" % (printable(comm), pid)
             for pid, comm, _exe in _hostinspect().package_managers(env).busy
         ]
-        notes = [
-            _("%(name)s is running; its transactions wait for bluevm-host's rpm lock")
-            % {"name": _DAEMON_NAMES.get(comm, printable(comm))}
-            for _pid, comm, _exe in found.daemons
-        ]
-        return [], list(dict.fromkeys(notes))
+        if not found.commands and not found.daemons:
+            return [], []
+        note = _(
+            "Updates started in GNOME Software or with dnf while this runs can fail; start them "
+            "again afterwards."
+        )
+        return [], [note]
 
 
 def _busy_refusal(pid, comm):
@@ -1944,10 +2012,11 @@ def _abandon_command(txid):
 
 
 def _invalid_refusal(entry):
-    message = _("The record of %(txid)s cannot be read: %(error)s") % {
-        "txid": entry["txid"],
-        "error": entry["error"],
-    }
+    if entry.get("error"):
+        message = _("The record of %(txid)s cannot be read: %(error)s") % entry
+    else:
+        # From the journal, which does not say why
+        message = _("The record of %(txid)s cannot be read.") % entry
     advice = _("Run '%(command)s'.") % {"command": _abandon_command(entry["txid"])}
     return Refusal("record-invalid", message, advice)
 
@@ -1958,11 +2027,26 @@ def _open_refusal(entry):
         "operation": entry["operation"],
         "state": entry["state"],
     }
-    advice = _("Run '%(rollback)s', or after a repair by hand '%(abandon)s'.") % {
+    advice = _(
+        "If bluevm-host is still running, wait until it has finished. Otherwise run "
+        "'%(rollback)s', or after a repair by hand '%(abandon)s'."
+    ) % {
         "rollback": _rollback_command(entry["txid"]),
         "abandon": _abandon_command(entry["txid"]),
     }
     return Refusal("open-transaction", message, advice)
+
+
+def _overlaps(entry, change_ids):
+    """
+    True when ``entry`` shares a change id with ``change_ids``. Neither an
+    invalid record nor the journal says which ids there are: then it is the
+    whole class of the operation.
+    """
+    if entry.get("change_ids") is not None:
+        return bool(set(change_ids) & set(entry["change_ids"]))
+    patterns = OPERATION_CHANGE_IDS.get(entry["operation"], ("*",))
+    return any(_matches_any(change_id, patterns) for change_id in change_ids)
 
 
 def blocking_refusals(entries, change_ids, overlapping_only):
@@ -1974,14 +2058,28 @@ def blocking_refusals(entries, change_ids, overlapping_only):
     """
     refusals = []
     for entry in entries:
-        if entry["state"] in OPEN_STATES:
-            if not overlapping_only or set(change_ids) & set(entry["change_ids"]):
-                refusals.append(_open_refusal(entry))
-        elif entry["state"] == "invalid":
-            patterns = OPERATION_CHANGE_IDS.get(entry["operation"], ("*",))
-            if not overlapping_only or any(_matches_any(each, patterns) for each in change_ids):
-                refusals.append(_invalid_refusal(entry))
+        if entry["state"] not in OPEN_STATES + ("invalid",):
+            continue
+        if overlapping_only and not _overlaps(entry, change_ids):
+            continue
+        refusal = _invalid_refusal if entry["state"] == "invalid" else _open_refusal
+        refusals.append(refusal(entry))
     return refusals
+
+
+def plan_refusals(env, store, operation, plan):
+    """
+    The refusals of the open and invalid records for the preview of
+    ``plan``, without the lock: from the records for root, else as far as
+    the journal shows them. apply() looks again under the lock.
+    """
+    try:
+        entries = store.records() if env.privileged else store.journal()
+    except JournalUnreadable as e:
+        log.info("No open transaction can be seen: %s", e)
+        return []
+    change_ids = [change.change_id for change in plan.changes]
+    return blocking_refusals(entries, change_ids, overlapping_only=operation in EMERGENCY_EXITS)
 
 
 def _refused(plan, refusals, state=None, txid=None):
@@ -2008,6 +2106,12 @@ def _busy(state=None, txid=None):
         "changed. Try again when it has finished."
     )
     return TxResult(state, txid, hostcli.EXIT_BUSY, [message])
+
+
+def _cancelled(error, state=None, txid=None):
+    """A signal came before anything was changed"""
+    message = _("Cancelled by %(signal)s; nothing was changed.") % {"signal": error}
+    return TxResult(state, txid, hostcli.EXIT_FAILED_RESTORED, [message])
 
 
 def _restart_message():
@@ -2100,9 +2204,15 @@ def _manual_undo(env, tx, steps):
     return commands
 
 
-def _manual_steps(env, tx, steps):
-    """The commands that finish an incomplete undo, then the rollback that checks it"""
-    return _manual_undo(env, tx, steps) + [_rollback_command(tx.txid)]
+def _repair_notes(env, tx, steps):
+    """What the user has to repair without a command, because a backup cannot be used"""
+    notes = []
+    for step in _undo_order(steps):
+        try:
+            notes += step.repair_notes(env, tx.txdir)
+        except Exception as e:
+            log.info("No repair notes for step %s: %s", step.index, e)
+    return notes
 
 
 def _step_messages(steps):
@@ -2152,8 +2262,7 @@ def apply(env, store, operation, argv, plan, replan):
     except LockBusy:
         return _busy()
     except hostrun.Cancelled as e:
-        message = _("Cancelled by %(signal)s; nothing was changed.") % {"signal": e}
-        return TxResult(None, None, hostcli.EXIT_FAILED_RESTORED, [message])
+        return _cancelled(e)
 
 
 def _new_transaction(env, store, operation, argv, plan):
@@ -2205,8 +2314,10 @@ def _apply_steps(env, run, tx, plan, notes):
             env.check_cancel()
             env.active_step = step
             step.snapshot(env, tx.txdir)
+            step.untouched = True
             tx.set_status(step, "snapshotted")
             tx.set_status(step, "applying")
+            step.untouched = False
             step.apply(env, tx.txdir)
             _require_applied(env, step)
             tx.set_status(step, "applied")
@@ -2302,14 +2413,17 @@ def _incomplete(env, tx, steps, state, messages, problems, signals):
             _("The previous state was restored, but the record of %(txid)s could not be closed.")
             % {"txid": tx.txid}
         ]
-    messages += signals
+    repairs = _repair_notes(env, tx, steps)
+    messages += signals + repairs
     messages.append(_("Finish with these commands:"))
+    # The rollback checks the result, but it needs the backup
+    last = _abandon_command(tx.txid) if repairs else _rollback_command(tx.txid)
     return TxResult(
         state,
         tx.txid,
         hostcli.EXIT_RESTORE_INCOMPLETE,
         messages,
-        _manual_steps(env, tx, steps),
+        _manual_undo(env, tx, steps) + [last],
     )
 
 
@@ -2380,7 +2494,7 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
         return TxResult(found.state, txid, hostcli.EXIT_NOT_CONFIRMED, [message])
     store.ensure_layout()
     try:
-        with _Run.locked(env, store, _is_boot(found.plan)) as run:
+        with _Run.locked(env, store, _is_boot(found.plan), cancellable=True) as run:
             store.reconcile()
             found = find(env, store, txid)
             if found.done is not None:
@@ -2392,17 +2506,21 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
             return run_locked(env, run, found)
     except LockBusy:
         return _busy(found.state, txid)
+    except hostrun.Cancelled as e:
+        return _cancelled(e, found.state, txid)
 
 
 def _settle(env, store, txid, found, find):
     """Nothing to do, but the journal lags behind: only the bookkeeping changes"""
     store.ensure_layout()
     try:
-        with _Run.locked(env, store, boot=False):
+        with _Run.locked(env, store, boot=False, cancellable=True):
             store.reconcile()
             found = find(env, store, txid)
     except LockBusy:
         return _busy(found.state, txid)
+    except hostrun.Cancelled as e:
+        return _cancelled(e, found.state, txid)
     if found.done is None:
         # It had only started when it was looked at, and has gone on since
         return _plan_changed(found.plan, found.state, txid)
@@ -2490,7 +2608,7 @@ def _inverse_plan(env, tx):
     reboot = any(step.restart_required for step in started)
     notes = [_restart_message()] if reboot else []
     if not started:
-        notes.append(_("No step had started: only the record of the change is closed."))
+        notes.append(_("Nothing had been changed yet: only the record is closed."))
     for step in started:
         notes += [note for note in step.undo_notes(env) if note not in notes]
     return Plan(
@@ -2512,6 +2630,8 @@ def _run_rollback(env, run, found):
             return _refused(found.plan, refusals, found.state, tx.txid)
     started = tx.started()
     info = {"started": tx.store.now(), "requested_by_uid": env.requested_by_uid()}
+    # The last safe point: the undo runs to its end
+    env.check_cancel()
     try:
         tx.transition("rolling-back", rollback=info)
     except Exception as e:
@@ -2549,6 +2669,9 @@ def _find_abandon(env, store, txid):
         return found
     params = {"state": entry["state"]}
     if entry["state"] == "invalid":
+        refusal = _foreign_refusal(env, store, entry)
+        if refusal is not None:
+            return _Found(entry, plan=Plan("rollback", refusals=[refusal]))
         tx = None
         details = [entry["error"]] + _invalid_details(env, store, txid, params)
         details.append(_("See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."))
@@ -2556,7 +2679,7 @@ def _find_abandon(env, store, txid):
         manual = [command] if command else []
     else:
         tx = Transaction.load(store, entry)
-        details = _step_details(env, tx)
+        details = _step_details(env, tx) + _repair_notes(env, tx, tx.started())
         manual = _manual_undo(env, tx, tx.started())
     if manual:
         details.append(_("These commands would finish the job by hand:"))
@@ -2564,6 +2687,36 @@ def _find_abandon(env, store, txid):
     text = _("Mark %(txid)s as abandoned; nothing else on the host changes") % {"txid": txid}
     change = Change("record:" + txid, "record", "abandon", txid, params, text, details=details)
     return _Found(entry, plan=Plan("rollback", changes=[change]), tx=tx)
+
+
+def _foreign_refusal(env, store, entry):
+    """
+    The refusal of --abandon when it cannot write a new record, or None:
+    what is in the place of the record or of its directory is nothing that
+    bluevm-host made, and nobody but the user may decide about that
+    """
+    txdir = store.txdir(entry["txid"])
+    record = txdir + "/" + RECORD_NAME
+    remove = _("If nobody needs it, remove it with '%(command)s'.")
+    again = " " + _("Then run '%(command)s'.") % {"command": _abandon_command(entry["txid"])}
+    found = env.writer.state(txdir)
+    if found.exists and found.ftype != "dir":
+        # Without the directory there is no record left to close
+        advice = remove % {"command": "sudo rm -f " + txdir}
+        return Refusal("record-invalid", entry["error"], advice)
+    try:
+        ftype = env.writer.state(record).ftype
+    except HostWriteError as e:
+        if e.hostpath != record:
+            command = "sudo chown root:root %s && sudo chmod 0700 %s" % (txdir, txdir)
+            advice = _("Give it back to root with '%(command)s'.") % {"command": command}
+            return Refusal("record-invalid", entry["error"], advice + again)
+        # A file that cannot be read cannot be kept as a copy either
+        ftype = "other"
+    if ftype in (None, "file"):
+        return None
+    command = "sudo rm %s %s" % ("-r" if ftype == "dir" else "-f", record)
+    return Refusal("record-invalid", entry["error"], remove % {"command": command} + again)
 
 
 def _invalid_details(env, store, txid, params):
@@ -2592,6 +2745,7 @@ def _step_details(env, tx):
 
 def _run_abandon(env, run, found):
     """Close the record: only blueVM's bookkeeping changes"""
+    env.check_cancel()
     store = run.store
     entry = found.entry
     txid = entry["txid"]

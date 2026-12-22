@@ -293,11 +293,23 @@ def _rollback_arguments(parser):
     )
 
 
-def _newest_txid(store):
+def _newest_txid(entries):
     """The transaction of --last, or None"""
     states = txn.OPEN_STATES + ("applied",)
-    txids = [entry["txid"] for entry in store.entries() if entry["state"] in states]
-    return max(txids, default=None)
+    return max((entry["txid"] for entry in entries if entry["state"] in states), default=None)
+
+
+def _nothing_to_undo(entries):
+    """What --last says without such a transaction; an invalid one still blocks"""
+    messages = [_("Nothing to do: no transaction is applied or unfinished.")]
+    for entry in entries:
+        if entry["state"] == "invalid":
+            message = _(
+                "The record of %(txid)s cannot be read and blocks every other change: run "
+                "'sudo bluevm-host rollback %(txid)s --abandon'."
+            )
+            messages.append(message % {"txid": entry["txid"]})
+    return messages
 
 
 def run_rollback(env, args, out):
@@ -361,10 +373,12 @@ def _rollback_result(env, args, confirm):
         }
         return txn.TxResult(None, args.txid, hostcli.EXIT_NEEDS_ROOT, [message])
     store = txn.TxStore(env)
-    txid = args.txid or _newest_txid(store)
-    if txid is None:
-        message = _("Nothing to do: no transaction is applied or unfinished.")
-        return txn.TxResult(None, None, hostcli.EXIT_OK, [message])
+    txid = args.txid
+    if args.last:
+        entries = store.entries()
+        txid = _newest_txid(entries)
+        if txid is None:
+            return txn.TxResult(None, None, hostcli.EXIT_OK, _nothing_to_undo(entries))
     run = txn.abandon if args.abandon else txn.rollback
     return run(env, store, txid, dry_run=args.dry_run, expect=args.expect_plan, confirm=confirm)
 
@@ -418,7 +432,10 @@ def _problem(entry):
         return _result(
             hostcheck.STATUS_ERROR,
             _("Unfinished change %(txid)s (%(operation)s, %(state)s)") % names,
-            _("bluevm-host makes no other change until this one is undone."),
+            _(
+                "bluevm-host makes no other change until this one is undone. If bluevm-host is "
+                "still running, wait until it has finished."
+            ),
             _(
                 "Run 'sudo bluevm-host rollback %(txid)s', or after a repair by hand "
                 "'sudo bluevm-host rollback %(txid)s --abandon'."

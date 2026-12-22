@@ -2483,8 +2483,6 @@ SysfsBuilder.default_entry = _default_entry
 SysfsBuilder.simulate_kernel_update = _simulate_kernel_update
 
 
-
-
 ##########################################
 # S3: safe writes and the transactions   #
 ##########################################
@@ -2492,15 +2490,21 @@ SysfsBuilder.simulate_kernel_update = _simulate_kernel_update
 
 class FakeRestorecon:
     """
-    restorecon <path> and restorecon -n -v <path>. mislabel(env, path)
-    gives a path the label WRONG: "-n -v" prints "Would relabel" for it,
-    plain restorecon corrects it, unless it is ``sticky``. fail(env, path)
-    makes every call for a path exit 1. Only a change saves the state, so
-    "-n -v" stays read-only.
+    restorecon <path> and restorecon -n -v <path>, with the answers of
+    policycoreutils 3.11 on Fedora 45. mislabel(env, path) gives a path a
+    label that is not the policy's: "-n -v" prints "Would relabel" for it,
+    and plain restorecon changes its type, never the user, role or level.
+    It leaves a ``sticky`` one as it is, which has a type of CUSTOMIZABLE.
+    A path that never got a label counts as right. fail(env, path) makes
+    every call for a path exit 1. Only a change saves the state, so "-n -v"
+    stays read-only.
     """
 
     WRONG = "system_u:object_r:tmp_t:s0"
-    DEFAULT = {"wrong": [], "sticky": [], "fail": [], "labels": {}}
+    # Two of the types that the policy lists in customizable_types
+    CUSTOMIZABLE = ("container_file_t", "virt_content_t")
+    STICKY = "system_u:object_r:container_file_t:s0"
+    DEFAULT = {"fail": [], "labels": {}}
     # (host path pattern, type of the policy); anything else is etc_t
     POLICY = (
         ("/etc/modprobe.d/*", "modules_conf_t"),
@@ -2516,11 +2520,10 @@ class FakeRestorecon:
         self.state = _FakeState(env, "restorecon", self.DEFAULT)
 
     @classmethod
-    def mislabel(cls, env, hostpath, sticky=False):
+    def mislabel(cls, env, hostpath, sticky=False, label=None):
         fake = cls(env)
         data = fake.state.load()
-        data["sticky" if sticky else "wrong"].append(hostpath)
-        data["labels"][hostpath] = cls.WRONG
+        data["labels"][hostpath] = label or (cls.STICKY if sticky else cls.WRONG)
         fake.state.save(data)
 
     @classmethod
@@ -2539,24 +2542,45 @@ class FakeRestorecon:
                 return "system_u:object_r:%s:s0" % name
         return "system_u:object_r:etc_t:s0"
 
+    def _missing(self, argv, hostpath):
+        """The answer for a path that does not exist, or None"""
+        local = os.path.join(self.env.root, hostpath[1:])
+        if os.path.lexists(local):
+            return None
+        text = "%s: open(%s) failed: No such file or directory\n"
+        if not os.path.isdir(os.path.dirname(local)):
+            text = (
+                "%s: SELinux: Could not get canonical path for %s restorecon: "
+                "No such file or directory.\n"
+            )
+        return command_result(argv, 255, "", text % (argv[0], hostpath))
+
     def __call__(self, argv, input_bytes):
-        data = self.state.load()
         dry = argv[1:3] == ["-n", "-v"]
         paths = argv[3:] if dry else argv[1:]
         if len(paths) != 1 or not paths[0].startswith("/"):
             return command_result(argv, 1, "", "Unknown fake restorecon call: %s\n" % argv[1:])
         hostpath = paths[0]
-        if not os.path.lexists(os.path.join(self.env.root, hostpath[1:])):
-            return command_result(argv, 255, "", "restorecon: lstat(%s) failed\n" % hostpath)
+        missing = self._missing(argv, hostpath)
+        if missing is not None:
+            return missing
+        data = self.state.load()
         if hostpath in data["fail"]:
             return command_result(argv, 1, "", "restorecon: cannot relabel %s\n" % hostpath)
-        wanted = self.policy_label(hostpath)
+        policy = self.policy_label(hostpath)
+        label = data["labels"].get(hostpath)
+        text, wanted = "", policy
+        if label is not None and label != policy:
+            user, role, name, level = label.split(":", 3)
+            wanted = ":".join([user, role, policy.split(":")[2], level])
+            if name in self.CUSTOMIZABLE:
+                text = "%s not reset as customized by admin to %s\n" % (hostpath, label)
+                wanted = label
+            elif label != wanted:
+                text = "Would relabel %s from %s to %s\n" % (hostpath, label, wanted)
         if dry:
-            wrong = hostpath in data["wrong"] + data["sticky"]
-            text = "Would relabel %s from %s to %s\n" % (hostpath, self.WRONG, wanted)
-            return command_result(argv, 0, text if wrong else "")
-        if data["labels"].get(hostpath) != wanted and hostpath not in data["sticky"]:
-            data["wrong"] = [item for item in data["wrong"] if item != hostpath]
+            return command_result(argv, 0, text)
+        if label != wanted:
             data["labels"][hostpath] = wanted
             self.state.save(data)
         return command_result(argv)

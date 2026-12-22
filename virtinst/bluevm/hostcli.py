@@ -569,9 +569,13 @@ def result_json(result):
     }
 
 
-def _apply_transaction(env, op, argv, plan, replan):
+def _engine():
     """The transaction engine of section 5.5 (txn.py)"""
-    txn = importlib.import_module(".txn", __package__)
+    return importlib.import_module(".txn", __package__)
+
+
+def _apply_transaction(env, op, argv, plan, replan):
+    txn = _engine()
     return txn.apply(env, txn.TxStore(env), op.name, argv, plan, replan=replan)
 
 
@@ -592,6 +596,10 @@ def run_operation(env, args, op, out, argv):
 
     snapshot = op.inspect(env, args)
     plan = op.plan(snapshot, args)
+    if op.apply is None:
+        txn = _engine()
+        found = txn.plan_refusals(env, txn.TxStore(env), op.name, plan)
+        plan.refusals = [*plan.refusals, *found]
     obj["plan"] = plan_json(plan)
     if not plan.refusals and (not plan.changes or plan.satisfied):
         out.line(_("Nothing to do."))

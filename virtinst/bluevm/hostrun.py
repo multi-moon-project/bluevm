@@ -401,7 +401,7 @@ class Runner:
         # First, before any host access
         if tripwire_armed() and self.touches_real_host():
             raise HostAccessForbidden("Runner: a command would run on the real host")
-        self._authorize(argv, mutating)
+        self.authorize(argv, mutating)
         if mutating:
             self.env.before_mutating_call(argv)
             self.env.fault_point("runner:before", " ".join(argv))
@@ -415,7 +415,11 @@ class Runner:
             raise CommandError(result)
         return result
 
-    def _authorize(self, argv, mutating):
+    def authorize(self, argv, mutating=False):
+        """
+        Raise what run() raises for an ``argv`` that may not run, without
+        running it: for a change that needs the command afterwards
+        """
         if not argv or not all(isinstance(arg, str) and "\0" not in arg for arg in argv):
             raise ToolMissing(_("Refusing to run an invalid command line: %r") % (argv,))
         name = os.path.basename(argv[0])

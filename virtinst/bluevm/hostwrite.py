@@ -655,11 +655,12 @@ class HostWriter:
     def _gets_label(self, path):
         """
         True when ``path`` must be labelled: never in the store, and not
-        without SELinux. ToolMissing here comes before any change.
+        without SELinux. A restorecon that the Runner would refuse in
+        _label() stops the write here, before any change.
         """
         if is_store_path(path) or not self.env.labeler.enabled():
             return False
-        self.env.labeler.tool()
+        self.env.runner.authorize([self.env.labeler.tool(), path], mutating=True)
         return True
 
     def _label(self, path):
@@ -674,10 +675,17 @@ class HostWriter:
             )
 
     def _read_back(self, path, sha256, mode, owner):
-        """The state of the written file, or HostWriteError "verify" """
+        """
+        The state of the written file, or HostWriteError "verify": never
+        "unsafe-path" for ``path``, which says that it was not replaced
+        """
         self._point("verify", path)
-        found = self.state(path)
         wanted = FileState(True, "file", sha256, mode=mode, uid=owner[0], gid=owner[1])
+        try:
+            found = self.state(path)
+        except HostWriteError as e:
+            log.info("%s", e)
+            found = FileState(False)
         if not found.same_as(wanted):
             raise HostWriteError(
                 path,
@@ -715,20 +723,19 @@ class HostWriter:
                 os.fsync(directory)
         log.debug("Removed %s", path)
 
-    def remove_temp_files(self, hostpath):
+    def temp_files(self, hostpath):
         """
-        Remove the temp files that a crash left while ``hostpath`` was
-        written, in its staging directory and in its own, and return their
-        host paths. Only the names that _replace() gives for this very
-        target match.
+        The host paths of the temp files that a crash left while
+        ``hostpath`` was written, in its staging directory and in its own.
+        Only the names that _replace() gives for this very target match.
         """
-        target = self._authorize(hostpath, "remove")
+        target = normalize(hostpath)
         pattern = re.compile(
             re.escape(TEMP_PREFIX + os.path.basename(target))
             + r"\.[0-9a-f]{8}"
             + re.escape(TEMP_SUFFIX)
         )
-        removed = []
+        found = []
         for directory in sorted({staging_dir(target), os.path.dirname(target)}):
             try:
                 names = self.list_dir(directory)
@@ -736,21 +743,25 @@ class HostWriter:
                 if e.reason == "missing":
                     continue
                 raise
-            for name in names:
-                if pattern.fullmatch(name):
-                    self.remove(directory + "/" + name)
-                    removed.append(directory + "/" + name)
-        return removed
+            found += [directory + "/" + name for name in names if pattern.fullmatch(name)]
+        return found
+
+    def remove_temp_files(self, hostpath):
+        """Remove the temp_files() of ``hostpath`` and return their host paths"""
+        found = self.temp_files(self._authorize(hostpath, "remove"))
+        for path in found:
+            self.remove(path)
+        return found
 
     # Directories
 
-    def make_dir(self, hostpath, mode):
+    def make_dir(self, hostpath, mode, finish=False):
         """
         Create the directory ``hostpath`` with exactly ``mode``, the trusted
         owner and the label of the policy. True when it was created, False
-        when a directory is already there: one outside the store stays as
-        it is, one of the store gets its mode again, which a crash right
-        after the mkdir may have left at 0700.
+        when a directory is already there. That one stays as it is, but in
+        the store, or with ``finish``, it gets its mode again, which a call
+        that stopped right after the mkdir has left at 0700.
         """
         path = self._authorize(hostpath, "mkdir")
         label = self._gets_label(path)
@@ -766,14 +777,16 @@ class HostWriter:
                 created = False
             child = _open_component(name, directory, path)
             try:
-                if created or (is_store_path(path) and self._wrong_dir(child, mode, path)):
+                finish = finish or is_store_path(path)
+                unfinished = created or (finish and self._wrong_dir(child, mode, path))
+                if unfinished:
                     self._finish_dir(child, path, mode)
                     self._point("fsync-dir", path)
                     with _os_errors(path):
                         os.fsync(directory)
             finally:
                 os.close(child)
-        if created:
+        if unfinished:
             log.debug("Created %s (%04o)", path, mode)
             if label:
                 self._point("label", path)
@@ -781,7 +794,7 @@ class HostWriter:
         return created
 
     def _wrong_dir(self, fd, mode, path):
-        """True when the store directory ``fd`` needs its mode again"""
+        """True when the directory ``fd`` needs its mode again"""
         st = os.fstat(fd)
         if st.st_uid != self.env.trusted_uid:
             _check_trusted(self.env, st, path)

@@ -592,10 +592,8 @@ def test_bluevm_hostwrite_short_writes(tmp_path, monkeypatch):
     assert _read(build, VFIO) == NEW
 
 
-def test_bluevm_hostwrite_durable(tmp_path, monkeypatch):
-    # Content, owner and mode are on disk before the rename, and both
-    # directories after it
-    env, build = _env(tmp_path)
+def _system_calls(monkeypatch, action):
+    """The changes that ``action`` makes, as (name, what fsync() writes to disk)"""
     calls = []
 
     def record(name):
@@ -610,10 +608,20 @@ def test_bluevm_hostwrite_durable(tmp_path, monkeypatch):
 
         monkeypatch.setattr(os, name, call)
 
-    for name in ("write", "fsync", "fchown", "fchmod", "replace"):
+    for name in ("write", "fsync", "fchown", "fchmod", "replace", "unlink", "mkdir", "rmdir"):
         record(name)
-    env.writer.atomic_write(HOOK, NEW, 0o755)
-    monkeypatch.undo()
+    try:
+        action()
+    finally:
+        monkeypatch.undo()
+    return calls
+
+
+def test_bluevm_hostwrite_durable(tmp_path, monkeypatch):
+    # Content, owner and mode are on disk before the rename, and both
+    # directories after it
+    env, build = _env(tmp_path, selinux="disabled")
+    calls = _system_calls(monkeypatch, lambda: env.writer.atomic_write(HOOK, NEW, 0o755))
     assert _read(build, HOOK) == NEW
     temp = ".bluevm-bluevm.00000001.tmp"
     assert calls == [
@@ -626,6 +634,46 @@ def test_bluevm_hostwrite_durable(tmp_path, monkeypatch):
         ("fsync", "qemu.d"),
         ("fsync", "hooks"),
     ]
+
+
+def test_bluevm_hostwrite_durable_names(tmp_path, monkeypatch):
+    # A new or removed name is on disk before the call returns: the engine
+    # changes the host only after the directory of its record is
+    env, build = _env(tmp_path, selinux="disabled")
+    writer = env.writer
+    build.write(VFIO, OLD)
+    build.remove(QEMU_D)
+    new = [("fchown", None), ("fchmod", None)]
+    for action, wanted in (
+        (lambda: writer.remove(VFIO), [("unlink", None), ("fsync", "modprobe.d")]),
+        (
+            lambda: writer.make_dir(QEMU_D, 0o755),
+            [("mkdir", None), *new, ("fsync", "qemu.d"), ("fsync", "hooks")],
+        ),
+        # A store directory that a crash left without its mode
+        (
+            lambda: writer.make_dir("/run/bluevm", 0o750),
+            [("mkdir", None), *new, ("fsync", "bluevm"), ("fsync", "run")],
+        ),
+        (lambda: writer.remove_dir_if_empty(QEMU_D), [("rmdir", None), ("fsync", "hooks")]),
+    ):
+        assert _system_calls(monkeypatch, action) == wanted
+
+
+def test_bluevm_hostwrite_temp_name_taken(tmp_path):
+    # Never into a file that is there already, whoever made it
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    temp = "/etc/modprobe.d/.bluevm-bluevm-vfio.conf.00000001.tmp"
+    build.write(temp, "someone else's\n", 0o666)
+    with _refused("io", VFIO) as caught:
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+    assert caught.value.errno == errno.EEXIST
+    assert (_read(build, temp), _mode(build, temp)) == (b"someone else's\n", 0o666)
+    assert _read(build, VFIO) == OLD
+    # The next name is free
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    assert _read(build, VFIO) == NEW
 
 
 def test_bluevm_hostwrite_verify(tmp_path, monkeypatch):
@@ -643,10 +691,28 @@ def test_bluevm_hostwrite_verify(tmp_path, monkeypatch):
         lambda: build.write(VFIO, OLD),
         lambda: os.chmod(build.local(VFIO), 0o666),
         lambda: os.unlink(build.local(VFIO)),
+        lambda: os.chmod(build.local("/etc/modprobe.d"), 0o775),
     ):
         meddle(change)
         with _refused("verify", VFIO):
             env.writer.atomic_write(VFIO, NEW, 0o644)
+    os.chmod(build.local("/etc/modprobe.d"), 0o755)
+
+    # Even between the look at the new file and the open: "unsafe-path" for
+    # the target would say that nothing was written
+    def replaced(*args, **kwargs):
+        st = look(*args, **kwargs)
+        if stat.S_ISREG(st.st_mode):
+            os.unlink(build.local(VFIO))
+            os.symlink("/srv", build.local(VFIO))
+        return st
+
+    look = os.stat
+    meddle(lambda: monkeypatch.setattr(os, "stat", replaced))
+    with _refused("verify", VFIO):
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+    monkeypatch.setattr(os, "stat", look)
+    assert os.readlink(build.local(VFIO)) == "/srv"
 
 
 ##########
@@ -671,6 +737,112 @@ def test_bluevm_hostwrite_labels(tmp_path):
         env.labeler.check(VFIO)
     with pytest.raises(hostrun.CommandError):
         env.writer.atomic_write(VFIO, NEW, 0o644)
+
+
+def test_bluevm_hostwrite_linked_restorecon(tmp_path):
+    # Fedora's restorecon is a link to setfiles, a name that the Runner
+    # refuses. It refuses it before the change that needs the label
+    env, build = _env(tmp_path)
+    build.tool("modprobe")
+    runner = env.runner
+    for name, program in fakes.TOOL_LINKS.items():
+        assert os.readlink(build.local("/usr/bin/" + name)) == program
+        runner.authorize([hostrun.resolve_tool(env, name), "x"], mutating=True)
+        with pytest.raises(hostrun.ToolMissing, match="not an allowed tool"):
+            runner.authorize(["/usr/bin/" + program, "x"])
+    assert runner.calls == []
+
+    class TargetLabeler(hostwrite.SELinuxLabeler):
+        def tool(self):
+            return "/usr/bin/setfiles"
+
+    build.write(BACKUP, NEW, 0o600)
+    build.write(HOOK, OLD, 0o755)
+    env.labeler = TargetLabeler(env)
+    before = fakes.tree_snapshot(env.root)
+    for change in (
+        lambda: env.writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: env.writer.atomic_copy_in(BACKUP, HOOK, 0o755),
+    ):
+        with pytest.raises(hostrun.ToolMissing, match="setfiles: it is not an allowed tool"):
+            change()
+        assert fakes.tree_snapshot(env.root) == before
+    build.remove(HOOK)
+    os.rmdir(build.local(QEMU_D))
+    before = fakes.tree_snapshot(env.root)
+    with pytest.raises(hostrun.ToolMissing, match="setfiles: it is not an allowed tool"):
+        env.writer.make_dir(QEMU_D, 0o755)
+    assert fakes.tree_snapshot(env.root) == before
+    assert runner.calls == []
+    # Never for the store, which gets no label here
+    env.writer.atomic_write(BACKUP, OLD, 0o600)
+
+
+# (label before, or None; what "restorecon -n -v" prints, with "%s" for the
+# path; label after "restorecon"), all recorded with policycoreutils 3.11
+_HOOK_LABEL = "system_u:object_r:virt_hook_t:s0"
+_RELABELS = [
+    (_HOOK_LABEL, "", _HOOK_LABEL),
+    ("unconfined_u:object_r:virt_hook_t:s0", "", "unconfined_u:object_r:virt_hook_t:s0"),
+    (
+        "system_u:object_r:tmp_t:s0",
+        "Would relabel %s from system_u:object_r:tmp_t:s0 to system_u:object_r:virt_hook_t:s0\n",
+        _HOOK_LABEL,
+    ),
+    (
+        "unconfined_u:object_r:etc_t:s0",
+        "Would relabel %s from unconfined_u:object_r:etc_t:s0 to "
+        "unconfined_u:object_r:virt_hook_t:s0\n",
+        "unconfined_u:object_r:virt_hook_t:s0",
+    ),
+    (
+        "system_u:object_r:container_file_t:s0",
+        "%s not reset as customized by admin to system_u:object_r:container_file_t:s0\n",
+        "system_u:object_r:container_file_t:s0",
+    ),
+    (
+        "system_u:object_r:virt_content_t:s0",
+        "%s not reset as customized by admin to system_u:object_r:virt_content_t:s0\n",
+        "system_u:object_r:virt_content_t:s0",
+    ),
+]
+
+
+@pytest.mark.parametrize(("label", "output", "after"), _RELABELS)
+def test_bluevm_hostwrite_fake_restorecon(tmp_path, label, output, after):
+    env, build = _env(tmp_path)
+    build.write(HOOK, OLD, 0o755)
+    fakes.FakeRestorecon.mislabel(env, HOOK, label=label)
+    tool = "/usr/bin/restorecon"
+    before = fakes.tree_snapshot(env.root)
+    result = env.runner.run([tool, "-n", "-v", HOOK])
+    text = output.replace("%s", HOOK)
+    assert (result.returncode, result.stdout, result.stderr) == (0, text, "")
+    assert env.labeler.check(HOOK) is (not output)
+    assert fakes.tree_snapshot(env.root) == before
+    result = env.runner.run([tool, HOOK], mutating=True)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "")
+    assert env.labeler.context(HOOK) == after
+
+
+@pytest.mark.parametrize("options", [[], ["-n", "-v"]])
+def test_bluevm_hostwrite_fake_restorecon_missing(tmp_path, options):
+    # Also recorded: argv[0] is the name in the message
+    env, _build = _env(tmp_path)
+    for tool in ("/usr/bin/restorecon", "restorecon"):
+        for path, text in (
+            (QEMU_D + "/missing", "open(%s) failed: No such file or directory"),
+            (
+                "/etc/no-such-directory/missing",
+                "SELinux: Could not get canonical path for %s restorecon: "
+                "No such file or directory.",
+            ),
+        ):
+            result = fakes.FakeRestorecon(env)([tool, *options, path], None)
+            wanted = "%s: %s\n" % (tool, text % path)
+            assert (result.returncode, result.stdout, result.stderr) == (255, "", wanted)
+    with pytest.raises(hostrun.CommandError, match="status 255"):
+        env.labeler.check(QEMU_D + "/missing")
 
 
 def test_bluevm_hostwrite_label_warning(tmp_path):
@@ -912,6 +1084,14 @@ def test_bluevm_hostwrite_remove_temp_files(tmp_path):
     ]
     for path in ours + others:
         build.write(path, NEW)
+    before = fakes.tree_snapshot(env.root)
+    env.active_step = None
+    assert env.writer.temp_files(HOOK) == sorted(ours)
+    assert env.writer.temp_files("/etc/libvirt/nowhere/bluevm") == []
+    with pytest.raises(hostrun.HostChangeOutsideStep):
+        env.writer.remove_temp_files(HOOK)
+    assert fakes.tree_snapshot(env.root) == before
+    env.active_step = "a step"
     assert env.writer.remove_temp_files(HOOK) == sorted(ours)
     assert [path for path in ours if os.path.lexists(build.local(path))] == []
     assert [path for path in others if not os.path.lexists(build.local(path))] == []
@@ -967,6 +1147,22 @@ def test_bluevm_hostwrite_make_dir_exists(tmp_path):
     env.trusted_uid += 1
     with _refused("unsafe-path"):
         env.writer.make_dir("/run/bluevm", 0o755)
+
+
+def test_bluevm_hostwrite_make_dir_finish(tmp_path):
+    # What an interrupted call has left, with a file that came in since
+    env, build = _env(tmp_path)
+    build.mkdir(QEMU_D, 0o700)
+    build.write(HOOK, NEW)
+    fakes.FakeRestorecon.mislabel(env, QEMU_D)
+    assert env.writer.make_dir(QEMU_D, 0o755, finish=True) is False
+    assert (_mode(build, QEMU_D), _read(build, HOOK)) == (0o755, NEW)
+    tool = "/usr/bin/restorecon"
+    assert env.runner.calls == [[tool, QEMU_D]]
+    assert env.labeler.context(QEMU_D) == fakes.FakeRestorecon.policy_label(QEMU_D)
+    # Nothing is left to do
+    assert env.writer.make_dir(QEMU_D, 0o755, finish=True) is False
+    assert env.runner.calls == [[tool, QEMU_D]]
 
 
 @pytest.mark.parametrize("point", ["open-parent", "chown", "chmod", "fsync-dir", "label"])
