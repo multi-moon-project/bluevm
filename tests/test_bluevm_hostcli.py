@@ -1219,20 +1219,28 @@ def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
     # without --debug (the GUI), whose stderr stays empty
     log_path = str(tmp_path / "bluevm-host.log")
     warning = "Running as root from /usr/share/virt-manager, which is not owned by root"
-    for argv in (["check", "--setup-only", "--json"], ["check", "--setup-only"]):
-        env = fakes.make_env(tmp_path / str(len(argv)), log_path=log_path)
+    runs = (
+        ["check", "--setup-only", "--json"],
+        ["check", "--setup-only"],
+        ["--debug", "check", "--setup-only", "--json"],
+        ["--debug", "check", "--setup-only"],
+    )
+    for number, argv in enumerate(runs):
+        env = fakes.make_env(tmp_path / str(number), log_path=log_path)
         os.chmod(_local(env, fakes.CODE_DIR), 0o777)
         code, out, err = fakes.run_cli(env, argv)
         os.chmod(_local(env, fakes.CODE_DIR), 0o755)
         assert code == hostcli.EXIT_OK
         if "--json" in argv:
             assert _one_json(out)["exit"] == hostcli.EXIT_OK
+        if argv == ["check", "--setup-only", "--json"]:
             assert err == ""
         else:
-            # Once: the log record stays off stderr without --debug
+            # Once: without --debug the log record stays off stderr, and with
+            # it only the log record goes there
             assert err.count(warning) == 1
     with open(log_path, encoding="utf-8") as f:
-        assert f.read().count(warning) == 2
+        assert f.read().count(warning) == len(runs)
 
 
 #####################################

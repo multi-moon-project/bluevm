@@ -416,8 +416,8 @@ Temuan gelombang 2a, S1, dan gerbang koordinator (21 Desember 2026):
   - aturan POTFILES: bagian 6.7 rancangan wizard dan bagian 12.3 rancangan Fase 4 diselaraskan. File `ui/bluevm-*.ui` hanya wajib terdaftar bila memuat teks terjemahan.
   - Gerbang sesudahnya: seluruh pytest 1807 lolos, 0 gagal, 3 dilewati; 1194 tes blueVM lolos di backend libxml2 dan etree; sesi HERM-1 dengan `HOME` sementara menulis 0 file ke home; lint bersih.
 - [ ] Sisa terbuka S1:
-  - kebijakan polkit memuat 9 aksi, sedangkan `SUBCOMMANDS` baru berisi `check`; S9 menambah tes kesamaan;
-  - peringatan SEC-17 muncul dua kali di stderr pada run `--debug` teks (kosmetik).
+  - kebijakan polkit memuat 9 aksi, sedangkan `SUBCOMMANDS` baru berisi `check`; S9 menambah tes kesamaan.
+- [x] Peringatan SEC-17 ("Running as root from ...") muncul dua kali di stderr pada run `--debug` teks (kosmetik). Diperbaiki 22 Desember 2026: dengan `--debug` hanya baris log yang tampil. Tesnya mencakup keempat gabungan `--debug` dan `--json`, dan terbukti gagal pada perilaku lama.
 
 Temuan minor dari review adversarial (kode ID dipakai di catatan review):
 

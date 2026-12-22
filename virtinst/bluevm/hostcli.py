@@ -668,9 +668,10 @@ def main(argv=None, env=None):
                     "Running as root from %(path)s, which is not owned by root: anyone "
                     "who can write there can run commands as root."
                 ) % {"path": printable(env.code_dir)}
-                out.error(warning)
+                if not args.debug:
+                    out.error(warning)
                 # Also in the privileged log, where a --json run (the GUI) keeps
-                # it too; INFO stays off stderr unless --debug
+                # it too; with --debug, stderr gets it from here
                 log.info("%s", warning)
             if op.changing:
                 return run_operation(env, args, op, out, argv)
