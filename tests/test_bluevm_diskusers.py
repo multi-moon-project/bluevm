@@ -301,6 +301,10 @@ class _Volume:
     [
         pytest.param([(EXISTING_DISK, EXISTING_DISK)], id="itself"),
         pytest.param([(_SNAP, EXISTING_DISK), (EXISTING_DISK, _SNAP)], id="each-other"),
+        # The same file, written with one more slash
+        pytest.param(
+            [(_SNAP, "/" + EXISTING_DISK), ("/" + EXISTING_DISK, _SNAP)], id="other-spelling"
+        ),
         # An old and a new list can have an image twice
         pytest.param([(_SNAP, EXISTING_DISK), (_TOP, _SNAP), (_SNAP, _TOP)], id="further-on"),
     ],

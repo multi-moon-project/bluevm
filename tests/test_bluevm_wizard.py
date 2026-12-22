@@ -1943,6 +1943,29 @@ def test_bluevm_wizard_page_media_shared():
     assert _warnings(problems) == [ERASE_TEXT % USED_DISK, SHARED_TEXT]
 
 
+@pytest.mark.parametrize("disk_path", [None, EXISTING_DISK])
+def test_bluevm_wizard_disk_users_cheap_lists(monkeypatch, disk_path):
+    """
+    The media page and the preview search the lists that the connection
+    already has. Only Create and Start Over read every pool and VM again
+    """
+    session = _Session()
+    asked = []
+
+    def search(conn, path, **kwargs):
+        asked.append((path, kwargs))
+        return disk_users(conn, path, **kwargs)
+
+    monkeypatch.setattr(wizard, "disk_users", search)
+    choices = session.existing(disk_path) if disk_path else session.choices()
+    assert not _errors(session.check(PAGE_MEDIA, choices))
+    assert asked == [(disk_path or NEW_DISK, {})]
+    asked.clear()
+    assert not _errors(session.preview(choices).problems)
+    assert asked
+    assert all(call == (disk_path or NEW_DISK, {}) for call in asked)
+
+
 def test_bluevm_wizard_page_media_running():
     """SAF-08: no tick allows the disk of a running VM"""
     session = _Session()
