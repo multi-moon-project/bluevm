@@ -4,7 +4,7 @@
 > - **Review dan uji coba:** rancangan ini sudah empat kali direview. Di antara review ketiga dan keempat, client Looking Glass B7 dan B8-rc1 dibangun dan dijalankan di container Fedora 45, tanpa Windows dan tanpa kartu grafis sungguhan. Versi 3.1 menjawab 17 temuan review keempat; perbaikannya sudah diperiksa ulang oleh pihak lain (23 Desember 2026). Perubahan teks kecil sesudah pemeriksaan itu belum diperiksa lagi. Tanggapan untuk tiap temuan, perubahan sejak versi 2, dan hal yang belum diperiksa siapa pun ada di bagian 19.
 > - **Rujukan:** `[F: n.m]` menunjuk ke [fakta platform Fase 5](FASE5-FAKTA-PLATFORM.md). Rancangan [Fase 3](FASE3-WIZARD.md) dan [Fase 4](FASE4-BLUEVM-HOST.md) dirujuk per bagian.
 > - **Hardware:** belum ada isi rancangan ini yang dicoba di PC acuan. Hal yang hanya bisa dibuktikan di sana ada di bagian 15.
-> - **Keputusan pemilik:** ada di bagian 16. Selama belum dijawab, berlaku usulannya, kecuali O-L9 (risiko keamanan client B7): yang itu harus dijawab sebelum layar VM pertama kali dibuka dengan Windows sungguhan.
+> - **Keputusan pemilik:** ada di bagian 16. O-L1 (B7), O-L5 (terbuka otomatis), O-L7 (kabel DisplayPort), dan O-L9 (risiko keamanan client B7 diterima, dengan syarat) dijawab pemilik pada 23 Desember 2026. Untuk yang lain berlaku usulannya.
 
 # blueVM Phase 5 design: Looking Glass
 
@@ -136,7 +136,8 @@ berfungsi. Ukur frame time dan latensi input/display, bukan hanya keberhasilan j
 
 ### 2.2 What the owner does, in order
 
-1. **Answer O-L9 (section 16):** may the client B7 be used with this Windows? The answer comes first, because
+1. **Answer O-L9 (section 16):** may the client B7 be used with this Windows? (Done on 2026-12-23 for the
+   reference PC: yes, under two rules.) The answer comes first, because
    "Open VM Screen" can already be needed in step 6. With "no": do not press "Open VM Screen", do not
    finalise the VM, and remove the client if it is already built (section 8.2). Windows then stays usable in
    the console window (section 8.3).
@@ -1831,10 +1832,14 @@ date.
 
 ## 16. Owner decisions
 
-Until the owner answers, the proposal applies. **O-L9 is the exception:** it needs an answer before the VM
-screen is opened with a real Windows for the first time (sections 2.2, 9 and 15). Writing the code does not
-need it. When this design is merged, the coordinator adds these decisions to the list "Butuh keputusan
-pemilik" in PROGRESS.
+**Answered on 2026-12-23**, each time with the proposal: **O-L1** B7; **O-L5** on; **O-L7** the second cable: a
+DisplayPort cable from the NVIDIA card to the same monitor, whose HDMI input stays on the mainboard; **O-L9** yes,
+under the two rules. The owner answered O-L9 knowing that malware in this Windows could perhaps reach the Fedora
+account; this PC is for tests and holds no important files. So L2c does not start before a final B8 exists.
+
+For the others the proposal applies until the owner answers. O-L9 had to be answered before the VM screen is
+opened with a real Windows for the first time (sections 2.2, 9 and 15). The list "Butuh keputusan pemilik" in
+PROGRESS holds the same answers.
 
 | # | Decision | Proposal (cautious) | The alternative and its price |
 |---|---|---|---|
