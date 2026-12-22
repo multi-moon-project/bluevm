@@ -15,7 +15,8 @@ The hook that libvirt runs for every operation of every qemu VM.
 Only VMs with blueVM's metadata are its business. At "prepare" it refuses
 a VM that would take a device the host needs (guard_domain()), then adds
 the huge pages that the VM lacks to the kernel's pool; at "release" it
-gives exactly those pages back. A ledger file in /run/bluevm/hugepages
+gives exactly those pages back, or hands them over to a VM that starts just
+then and has counted on them. A ledger file in /run/bluevm/hugepages
 records them, written before each change of the pool: after an
 interruption at any point the next operation, of whichever VM, finishes
 it, and no page is given back twice.
@@ -91,6 +92,8 @@ _MAX_STACK = 8
 _KEYBOARD_KEYS = 0xFFFFFFFE
 _BUS_BLUETOOTH = "0005"
 _ESP_MOUNTS = ("/boot/efi", "/efi")
+# KiB -> the --page-size of "bluevm-host hugepages alloc"; x86 has no others
+_PAGE_SIZE_OPTIONS = {2048: "2M", 1048576: "1G"}
 _MAX_REASONS = 5
 
 # str.format() templates with named fields only. hugepagecmd.HOOK_CODE_TEXT
@@ -118,8 +121,8 @@ MESSAGES = {
     "low-memory": (
         "starting VM '{name}' needs {need} of free memory for {pages} huge pages plus about "
         "{overhead} for QEMU; the host has {available} available and must keep {floor}. Close "
-        "applications, choose the balanced profile, or reserve the pages right after boot with "
-        "'sudo bluevm-host hugepages alloc --profile default'."
+        "applications, choose a profile with less memory, or reserve the pages right after boot "
+        "with '{command}'."
     ),
     "lock-timeout": (
         "another huge page operation of blueVM did not finish within {seconds} s; try again."
@@ -128,13 +131,13 @@ MESSAGES = {
         "could not reserve {wanted} huge pages of {size} KiB for VM '{name}' (got {got} after "
         "compaction and one retry); the VM was not started. The free memory is too fragmented: "
         "close applications or restart the host, or reserve the pages right after boot with "
-        "'sudo bluevm-host hugepages alloc --profile default'."
+        "'{command}'."
     ),
     "alloc-no-memory": (
         "could not reserve {wanted} huge pages of {size} KiB for VM '{name}' (got {got} after "
         "compaction and one retry); the VM was not started. The memory ran out: close "
-        "applications, choose the balanced profile, or reserve the pages right after boot with "
-        "'sudo bluevm-host hugepages alloc --profile default'."
+        "applications, choose a profile with less memory, or reserve the pages right after boot "
+        "with '{command}'."
     ),
     "manual-alloc-failed": (
         "could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
@@ -1837,6 +1840,15 @@ class Ledger:
         """
         return sum(e["needed"] for e in self._others(page_kib, exclude) if self.is_starting(e))
 
+    def waiting(self, page_kib, exclude=None):
+        """
+        The entries of the VMs between "prepare" and "started", sorted by
+        name. While the lock is held, an "allocating" one is not among them:
+        its "prepare" is over and failed.
+        """
+        entries = [e for e in self._others(page_kib, exclude) if e["state"] == "starting"]
+        return [entry for entry in entries if self.is_starting(entry)]
+
     def protected_pages(self, page_kib, exclude=None):
         """The pages that the other ledgers added; a release leaves them in the pool"""
         return sum(entry["added"] for entry in self._others(page_kib, exclude))
@@ -2002,9 +2014,16 @@ def _release_entry(entry, io, ledger, lines):
     other ledgers stay, also when somebody changed the pool by hand. After
     HookError "pool-write-failed" the ledger is still there, and the next
     release tries again.
+
+    A VM that starts right now has counted the free pages, perhaps those of
+    ``entry`` too. Only what it and others like it do not need goes back; the
+    rest stays in the pool, and _hand_over() gives it to their ledgers. An
+    interrupted operation has nothing for them: its numbers already leave
+    them their pages, and nobody can have counted others since.
     """
     key, size = entry_key(entry), entry["page_kib"]
-    persistent = io.read_pool(size).persistent
+    pool = io.read_pool(size)
+    persistent = pool.persistent
     protected = ledger.protected_pages(size, exclude=key)
     if entry["state"] == "releasing":
         target = max(entry["target"], protected)
@@ -2018,10 +2037,20 @@ def _release_entry(entry, io, ledger, lines):
             added = max(0, min(added, persistent - entry["persistent_before"]))
         target = max(persistent - added, protected)
         if persistent > target:
-            releasing = dict(entry, state="releasing", pool_at_release=persistent, target=target)
-            ledger.save(releasing)
+            waiting = ledger.waiting(size, exclude=key) if entry["state"] != "allocating" else []
+            keep = 0
+            if waiting:
+                spare = max(0, pool.available - sum(other["needed"] for other in waiting))
+                keep = max(0, persistent - target - spare)
+                target += keep
+            # This ledger first: no page may ever be in two of them
+            releasing = dict(entry, state="releasing", added=persistent - target)
+            ledger.save(dict(releasing, pool_at_release=persistent, target=target))
+            if keep:
+                _hand_over(keep, waiting, ledger, lines)
     if persistent <= target:
-        # Nothing is ours, or the interrupted release got this far
+        # Nothing is ours, all of it is handed over, or the interrupted
+        # release got this far
         ledger.delete(key)
         return 0
     try:
@@ -2037,6 +2066,24 @@ def _release_entry(entry, io, ledger, lines):
         lines.info("%d pages are still in use; the kernel frees them later" % (pool.nr - target))
     ledger.delete(key)
     return persistent - target
+
+
+def _hand_over(pages, waiting, ledger, lines):
+    """
+    Add ``pages`` that stay in the pool to the ledgers of the VMs that wait
+    for them, the entries ``waiting``: to each what it lacks, in this order.
+    The first one gets the rest too, which there is when some of the pages
+    are still in use; its own release gives them back.
+    """
+    shares = []
+    for entry in waiting:
+        lacking = max(0, entry["needed"] - entry["added"])
+        shares.append(min(lacking, pages - sum(shares)))
+    shares[0] += pages - sum(shares)
+    for entry, share in zip(waiting, shares):
+        if share:
+            ledger.save(dict(entry, added=entry["added"] + share))
+            lines.info("left %d huge pages to %s, which is starting" % (share, entry_key(entry)))
 
 
 def _finish_interrupted(io, ledger, lines, own=None):
@@ -2072,14 +2119,26 @@ def _finish_interrupted(io, ledger, lines, own=None):
     return results
 
 
-def _capacity_error(domain, code, numbers, needed, size, mem):
+def _reserve_command(memory_kib, page_kib, default):
+    """
+    The "bluevm-host hugepages alloc" for the pages of a VM, in whole GiB, as
+    in the advice of the check "hugepages-capacity"
+    """
+    command = "sudo bluevm-host hugepages alloc --gib %d" % pages_needed(memory_kib, 1048576)
+    if page_kib != default:
+        option = _PAGE_SIZE_OPTIONS.get(page_kib, "%dK" % page_kib)
+        command += " --page-size %s" % option
+    return command
+
+
+def _capacity_error(domain, code, numbers, needed, size, mem, command):
     """The HookError for a refusal of capacity()"""
     fields = dict(numbers, name=domain.name, overhead=_size_text(overhead_kib(domain)))
     if code == "host-too-small":
         fields.update(need=_size_text(needed * size), total=_size_text(mem["MemTotal"]))
         return HookError(code, floor=_size_text(HOST_MIN_KIB), **fields)
     fields.update(pages=numbers["shortfall"], need=_size_text(numbers["shortfall"] * size))
-    fields.update(available=_size_text(mem["MemAvailable"]))
+    fields.update(available=_size_text(mem["MemAvailable"]), command=command)
     return HookError(code, floor=_size_text(MIN_AVAILABLE_AFTER_KIB), **fields)
 
 
@@ -2101,6 +2160,7 @@ def prepare_pages(domain, io, ledger, log):
         raise HookError("no-hugetlbfs-mount", size=size)
     needed = pages_needed(domain.memory_kib, size)
     overhead = overhead_kib(domain)
+    command = _reserve_command(domain.memory_kib, size, default)
 
     def check(pool, pending):
         # MemAvailable is read again under the lock: others, and the release
@@ -2108,15 +2168,27 @@ def prepare_pages(domain, io, ledger, log):
         mem = io.meminfo()
         numbers = capacity(mem, pool, needed, size, overhead, pending)
         if numbers["refusal"]:
-            raise _capacity_error(domain, numbers["refusal"], numbers, needed, size, mem)
+            raise _capacity_error(domain, numbers["refusal"], numbers, needed, size, mem, command)
         return numbers["shortfall"]
 
     def failure(got, ran_out):
         if ran_out:
             return HookError(
-                "alloc-no-memory", name=domain.name, size=size, wanted=shortfall, got=got
+                "alloc-no-memory",
+                name=domain.name,
+                size=size,
+                wanted=shortfall,
+                got=got,
+                command=command,
             )
-        return HookError("alloc-failed", name=domain.name, size=size, wanted=shortfall, got=got)
+        return HookError(
+            "alloc-failed",
+            name=domain.name,
+            size=size,
+            wanted=shortfall,
+            got=got,
+            command=command,
+        )
 
     # A host that is too small needs no lock to be told so
     check(Pool(needed, needed, 0, 0, 0), 0)

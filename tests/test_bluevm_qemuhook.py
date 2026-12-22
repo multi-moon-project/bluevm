@@ -12,6 +12,7 @@ test-driver connection.
 """
 
 import ast
+import collections
 import contextlib
 import errno
 import fcntl
@@ -19,6 +20,7 @@ import functools
 import io
 import itertools
 import json
+import math
 import os
 import random
 import re
@@ -282,8 +284,9 @@ class Host:
 
     def ledgers(self):
         """{key: state} of the ledger files, all of them valid"""
-        assert not [item.reason for item in self.ledger.files() if item.status != "valid"]
-        return {item.key: item.entry["state"] for item in self.ledger.files()}
+        files = self.ledger.files()
+        assert not [item.reason for item in files if item.status != "valid"]
+        return {item.key: item.entry["state"] for item in files}
 
     def errors(self):
         return [text for level, text in self.log.lines if level == "error"]
@@ -1748,7 +1751,8 @@ def test_bluevm_qemuhook_memory_runs_out(host, monkeypatch, capsys, less, ran_ou
     err = capsys.readouterr().err
     assert "could not reserve 12288 huge pages of 2048 KiB" in err
     assert "for VM 'win11-nvidia' (got %d after" % got in err
-    assert ("The memory ran out: close applications, choose the balanced profile" in err) is ran_out
+    advice = "The memory ran out: close applications, choose a profile with less memory, or"
+    assert (advice in err) is ran_out
     assert ("The free memory is too fragmented" in err) is not ran_out
     assert host.errors()[-1].endswith("(alloc-no-memory)" if ran_out else "(alloc-failed)")
     assert host.pool() == (0, 0, 0)
@@ -1942,12 +1946,46 @@ def test_bluevm_qemuhook_low_memory(host, capsys):
     err = capsys.readouterr().err
     assert "starting VM 'win11-nvidia' needs 24.0 GiB of free memory for 12288 huge pages" in err
     assert "about 544 MiB for QEMU; the host has 26.5 GiB available and must keep 2.0 GiB" in err
-    assert "sudo bluevm-host hugepages alloc --profile default" in err
+    assert "must keep 2.0 GiB. Close applications, choose a profile with less memory, or" in err
     assert host.errors()[-1].endswith("(low-memory)")
     assert not host.io.writes
     assert not host.ledgers()
     host.builder.meminfo(32 * GIB, floor)
     assert host.run("prepare") == 0
+
+
+@pytest.mark.parametrize("code", ["low-memory", "alloc-failed", "alloc-no-memory"])
+@pytest.mark.parametrize(
+    ("gib", "page_kib", "default", "options"),
+    [
+        # What this VM needs, in whole GiB: more would be lost to the desktop
+        (24, None, SIZE, "--gib 24"),
+        (16, SIZE, SIZE, "--gib 16"),
+        (15 + 2 / 1024, None, SIZE, "--gib 16"),
+        # Pages of the default size are no use to a VM with others
+        (16, GIB_PAGE, SIZE, "--gib 16 --page-size 1G"),
+        (16, SIZE, GIB_PAGE, "--gib 16 --page-size 2M"),
+        (16, None, GIB_PAGE, "--gib 16"),
+        # x86 has no such pages, and "alloc" says which ones it knows
+        (16, 64, SIZE, "--gib 16 --page-size 64K"),
+    ],
+)
+def test_bluevm_qemuhook_reserve(host, monkeypatch, capsys, code, gib, page_kib, default, options):
+    size = page_kib or default
+    available = 28 * GIB if code != "low-memory" else 17 * GIB
+    host.builder.meminfo(32 * GIB, available, hugepagesize_kib=default)
+    host.builder.hugepage_pool(size)
+    host.builder.mounts([("none", "/mnt", "hugetlbfs", "rw,pagesize=%dK" % size)])
+    host.io.contiguous_pages = 1
+    if code == "alloc-no-memory":
+        _memory_taken(host, monkeypatch, GIB)
+    backing = "<hugepages/>"
+    if page_kib is not None:
+        backing = "<hugepages><page size='%d' unit='KiB'/></hugepages>" % page_kib
+    assert host.run("prepare", _domain(memory_gib=gib, backing=backing)) == 1
+    assert host.errors()[-1].endswith("(%s)" % code)
+    advice = "or reserve the pages right after boot with 'sudo bluevm-host hugepages alloc %s'.\n"
+    assert capsys.readouterr().err.endswith(advice % options)
 
 
 def test_bluevm_qemuhook_host_too_small(host, capsys):
@@ -2072,9 +2110,12 @@ def test_bluevm_qemuhook_two_vms_together(big, monkeypatch):
         _taken_meanwhile(big, patch, INSTALL_PAGES)
         assert big.prepare(8, OTHER)["added"] == 4096
     assert big.pool() == (INSTALL_PAGES + 4096, 4096, 0)
+    big.started()
     big.release(OTHER)
     big.io.set_in_use(SIZE, 0)
+    big.release()
     # With one page more taken it has not
+    big.prepare(16)
     with monkeypatch.context() as patch:
         _taken_meanwhile(big, patch, INSTALL_PAGES + 1)
         with pytest.raises(HookError) as excinfo:
@@ -2109,6 +2150,26 @@ def test_bluevm_qemuhook_pending_states(big):
     assert big.ledger.pending_need(SIZE) == 0
     big.ledger.save(dict(big.ledger.load(MANUAL), state="allocating"))
     assert big.ledger.pending_need(SIZE) == 0
+
+
+def test_bluevm_qemuhook_waiting(big):
+    # Those that a release leaves pages to: only a "prepare" that is over
+    big.prepare(8, OTHER)
+    big.env.boottime.set(big.env.boottime() + 5)
+    big.prepare(16)
+    first, second = big.ledger.load(UUID), big.ledger.load(OTHER)
+    # By name, whoever came first
+    assert big.ledger.waiting(SIZE) == [first, second]
+    assert big.ledger.waiting(SIZE, exclude=UUID) == [second]
+    assert big.ledger.waiting(GIB_PAGE) == []
+    for state in ("allocating", "running", "releasing"):
+        big.ledger.save(dict(first, state=state, pool_at_release=1))
+        assert big.ledger.waiting(SIZE) == [second]
+    big.alloc(5)
+    big.env.boottime.set(second["created"] + 899)
+    assert big.ledger.waiting(SIZE) == [second]
+    big.env.boottime.set(second["created"] + 900)
+    assert big.ledger.waiting(SIZE) == []
 
 
 @pytest.mark.parametrize("case", ["running", "stale", "other-size"])
@@ -2694,172 +2755,700 @@ def test_bluevm_qemuhook_stale_interrupted(big):
     assert len(big.errors()) == 2
 
 
-class _Life:
+############################################
+# One VM stops while another one starts    #
+############################################
+
+
+def _ran(host, gib, uuid=UUID):
+    """A VM that ran and is gone; libvirt will say "release" in a moment"""
+    host.prepare(gib, uuid)
+    host.io.set_in_use(SIZE, gib * GIB // SIZE)
+    host.started(uuid)
+    host.io.set_in_use(SIZE, 0)
+
+
+@pytest.mark.parametrize("foreign", [0, 1000])
+@pytest.mark.parametrize("gib", [4, 8, 12])
+def test_bluevm_qemuhook_handover(big, foreign, gib):
+    # The second VM counted the free pages of the first one. They stay for
+    # it, and its own release gives them back; what it does not need goes.
+    big.set_pool(foreign)
+    _ran(big, 8)
+    needed = gib * GIB // SIZE
+    added = max(0, needed - 4096)
+    assert big.prepare(gib, OTHER)["added"] == added
+    before = big.ledger.load(OTHER)
+    now = big.env.boottime() + 60
+    big.env.boottime.set(now)
+    big.log.lines.clear()
+    left = min(needed, 4096) - foreign
+    assert big.release() == {"freed": 4096 - foreign - left, "page_kib": SIZE}
+    assert big.log.lines == [
+        ("info", "left %d huge pages to %s, which is starting" % (left, OTHER)),
+        ("info", "gave back %d huge pages of 2048 KiB" % (4096 - foreign - left)),
+    ]
+    assert big.ledger.load(OTHER) == dict(before, added=added + left, updated=now)
+    assert big.ledgers() == {OTHER: "starting"}
+    # Its QEMU finds them at the first try
+    assert big.pool() == (needed, needed, 0)
+    big.io.set_in_use(SIZE, needed)
+    big.started(OTHER)
+    assert big.ledger.load(OTHER)["added"] == added + left
+    big.io.set_in_use(SIZE, 0)
+    assert big.release(OTHER)["freed"] == needed - foreign
+    assert big.pool() == (foreign, foreign, 0)
+    assert not big.ledgers()
+
+
+@pytest.mark.parametrize("stops", [UUID, OTHER, THIRD])
+def test_bluevm_qemuhook_handover_two(big, stops):
+    # Two VMs start meanwhile. With 1000 pages of nobody there are fewer than
+    # both of them lack: the first one by name gets all of its pages, whoever
+    # started first.
+    big.set_pool(1000)
+    _ran(big, 8, stops)
+    first, second = sorted({UUID, OTHER, THIRD} - {stops})
+    assert big.prepare(4, second)["added"] == 0
+    assert big.prepare(8, first)["added"] == 2048
+    assert big.release(stops)["freed"] == 0
+    assert big.ledger.load(first)["added"] == 4096
+    assert big.ledger.load(second)["added"] == 3096 - 2048
+    assert big.pool() == (6144, 6144, 0)
+    big.io.set_in_use(SIZE, 6144)
+    for uuid in (first, second):
+        big.started(uuid)
+    big.io.set_in_use(SIZE, 0)
+    # The last one that stops leaves nothing behind
+    assert big.release(second)["freed"] == 1048
+    assert big.release(first)["freed"] == 4096
+    assert big.pool() == (1000, 1000, 0)
+    assert not big.ledgers()
+
+
+@pytest.mark.parametrize(
+    ("pages", "waiting", "added"),
+    [
+        # (needed, added) of the two VMs that wait, by name, and what they have then
+        (0, [(500, 500), (400, 400)], [500, 400]),
+        (100, [(500, 0), (400, 0)], [100, 0]),
+        (600, [(500, 0), (400, 0)], [500, 100]),
+        (600, [(500, 450), (400, 100)], [500 + 250, 400]),
+        # What nobody lacks goes to the first one too
+        (600, [(500, 500), (400, 400)], [500 + 600, 400]),
+        # One that has more than it needs keeps all of it
+        (100, [(500, 800), (400, 100)], [800, 200]),
+        (400, [(500, 800), (400, 100)], [800 + 100, 400]),
+    ],
+)
+def test_bluevm_qemuhook_handover_shares(big, pages, waiting, added):
+    # All of the pages are in use, so none can go
+    big.set_pool(pages + sum(each for _needed, each in waiting), free=0)
+    big.ledger.save(_entry(added=pages))
+    for uuid, (needed, each) in zip((OTHER, THIRD), waiting):
+        big.ledger.save(_entry(uuid, needed=needed, added=each, state="starting"))
+    saved = len(big.ledger.writes)
+    assert big.release()["freed"] == 0
+    assert [big.ledger.load(uuid)["added"] for uuid in (OTHER, THIRD)] == added
+    # Only the ledgers that get some are written, and all of them after the
+    # first one, which must not have these pages any more
+    changed = [uuid for uuid, old, new in zip((OTHER, THIRD), waiting, added) if old[1] != new]
+    writes = [("save", UUID), *(("save", uuid) for uuid in changed)] if pages else []
+    assert big.ledger.writes[saved + 1 :] == [*writes, ("delete", UUID)]
+    assert not big.io.writes
+
+
+@pytest.mark.parametrize("reserved", [False, True])
+def test_bluevm_qemuhook_handover_in_use(big, reserved):
+    # QEMU may still hold pages at "release". They are no pages for the VMs
+    # that start: the kernel would take the free ones for them. So the first
+    # of those VMs keeps them until it stops, more than it needs.
+    big.prepare(8, THIRD)
+    big.io.set_in_use(SIZE, 0 if reserved else 4096, reserved=4096 if reserved else 0)
+    big.started(THIRD)
+    big.prepare(4, UUID)
+    big.prepare(4, OTHER)
+    assert big.pool()[0] == 4096 + 2 * 2048
+    big.log.lines.clear()
+    assert big.release(THIRD)["freed"] == 0
+    assert big.log.lines == [
+        ("info", "left 4096 huge pages to %s, which is starting" % UUID),
+        ("info", "gave back 0 huge pages of 2048 KiB"),
+    ]
+    assert [big.ledger.load(uuid)["added"] for uuid in (UUID, OTHER)] == [2048 + 4096, 2048]
+    assert big.io.read_pool(SIZE).available == 4096
+    big.io.set_in_use(SIZE, 4096, reserved=0)
+    big.started()
+    big.started(OTHER)
+    big.io.set_in_use(SIZE, 2048)
+    assert big.release()["freed"] == 6144
+    assert big.pool() == (2048, 0, 0)
+    big.io.set_in_use(SIZE, 0)
+    big.release(OTHER)
+    assert big.pool() == (0, 0, 0)
+
+
+def test_bluevm_qemuhook_handover_not_started_yet(big):
+    # QEMU has its pages, but "started" has not come: the hook cannot tell
+    # that from a VM that waits, and leaves too many pages, never too few
+    _ran(big, 12)
+    big.prepare(8, OTHER)
+    big.io.set_in_use(SIZE, 4096)
+    assert big.release()["freed"] == 0
+    assert big.ledger.load(OTHER)["added"] == 6144
+    big.started(OTHER)
+    big.io.set_in_use(SIZE, 0)
+    assert big.release(OTHER)["freed"] == 6144
+    assert big.pool() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("case", ["running", "stale", "other-size", "dead"])
+def test_bluevm_qemuhook_handover_nobody(big, monkeypatch, case):
+    # Another VM has a ledger too, but it does not wait for these pages
+    size = {"page_kib": GIB_PAGE} if case == "other-size" else {}
+    _ran(big, 8)
+    big.builder.hugepage_pool(GIB_PAGE)
+    big.set_pool(4096 + 2048)
+    dead = {"state": "allocating", "persistent_before": 4096, "target": 6144}
+    changes = {"running": {"state": "running"}, "dead": dead}.get(case, {"state": "starting"})
+    big.ledger.save(_entry(OTHER, needed=6144, added=2048, **dict(size, **changes)))
+    if case == "stale":
+        big.env.boottime.set(900.0 + 900)
+    if case == "dead":
+        # Its "prepare" died. This release cannot finish it, and that must
+        # not turn it into a VM that waits.
+        protected_pages = big.ledger.protected_pages
+        answers = iter([OSError(errno.EIO, "bad luck")])
+        monkeypatch.setattr(
+            big.ledger,
+            "protected_pages",
+            lambda *args, **kwargs: _raise_next(answers) or protected_pages(*args, **kwargs),
+        )
+    before = big.ledger.load(OTHER)
+    assert big.release()["freed"] == 4096
+    assert big.pool() == (2048, 2048, 0)
+    assert big.ledger.load(OTHER) == before
+    assert len(big.errors()) == (case == "dead")
+
+
+def _raise_next(errors):
+    for error in errors:
+        raise error
+
+
+def test_bluevm_qemuhook_handover_unfinished(big):
+    # What an operation that died has added goes back whole, even if another
+    # VM has not said yet that it runs: nobody can have counted these pages
+    big.prepare(4, OTHER)
+    big.io.set_in_use(SIZE, 2048)
+    assert _interrupted(big, functools.partial(big.prepare, 8), 2, "before")
+    assert big.pool() == (8192, 6144, 0)
+    assert big.release()["freed"] == 6144
+    assert big.ledger.load(OTHER)["added"] == 2048
+    big.started(OTHER)
+    big.io.set_in_use(SIZE, 0)
+    assert big.release(OTHER)["freed"] == 2048
+    # A release that died has left the pages already that others need
+    _ran(big, 8)
+    big.prepare(4, OTHER)
+    assert big.ledger.load(OTHER)["added"] == 0
+    assert _interrupted(big, big.release, 2, "before")
+    assert big.ledger.load(OTHER)["added"] == 2048
+    big.io.set_in_use(SIZE, 2048)
+    assert big.stale(UUID) == [{"key": UUID, "freed": 2048, "kept": None}]
+    assert big.ledger.load(OTHER)["added"] == 2048
+    assert big.pool() == (2048, 0, 0)
+
+
+def test_bluevm_qemuhook_handover_refused(big):
+    # The pool cannot be lowered: what the other VM got is not in the first
+    # ledger any more, and the rest goes with the next release
+    _ran(big, 8)
+    big.prepare(4, OTHER)
+    big.io.raise_on_set = errno.EACCES
+    with pytest.raises(HookError) as excinfo:
+        big.release()
+    assert excinfo.value.code == "pool-write-failed"
+    assert big.ledgers() == {UUID: "running", OTHER: "starting"}
+    assert [big.ledger.load(uuid)["added"] for uuid in (UUID, OTHER)] == [2048, 2048]
+    assert big.pool() == (4096, 4096, 0)
+    big.io.raise_on_set = None
+    assert big.release()["freed"] == 2048
+    assert big.pool() == (2048, 2048, 0)
+    assert big.release(OTHER)["freed"] == 2048
+    assert big.pool() == (0, 0, 0)
+
+
+def test_bluevm_qemuhook_handover_chain(big):
+    # The VM that got the pages does not start after all, and a third one has
+    # counted them meanwhile; the first one starts again without a "release"
+    _ran(big, 8)
+    big.prepare(8, OTHER)
+    assert big.release()["freed"] == 0
+    assert big.prepare(4, THIRD)["added"] == 2048
+    big.env.boottime.set(big.env.boottime() + 850)
+    assert big.prepare(8)["added"] == 4096
+    # Too late for these two, but not for the first one
+    big.env.boottime.set(big.env.boottime() + 100)
+    assert big.release(OTHER)["freed"] == 4096
+    assert big.release(THIRD)["freed"] == 2048
+    assert big.pool() == (4096, 4096, 0)
+    big.io.set_in_use(SIZE, 4096)
+    big.started()
+    # Its ledger stays until it starts again, just when another one does
+    big.io.set_in_use(SIZE, 0)
+    assert big.prepare(8, OTHER)["added"] == 0
+    big.log.lines.clear()
+    assert big.prepare(8)["added"] == 4096
+    assert big.log.lines[:2] == [
+        ("info", "left 4096 huge pages to %s, which is starting" % OTHER),
+        ("info", "an earlier run was never released; gave back 0 pages"),
+    ]
+    assert big.pool() == (8192, 8192, 0)
+    for uuid in (UUID, OTHER):
+        assert big.release(uuid)["freed"] == 4096
+    assert big.pool() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("waiting", [1, 2])
+@pytest.mark.parametrize("then", ["started", "prepare", "alloc"])
+def test_bluevm_qemuhook_handover_interrupted(tmp_path, waiting, then):
     """
-    What happens on a host, in an order that ``rng`` picks: VMs start and
-    stop, and pages are reserved by hand and given back. SELinux refuses the
-    pool writes of some hooks. One dies at the write ``number`` of all of
-    them (``how`` as for _interrupted()), and perhaps another one later.
+    The release dies at any of its writes, and then the other VMs run, the
+    first one starts again, or somebody reserves pages. Every QEMU finds its
+    pages, and in the end each page goes back once, but those that were on
+    their way from one ledger to another: they are in none and stay.
+    """
+    host = Host(tmp_path, build=_only_pages)
+    uuids = (OTHER, THIRD)[:waiting]
+    # 300 of the pages belong to nobody
+    shares = [1024, 1024 - 300][-waiting:]
+    spare = 3072 - waiting * 1024
+    # Those that get the shares, and this ledger before, the pool, and the end
+    writes = waiting + 3
+    for number, how in itertools.product(range(writes + 1), ("before", "halfway", "after")):
+        host.set_pool(300)
+        host.builder.meminfo(128 * GIB, 120 * GIB)
+        _ran(host, 6)
+        for uuid in uuids:
+            assert host.prepare(2, uuid)["added"] == 0
+        done = _interrupted(host, host.release, number, how)
+        assert done is (number < writes)
+        written = number + (how == "after") if done else writes
+        lost = sum(shares[written - 1 :]) if written else 0
+        assert host.pool()[0] == 3072 - (spare if written >= writes - 1 else 0)
+        counted = sum(item.entry["added"] for item in host.ledger.files())
+        if written == writes - 1:
+            # Its pages are gone, only its ledger is still there
+            counted -= spare
+        assert counted == host.pool()[0] - 300 - lost, (number, how)
+        # The rest of its life
+        if then == "prepare":
+            host.prepare(2)
+        if then == "alloc":
+            host.alloc(10)
+        assert host.io.read_pool(SIZE).available >= waiting * 1024
+        host.io.set_in_use(SIZE, waiting * 1024)
+        for uuid in uuids:
+            host.started(uuid)
+        host.io.set_in_use(SIZE, 0)
+        for uuid in (*uuids, UUID):
+            host.release(uuid)
+        host.free()
+        assert host.pool() == (300 + lost, 300 + lost, 0), (number, how)
+        assert host.available() == 120 * GIB - lost * SIZE
+        assert not host.ledgers()
+        assert not host.errors()
+
+
+######################################
+# Whatever happens, in every order   #
+######################################
+
+UNFINISHED = {"allocating", "releasing"}
+
+# {where a VM is: {what can happen to it: where it is then}}. It "waits" from
+# "prepare" until QEMU "has" its pages. When it has "ended", libvirt says
+# "release" sooner or later, or never, or while a QEMU that is gone still has
+# its pages ("ending").
+LIFE = {
+    "off": {"prepare": "waits"},
+    "waits": {"QEMU starts": "has", "QEMU does not start": "ended"},
+    "has": {"started": "runs", "started, but no lock": "runs", "QEMU ends": "ended"},
+    "runs": {"QEMU ends": "ended", "QEMU ends slowly": "ending"},
+    "ended": {"release": "off", "prepare": "waits"},
+    "ending": {"release": "released"},
+    "released": {"QEMU is gone": "off"},
+}
+
+
+class _Lives:
+    """
+    What can happen on ``host`` to the VMs ``needs`` ({UUID: GiB}), which
+    start at most ``starts`` times each, while ``manual`` pages are reserved
+    and given back beside them, and somebody changes the pool by hand
+    ``changes`` times. After each event the pool must hold what the ledgers
+    say, and every QEMU must find its pages at the first try.
     """
 
-    def __init__(self, host, rng, number=None, how=None):
-        self.host = host
-        self.rng = rng
-        self.number, self.how = number, how
-        # How often a hook may not write to the pool
-        self.refusals = 0.15
+    def __init__(self, host, needs, starts=math.inf, manual=0, changes=0):
+        self.host, self.needs, self.manual, self.changes = host, needs, manual, changes
+        self.starts = dict.fromkeys(needs, starts)
+        self.phases = dict.fromkeys(needs, "off")
         pool = host.io.read_pool(SIZE)
-        # Pages of nobody, and how many of them somebody uses
-        self.foreign, self.in_use = pool.nr, pool.nr - pool.free
-        # {UUID: the pages that its QEMU will take, or has}
-        self.starting, self.running = {}, {}
-        # libvirt will say "release" for these later
-        self.late = []
-        # Something went wrong. A VM that is gone may have left its ledger:
-        # its pages look free, and when they go a QEMU that starts misses them.
-        self.trouble = False
+        # The pages in no ledger, and how many of them somebody uses
+        self.nobodys, self.in_use = pool.nr, pool.nr - pool.free
+        # Somebody took pages out of the pool by hand
+        self.lowered = False
+        # How often a release left pages to another VM
+        self.left = 0
 
-    def writes(self):
-        """How many writes the hook has made so far"""
-        saved = [item for item in self.host.ledger.writes if item[0] != "lock"]
-        return len(self.host.io.writes + saved)
+    def vms(self, *phases):
+        return [uuid for uuid, phase in self.phases.items() if phase in phases]
 
-    def hook(self, call, *args):
-        """Run a hook or a command; False when it is refused or dies"""
-        done = []
-        number = None if self.number is None else self.number - self.writes()
-        refused = self.rng.random() < self.refusals
-        self.host.io.raise_on_set = errno.EACCES if refused else None
-        died = _interrupted(self.host, lambda: done.append(call(*args)), number, self.how)
-        if died:
-            self.number = self.rng.choice((None, self.writes() + self.rng.randrange(8)))
-        self.trouble = self.trouble or refused or died
-        return bool(done)
+    def events(self):
+        """(name, VM or None, the call) of all that can happen now"""
+        calls = {
+            "prepare": self._prepare,
+            "QEMU starts": self._qemu_starts,
+            "started": self.host.started,
+            "release": self.host.release,
+        }
+        for uuid, phase in self.phases.items():
+            for name in LIFE[phase]:
+                if name != "prepare" or self.starts[uuid]:
+                    yield name, uuid, functools.partial(calls.get(name, str), uuid)
+        states = self.host.ledgers()
+        gone = [uuid for uuid in self.vms("off", "ended", "ending", "released") if uuid in states]
+        yield "free --stale", None, functools.partial(self.host.stale, *gone)
+        if MANUAL in states:
+            yield "free", None, self.host.free
+        elif self.manual:
+            yield "alloc", None, functools.partial(self.host.alloc, self.manual)
+        # In the middle of an operation nobody can tell whose the pages are
+        if self.changes and not UNFINISHED.intersection(states.values()):
+            for pages in (512, -512, -100000):
+                yield "by hand", None, functools.partial(self._change, pages)
 
-    def use_pages(self):
-        self.host.io.set_in_use(SIZE, self.in_use + sum(self.running.values()))
+    def _prepare(self, uuid):
+        self.starts[uuid] -= 1
+        self.host.prepare(self.needs[uuid], uuid)
 
-    # What can happen
+    def _qemu_starts(self, uuid):
+        if self.host.io.read_pool(SIZE).available < self.needs[uuid] * GIB // SIZE:
+            assert self.lowered, "QEMU does not find its pages"
+            raise HookError("internal", error="Cannot allocate memory")
 
-    def prepare(self, uuid):
-        self.late = [other for other in self.late if other != uuid]
-        gib = self.rng.choice((1, 2, 3))
-        if self.hook(self.host.prepare, gib, uuid):
-            self.starting[uuid] = gib * GIB // SIZE
-        else:
-            # libvirt says "release" now or, after hooks of other VMs, a
-            # little later. It never does when it was stopped as well.
-            self.rng.choice((self.release, self.late.append, str))(uuid)
+    def _change(self, pages):
+        """Somebody adds ``pages`` or takes some; nothing refuses or interrupts that"""
+        before = self.host.pool()[0]
+        self.host.io.raise_on_set = None
+        type(self.host.io).set_persistent(self.host.io, SIZE, max(0, before + pages))
+        self.nobodys += self.host.pool()[0] - before
+        self.lowered = self.lowered or pages < 0
+        self.changes -= 1
 
-    def started(self, uuid):
-        pages = self.starting.pop(uuid)
-        if self.host.io.read_pool(SIZE).available < pages:
-            assert self.trouble, "QEMU does not find its pages"
-            self.release(uuid)
-            return
-        self.running[uuid] = pages
-        self.use_pages()
-        if not self.hook(self.host.started, uuid):
-            self.stop(uuid)
+    def happen(self, name, uuid, call, number=None, how=None):
+        """
+        Let one of events() happen. A hook dies at its write ``number``, see
+        _interrupted(). Returns the code of its error, "died" or None.
+        """
+        errors, pages = [], self.host.pool()[0]
 
-    def stop(self, uuid):
-        del self.running[uuid]
-        # The memory of a QEMU that is gone may take a moment
-        if self.rng.random() < 0.7:
-            self.use_pages()
-        self.release(uuid)
-        self.use_pages()
-
-    def release(self, uuid):
-        self.late = [other for other in self.late if other != uuid]
-        self.hook(self.host.release, uuid)
-
-    def alloc(self):
-        self.hook(self.host.alloc, self.rng.choice((300, 700)))
-
-    def free(self):
-        self.hook(self.host.free)
-
-    def stale(self):
-        keys = [key for key in self.host.ledgers() if key != MANUAL and key not in self.running]
-        self.hook(self.host.stale, *keys)
-
-    def wait(self):
-        """Nobody can still wait for the pages of an old "prepare" after this"""
-        self.host.env.boottime.set(self.host.env.boottime() + 1000)
-
-    def step(self):
-        calls = [self.alloc, self.free, self.stale]
-        if not self.starting:
-            calls.append(self.wait)
-        for call, uuids in (
-            (self.prepare, sorted({UUID, OTHER, THIRD} - {*self.starting, *self.running})),
-            (self.started, self.starting),
-            (self.release, self.late),
-            (self.stop, self.running),
-        ):
-            calls += [functools.partial(call, uuid) for uuid in uuids]
-        self.rng.choice(calls)()
-        self.check()
-
-    def end(self):
-        """Every VM stops and every page is given back, at the latest when all goes well"""
-        for _attempt in range(2):
-            calls = [functools.partial(self.stop, uuid) for uuid in self.running]
-            calls += [functools.partial(self.release, uuid) for uuid in self.starting]
-            calls += [functools.partial(self.release, uuid) for uuid in self.late]
-            self.starting = {}
-            self.rng.shuffle(calls)
-            last = [self.free, self.stale]
-            self.rng.shuffle(last)
-            for call in (*calls, self.wait, *last):
+        def run():
+            try:
                 call()
-                self.check()
-            self.number, self.refusals = None, 0
+            except HookError as e:
+                errors.append(e.code)
 
-    def check(self):
+        if _interrupted(self.host, run, number, how):
+            errors.append("died")
+        if uuid:
+            # libvirt ends a start whose hook fails, but does not look at "release"
+            failed = errors and name != "release"
+            self.phases[uuid] = "ended" if failed else LIFE[self.phases[uuid]][name]
+        self._use_pages()
+        self._check(0 if name == "by hand" else pages)
+        return errors[0] if errors else None
+
+    def _use_pages(self):
+        def pages(*phases):
+            return sum(self.needs[uuid] for uuid in self.vms(*phases)) * GIB // SIZE
+
+        # A QEMU that has just started has not touched its pages yet
+        in_use, reserved = self.in_use + pages("runs", "ending", "released"), pages("has")
+        pool = self.host.io.read_pool(SIZE)
+        if (pool.nr - pool.free, pool.resv) != (in_use, reserved):
+            self.host.io.set_in_use(SIZE, in_use, reserved=reserved)
+
+    def _check(self, before):
         """
-        Every VM has its ledger, and the pool holds the pages of nobody and
-        those in the ledgers. Only an interrupted operation may have made
-        some of its pages and not all.
+        Count the pages in no ledger: nothing that blueVM does changes their
+        number. ``before`` it, the pool had so many pages.
         """
-        entries = [item.entry for item in self.host.ledger.files()]
-        kept = {e.get("uuid") for e in entries if e["state"] in ("starting", "running")}
-        assert kept >= {*self.starting, *self.running}
-        cut_off = [e["added"] for e in entries if e["state"] in ("allocating", "releasing")]
-        more = self.host.pool()[0] - self.foreign - sum(entry["added"] for entry in entries)
+        lines, self.host.log.lines = self.host.log.lines, []
+        assert all(level == "info" or "cannot change the number" in text for level, text in lines)
+        self.left += any(text.startswith("left ") for _level, text in lines)
+        entries = {item.key: item.entry for item in self.host.ledger.files()}
+        states = {key: entry["state"] for key, entry in entries.items()}
+        for uuid in self.vms("waits", "has", "runs"):
+            assert states[uuid] in ("starting", "running")
+        cut_off = [entry["added"] for entry in entries.values() if entry["state"] in UNFINISHED]
         assert len(cut_off) <= 1
-        assert -sum(cut_off) <= more <= 0
+        pages, added = self.host.pool()[0], sum(entry["added"] for entry in entries.values())
+        # What the others have stays, also when somebody took pages by hand
+        assert pages >= min(before, added - sum(cut_off)), "pages of another VM went"
+        nobodys = pages - added
+        if nobodys > self.nobodys and not {"starting", "releasing"}.issubset(states.values()):
+            # Only a release that dies while it hands pages over leaves some.
+            # After somebody took pages by hand there can be fewer than none,
+            # and each release bears a part of what is missing.
+            assert nobodys <= 0, "the pool has pages that nobody gives back"
+        # What an operation that was cut off has added or given back so far,
+        # only the next one tells
+        assert nobodys >= self.nobodys - sum(cut_off), "pages were given back twice"
+        self.nobodys = max(self.nobodys, nobodys)
+
+    def check_end(self):
+        """All that blueVM added is gone, and only that"""
+        assert not self.host.ledgers()
+        pages = max(self.nobodys, self.in_use)
+        assert self.host.pool() == (self.nobodys, pages - self.in_use, pages - self.nobodys)
+
+
+def _random_life(host, rng):
+    """A life of three VMs of any size; returns how often a release left pages to one of them"""
+    nobodys, in_use = rng.choice(((0, 0), (300, 200)))
+    host.set_pool(nobodys, free=nobodys - in_use)
+    host.builder.meminfo(128 * GIB, 120 * GIB)
+    lives = _Lives(host, dict.fromkeys((UUID, OTHER, THIRD), 1), changes=rng.choice((0, 0, 1)))
+
+    def step(trouble, *names):
+        """
+        One of events(), or of those with ``names``; False when there is none.
+        With the probability ``trouble`` SELinux refuses the writes to the
+        pool, and with the same one the hook dies at one of its writes.
+        """
+        for uuid in lives.vms("off", "ended"):
+            lives.needs[uuid] = rng.choice((1, 2, 3))
+        lives.manual = rng.choice((300, 700))
+        events = [event for event in lives.events() if not names or event[0] in names]
+        # Mostly something that happens to a VM
+        events = [event for event in events if event[1] or rng.random() < 0.3] or events
+        if events:
+            host.io.raise_on_set = errno.EACCES if rng.random() < trouble else None
+            number = rng.randrange(5) if rng.random() < trouble else None
+            lives.happen(*rng.choice(events), number, rng.choice(("before", "halfway", "after")))
+        return bool(events)
+
+    def wait():
+        """So long that no "prepare" counts any more"""
+        host.env.boottime.set(host.env.boottime() + 1000)
+
+    for _ in range(12):
+        step(0.1)
+        if not lives.vms("waits", "has") and rng.random() < 0.1:
+            wait()
+    # Every VM stops, and at the latest when all goes well every page goes
+    for trouble in (0.1, 0):
+        while step(trouble, "QEMU does not start", "QEMU ends", "release", "QEMU is gone"):
+            pass
+        wait()
+        for name in rng.sample(("free", "free --stale"), 2):
+            step(trouble, name)
+    lives.check_end()
+    return lives.left
 
 
 @pytest.mark.parametrize("seed", range(12))
 def test_bluevm_qemuhook_random_life(tmp_path, seed):
-    """
-    A random life once for each write that it has, with a hook that dies
-    there: after every step the pool holds what the ledgers say and each VM
-    has its own, so no page of a VM that runs ever goes; in the end the pool
-    is exactly as it was
-    """
     host = Host(tmp_path, build=_only_pages)
-    if seed % 2:
-        host.set_pool(300, free=100)
-    start = host.pool(), host.available()
-
-    def live(number, how):
-        host.io.writes.clear()
-        host.ledger.writes.clear()
-        life = _Life(host, random.Random(seed), number, how)
-        for _ in range(8):
-            life.step()
-        life.end()
-        assert (host.pool(), host.available()) == start
-        assert not host.ledgers()
-        assert not [text for text in host.errors() if "cannot change the number" not in text]
-        return life.writes()
-
     rng = random.Random(seed)
-    for number in range(live(None, None)):
-        live(number, rng.choice(("before", "halfway", "after")))
+    assert sum(_random_life(host, rng) for _ in range(25)) > 0
+
+
+class _MemoryKernel(fakes.SimKernel):
+    """SimKernel with one pool, whose counters are in memory and not in files"""
+
+    counters = (0, 0, 0, 0, 0)
+
+    def read_pool(self, page_kib):
+        return Pool(*self.counters)
+
+    def meminfo(self):
+        return {"MemTotal": 128 * GIB, "MemAvailable": 100 * GIB, "Hugepagesize": SIZE}
+
+    def page_sizes(self):
+        return [SIZE]
+
+    def _write_number(self, hostpath, number):
+        pass
+
+    def _store(self, page_kib, pool, added):
+        self.counters = tuple(getattr(pool, name) for name in pool.__slots__)
+
+
+class _MemoryLedger(qemuhook.Ledger):
+    """A Ledger whose files are in memory"""
+
+    def __init__(self, root):
+        super().__init__(root, boottime=lambda: self.now)
+        self.now = 1000.0
+        self.entries = {}
+
+    def lock(self, timeout, check_cancel=None):
+        return contextlib.nullcontext()
+
+    def read(self, key):
+        items = self.entries.get(key)
+        return items and qemuhook.LedgerFile(key, "valid", entry=dict(items))
+
+    def files(self):
+        return [self.read(key) for key in sorted(self.entries)]
+
+    def save(self, entry):
+        # Without the numbers that count only until the operation is over
+        over = {"persistent_before": 0, "target": 0, "pool_at_release": None}
+        entry = dict(entry, **({} if entry["state"] in UNFINISHED else over))
+        self.entries[qemuhook.entry_key(entry)] = tuple(sorted(entry.items()))
+
+    def delete(self, key):
+        self.entries.pop(key, None)
+
+
+class _MemoryHost(Host):
+    """A Host in memory, for thousands of lives"""
+
+    def __init__(self, tmp_path, nobodys, in_use):  # pylint: disable=super-init-not-called
+        self.io, self.ledger = _MemoryKernel(tmp_path), _MemoryLedger(tmp_path)
+        self.io.counters = (nobodys, nobodys - in_use, 0, 0, 0)
+        self.log = fakes.ListLog()
+
+
+class _EveryOrder(_Lives):
+    """
+    Everything that can happen to VMs with ``gib`` of memory, in every order,
+    on a host with ``nobodys`` pages, of which somebody uses ``in_use``.
+    ``faults`` times a hook or a command dies at any of its writes, or the
+    kernel refuses its writes to the pool or finds too few pages. ``ran`` is a
+    VM that has just stopped when this begins.
+    """
+
+    # More states than any search below has, so that a wrong one ends too
+    MAX_STATES = 25000
+
+    def __init__(self, tmp_path, gib, starts=1, nobodys=0, in_use=0, faults=0, ran=None, **kwargs):
+        needs = dict(zip((UUID, OTHER, THIRD), gib))
+        super().__init__(_MemoryHost(tmp_path, nobodys, in_use), needs, starts, **kwargs)
+        self.faults = faults
+        for name in ("prepare", "QEMU starts", "started", "QEMU ends") if ran else ():
+            self.happen(*next(event for event in self.events() if event[:2] == (name, ran)))
+        self.event = None
+
+    def _state(self):
+        """All that counts for what comes next"""
+        return (
+            self.host.io.counters,
+            tuple(sorted(self.host.ledger.entries.items())),
+            tuple(self.phases.values()),
+            tuple(self.starts.values()),
+            (self.nobodys, self.lowered, self.changes, self.faults),
+        )
+
+    def _load(self, state):
+        self.host.io.counters, ledgers, phases, starts, numbers = state
+        self.host.ledger.entries = dict(ledgers)
+        self.phases = dict(zip(self.needs, phases))
+        self.starts = dict(zip(self.needs, starts))
+        self.nobodys, self.lowered, self.changes, self.faults = numbers
+        self.host.io.writes.clear()
+        self.host.io.raise_on_set = self.host.io.contiguous_pages = None
+
+    def _follow(self, state):
+        """Every state that can come right after ``state``"""
+        self._load(state)
+        for event in list(self.events()):
+            faults = [None]
+            if state[-1][-1]:
+                # To die "after" a write is to die "before" the next one
+                points = itertools.product(range(20), ("before", "halfway"))
+                faults = [None, "refused", "few pages", *points]
+            for fault in faults:
+                self._load(state)
+                self.event = (*event[:2], fault)
+                if fault == "refused":
+                    self.host.io.raise_on_set = errno.EACCES
+                if fault == "few pages":
+                    self.host.io.contiguous_pages = 1
+                point = fault if isinstance(fault, tuple) else (None, None)
+                error = self.happen(*event, *point)
+                if fault == point and error != "died":
+                    # It has no more writes
+                    break
+                if fault is None:
+                    assert error is None or event[0] in ("free", "QEMU starts"), error
+                    good = self._state()
+                elif self._state() == good:
+                    continue
+                else:
+                    self.faults -= 1
+                yield self._state()
+
+    def _end(self, state):
+        """When all VMs are off, "free" and "free --stale" give back what is left"""
+        self._load(state)
+        if len(self.vms("off")) < len(self.phases):
+            return
+        self.event = "the end"
+        self.host.ledger.now += 1000
+        for event in [event for event in self.events() if event[0].startswith("free")]:
+            self.happen(*event)
+        self.host.ledger.now -= 1000
+        self.check_end()
+
+    def search(self):
+        """Go through all of it; returns how many different states there are"""
+        queue = collections.deque([self._state()])
+        # {state: (the one before it, what happened)}, on a shortest path to it
+        found = {queue[0]: None}
+        while queue:
+            state = queue.popleft()
+            try:
+                self._end(state)
+                for new in self._follow(state):
+                    if new not in found:
+                        found[new] = (state, self.event)
+                        queue.append(new)
+                assert len(found) < self.MAX_STATES, "this has no end"
+            except AssertionError as e:
+                events = [self.event]
+                while found[state]:
+                    state, event = found[state]
+                    events.insert(0, event)
+                raise AssertionError("after %s" % events) from e
+        return len(found)
+
+
+# name: what _EveryOrder gets
+EVERY_ORDER = {
+    "two": {"gib": (2, 1), "starts": 2, "nobodys": 768, "in_use": 256},
+    "two-faults": {"gib": (2, 1), "nobodys": 256, "faults": 2},
+    "two-manual": {"gib": (2, 1), "manual": 512, "faults": 1, "ran": UUID},
+    "two-by-hand": {"gib": (2, 1), "nobodys": 768, "in_use": 256, "changes": 1},
+    "two-by-hand-faults": {"gib": (2, 1), "nobodys": 256, "changes": 1, "faults": 1, "ran": UUID},
+    "three": {"gib": (2, 1, 1)},
+    "three-faults": {"gib": (1, 2, 1), "faults": 1, "ran": OTHER},
+    "three-manual": {"gib": (2, 1, 2), "manual": 512, "ran": UUID},
+    "three-by-hand": {"gib": (2, 1, 2), "changes": 1, "ran": UUID},
+}
+
+
+@pytest.mark.parametrize("name", EVERY_ORDER)
+def test_bluevm_qemuhook_every_order(tmp_path, name):
+    lives = _EveryOrder(tmp_path, **EVERY_ORDER[name])
+    assert lives.search() > 500
+    # It was about VMs that start while another one stops
+    assert lives.left > 50
 
 
 ########################
@@ -3281,7 +3870,8 @@ def test_bluevm_qemuhook_lock_covers(big, monkeypatch):
 
     for name in ("read_pool", "set_persistent", "compact"):
         watch(big.io, name)
-    for name in ("load", "files", "pending_need", "protected_pages", "save", "delete"):
+    names = ("load", "files", "pending_need", "waiting", "protected_pages", "save", "delete")
+    for name in names:
         watch(big.ledger, name)
     big.log = _WatchingLog(big.ledger)
     # A file that each operation complains about, and pages in use
@@ -3307,9 +3897,13 @@ def test_bluevm_qemuhook_lock_covers(big, monkeypatch):
     big.started()
     used(("load", "save"))
     big.io.set_in_use(SIZE, 100)
+    # A VM that starts gets what the first one leaves
+    big.prepare(8, OTHER)
     calls.clear()
     big.release()
-    used((*everything, "protected_pages"))
+    used((*everything, "waiting", "protected_pages"))
+    big.release(OTHER)
+    used(everything)
     big.alloc(10)
     used(("read_pool", "set_persistent", "save", "load"))
     big.free()

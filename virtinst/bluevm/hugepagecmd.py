@@ -89,8 +89,8 @@ HOOK_CODE_TEXT = {
     "low-memory": lambda: _(
         "Starting VM '%(name)s' needs %(need)s of free memory for %(pages)s huge pages plus about "
         "%(overhead)s for QEMU; the host has %(available)s available and must keep %(floor)s. "
-        "Close applications, choose the balanced profile, or reserve the pages right after a "
-        "restart with 'sudo bluevm-host hugepages alloc --profile default'."
+        "Close applications, choose a profile with less memory, or reserve the pages right after "
+        "a restart with '%(command)s'."
     ),
     "lock-timeout": lambda: _(
         "Another huge page operation of blueVM did not finish within %(seconds)s s; try again."
@@ -99,13 +99,13 @@ HOOK_CODE_TEXT = {
         "Could not reserve %(wanted)s huge pages of %(size)s KiB for VM '%(name)s' (got %(got)s "
         "after compaction and one retry); the VM was not started. The free memory is too "
         "fragmented: close applications or restart the host, or reserve the pages right after a "
-        "restart with 'sudo bluevm-host hugepages alloc --profile default'."
+        "restart with '%(command)s'."
     ),
     "alloc-no-memory": lambda: _(
         "Could not reserve %(wanted)s huge pages of %(size)s KiB for VM '%(name)s' (got %(got)s "
         "after compaction and one retry); the VM was not started. The memory ran out: close "
-        "applications, choose the balanced profile, or reserve the pages right after a restart "
-        "with 'sudo bluevm-host hugepages alloc --profile default'."
+        "applications, choose a profile with less memory, or reserve the pages right after a "
+        "restart with '%(command)s'."
     ),
     "manual-alloc-failed": lambda: _(
         "Could only reserve %(got)s of %(wanted)s huge pages of %(size)s KiB after compaction and "

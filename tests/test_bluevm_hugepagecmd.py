@@ -389,16 +389,8 @@ def _fields(text):
     return set(re.findall(r"%\((\w+)\)s", text))
 
 
-# Codes that the hook gets in the second round of slice S6, with their fields.
-# The table is ready for them; once MESSAGES has them, that decides.
-NEW_CODES = {
-    "alloc-no-memory": {"wanted", "size", "name", "got"},
-    "manual-alloc-no-memory": {"got", "wanted", "size"},
-}
-
-
 def test_bluevm_hugepagecmd_hook_texts(monkeypatch):
-    wanted = dict(NEW_CODES)
+    wanted = {}
     for code, template in qemuhook.MESSAGES.items():
         names = {field for _text, field, _spec, _conv in string.Formatter().parse(template)}
         wanted[code] = names - {None}
@@ -2788,18 +2780,30 @@ def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, comm
     host.builder.hugepage_pool(GIB_PAGE)
     host.mount("pagesize=2M", "pagesize=1G")
     pages = "<hugepages><page size='%d' unit='KiB'/></hugepages>" % page_kib
-    host.libvirt.domains = [FakeDomain(UUID, "win11", xml=domain_xml(gib=gib, backing=pages))]
+    xml = domain_xml(gib=gib, backing=pages)
+    host.libvirt.domains = [FakeDomain(UUID, "win11", xml=xml)]
     (result,) = _capacity(host, host.libvirt)
     assert result.detail.startswith("VM 'win11': a start would be refused now (low-memory). ")
     assert result.advice == (
         "Close applications or other VMs, or choose a profile with less memory. Or reserve the "
         "pages right after a restart with 'sudo bluevm-host hugepages %s'." % command
     )
+    # So does the hook when it refuses that start
+    prepare = functools.partial(
+        qemuhook.prepare_pages, qemuhook.parse_domain(xml), host.io, host.ledger, host.log
+    )
+    with pytest.raises(HookError) as excinfo:
+        prepare()
+    assert excinfo.value.code == "low-memory"
+    text = "or reserve the pages right after %s with 'sudo bluevm-host hugepages %s'."
+    assert excinfo.value.message().endswith(text % ("boot", command))
+    assert hugepagecmd.hook_error_text(excinfo.value).endswith(text % ("a restart", command))
     # It works
     host.builder.meminfo(32201008, 28 * GIB)
     assert host.run(*command.split(), "-y")[0] == 0
     host.builder.meminfo(32201008, 3 * GIB)
     assert _capacity(host, host.libvirt)[0].detail.startswith("VM 'win11': fits; ")
+    assert prepare()["added"] == 0
     # Pages that "alloc" has no option for
     host.builder.hugepage_pool(64)
     host.mount("pagesize=2M", "pagesize=64K")
