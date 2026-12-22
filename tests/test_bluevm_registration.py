@@ -262,7 +262,8 @@ def test_bluevm_registration_potfiles_hook():
     assert "virtinst/bluevm/qemuhook.py" not in block
     path = os.path.join(TOPDIR, "virtinst", "bluevm", "qemuhook.py")
     if os.path.exists(path):
-        assert "_(" not in _read("virtinst/bluevm/qemuhook.py")
+        # A call of _, not a name that ends with it, such as __init__(
+        assert not re.search(r"(?<!\w)_\(", _read("virtinst/bluevm/qemuhook.py"))
         assert not _translatable_py("virtinst/bluevm/qemuhook.py")
 
 

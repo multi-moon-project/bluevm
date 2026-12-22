@@ -921,13 +921,16 @@ def test_bluevm_hostrun_tripwire_matrix(tmp_path, monkeypatch, name, variable):
     monkeypatch.setenv(variable, os.environ.get(variable, "1"))
     monkeypatch.delenv(other, raising=False)
     assert hostfs.tripwire_armed()
+    # The hook imports nothing of virtinst, so it has a class of its own
+    hook = name in fakes.HOOK_DEFAULTS
+    tripwire = fakes.qemuhook.HookTripwire if hook else hostrun.HostAccessForbidden
     error = None
-    with fakes.expect_violations("HostAccessForbidden"):
+    with fakes.expect_violations(tripwire.__name__):
         with pytest.MonkeyPatch.context() as patch:
             recorder = fakes.HostAccessRecorder(patch)
             try:
                 call()
-            except hostrun.HostAccessForbidden as e:
+            except tripwire as e:
                 error = e
     assert isinstance(error, RuntimeError)
     assert not recorder.calls

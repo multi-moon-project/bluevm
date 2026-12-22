@@ -47,6 +47,7 @@ import tests
 from tests import utils
 from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
 from virtinst.bluevm import hostcli, hostfs, hostrun, hostwrite, txn
+from virtinst.bluevm import qemuhook
 from virtinst.bluevm.hostfs import HostFS
 
 FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
@@ -2964,3 +2965,238 @@ class _Crash:
         self.no_images()
         self.same(self.listed(1000), "rolled-back")
         assert "Nothing to do" in self.run(self.env(), self.matrix.undo), self.point
+
+
+################################
+# Slice S6: the libvirt hook   #
+################################
+
+VIOLATION_CLASSES.append(qemuhook.HookTripwire)
+
+
+class ListLog:
+    """A log for the hook that keeps its lines as (level, text)"""
+
+    def __init__(self):
+        self.lines = []
+
+    def info(self, text):
+        self.lines.append(("info", text))
+
+    def error(self, text):
+        self.lines.append(("error", text))
+
+    def text(self):
+        return "".join("%s: %s\n" % line for line in self.lines)
+
+
+class SimKernel(qemuhook.PoolIO):
+    """
+    env.pool_io: a PoolIO whose huge page pools do what the kernel does with
+    a write to nr_hugepages (set_max_huge_pages() in mm/hugetlb.c). The
+    counters are the files of the fake root, which SysfsBuilder.hugepage_pool()
+    writes, so HostFS and a frozen copy see them too; MemAvailable and the
+    HugePages lines of /proc/meminfo follow them. The real PoolIO still does
+    every read and write first.
+
+    Knobs, to be set at any time:
+
+    - ``contiguous_pages``: the fresh pages that the kernel can still make,
+      None for as many as MemAvailable holds. Pages given back count again.
+    - ``after_compact_pages``: what compact() raises that to; None when a
+      compaction helps nothing
+    - ``raise_on_set``: the errno of every write to nr_hugepages, or a
+      function f(page_kib, count) that returns one or None
+    - ``euid``: writes fail for every user but 0
+
+    set_in_use() is what QEMU does. ``writes`` holds ("set", page size,
+    count) and ("compact",) for each try, ``calls`` every host path that was
+    looked up.
+    """
+
+    def __init__(self, root, trusted_uid=0, euid=0):
+        super().__init__(root, trusted_uid=trusted_uid)
+        self.euid = euid
+        self.contiguous_pages = None
+        self.after_compact_pages = None
+        self.raise_on_set = None
+        self.writes = []
+        self.calls = []
+
+    def resolve(self, hostpath):
+        self.calls.append(hostpath)
+        return super().resolve(hostpath)
+
+    def set_persistent(self, page_kib, count):
+        self.writes.append(("set", page_kib, count))
+        error = self.raise_on_set
+        if callable(error):
+            error = error(page_kib, count)  # pylint: disable=not-callable
+        if self.euid != 0:
+            error = errno.EACCES
+        if error:
+            raise OSError(error, os.strerror(error), "nr_hugepages")
+        pool = self.read_pool(page_kib)
+        super().set_persistent(page_kib, count)
+        before = pool.nr
+        # Surplus pages turn persistent first, then come fresh ones
+        pool.surplus -= min(pool.surplus, max(0, count - pool.persistent))
+        available = qemuhook.read_meminfo(self)["MemAvailable"] // page_kib
+        fresh = min(max(0, count - pool.persistent), available)
+        if self.contiguous_pages is not None:
+            fresh = min(fresh, self.contiguous_pages)
+        pool.nr += fresh
+        pool.free += fresh
+        # Down: free pages go, but not those that somebody has reserved. The
+        # rest above ``count`` is surplus, freed when its user is done.
+        keep = max(count, pool.resv + pool.nr - pool.free)
+        gone = max(0, pool.persistent - keep)
+        pool.nr -= gone
+        pool.free -= gone
+        pool.surplus += max(0, pool.persistent - count)
+        self._store(page_kib, pool, pool.nr - before)
+
+    def compact(self):
+        self.writes.append(("compact",))
+        if self.euid != 0:
+            return False
+        # The reference host has no file for it, so the effect needs none
+        super().compact()
+        if self.after_compact_pages is not None:
+            self.contiguous_pages = self.after_compact_pages
+        return True
+
+    def set_in_use(self, page_kib, pages):
+        """
+        The VMs together use ``pages`` pages: they take free ones, and what
+        they give back leaves the pool first where it is surplus
+        """
+        pool = self.read_pool(page_kib)
+        back = pool.nr - pool.free - pages
+        assert pool.free + back >= 0, "the pool has too few free pages"
+        gone = max(0, min(back, pool.surplus))
+        pool.nr -= gone
+        pool.surplus -= gone
+        pool.free += back - gone
+        self._store(page_kib, pool, -gone)
+
+    def _store(self, page_kib, pool, added):
+        """Write the counters of ``pool``, which got ``added`` pages"""
+        host = SysfsBuilder(self.root)
+        host.hugepage_pool(page_kib, *(getattr(pool, name) for name in pool.__slots__))
+        if self.contiguous_pages is not None:
+            self.contiguous_pages -= added
+        values = {"MemAvailable": self.meminfo()["MemAvailable"] - added * page_kib}
+        if page_kib == self.default_page_kib():
+            values.update(
+                HugePages_Total=pool.nr,
+                HugePages_Free=pool.free,
+                HugePages_Rsvd=pool.resv,
+                HugePages_Surp=pool.surplus,
+            )
+        text = self.read_text("/proc/meminfo") + "\n"
+        for name, value in values.items():
+            text = re.sub(r"(?m)^(%s: +)[0-9]+" % name, r"\g<1>%d" % value, text)
+        host.write("/proc/meminfo", text, mode=0o444)
+
+
+class RecordingLedger(qemuhook.Ledger):
+    """
+    env.ledger: a Ledger that records its writes, the lock included, as
+    (operation, key or timeout). ``held`` is True while its lock is held: a
+    fake connection must not be called then (the hook-lock rule, section 2).
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.writes = []
+        self.held = False
+
+    @contextlib.contextmanager
+    def lock(self, timeout):
+        self.writes.append(("lock", timeout))
+        with super().lock(timeout):
+            self.held = True
+            try:
+                yield
+            finally:
+                self.held = False
+
+    def save(self, entry):
+        self.writes.append(("save", qemuhook.entry_key(entry)))
+        super().save(entry)
+
+    def delete(self, key):
+        self.writes.append(("delete", key))
+        super().delete(key)
+
+
+def _pool_io_seam(env):
+    return SimKernel(env.root, trusted_uid=env.trusted_uid, euid=env.euid)
+
+
+def _ledger_seam(env):
+    return RecordingLedger(
+        env.root,
+        trusted_uid=env.trusted_uid,
+        monotonic=env.monotonic,
+        sleep=env.sleep,
+        boottime=env.boottime,
+        deny=env.hostfs.check_access if env.euid != 0 else None,
+    )
+
+
+ENV_SEAMS["pool_io"] = _pool_io_seam
+ENV_SEAMS["ledger"] = _ledger_seam
+
+
+def _reboot_huge_pages(builder, _now):
+    """REBOOT_RULES: no huge page survives, so their memory is available again"""
+    kernel = SimKernel(builder.root, trusted_uid=os.getuid())
+    for page_kib in kernel.page_sizes():
+        if kernel.read_pool(page_kib).nr:
+            kernel.set_in_use(page_kib, 0)
+            kernel.set_persistent(page_kib, 0)
+
+
+REBOOT_RULES.append(_reboot_huge_pages)
+
+# These raise qemuhook.HookTripwire: the hook cannot import hostfs
+HOOK_DEFAULTS = {
+    "PoolIO('/')": lambda _tmp_path: lambda: qemuhook.PoolIO("/"),
+    "Ledger('/')": lambda _tmp_path: lambda: qemuhook.Ledger("/"),
+    "hook logger": lambda _tmp_path: qemuhook.SyslogLog,
+}
+HOST_DEFAULTS += HOOK_DEFAULTS.items()
+
+
+def _input_device(self, parent_hostpath, key_bits, bustype=0x0003):
+    """
+    SysfsBuilder.input_device(): an input device below ``parent_hostpath``
+    with these key capabilities; usb_device() makes those of USB devices.
+    Its numbers start where usb_device() never gets.
+    """
+    number = 100
+    while os.path.lexists(self.local("/sys/class/input/input%d" % number)):
+        number += 1
+    devpath = "%s/input/input%d" % (parent_hostpath, number)
+    self.write(devpath + "/capabilities/key", key_bits + "\n")
+    self.write(devpath + "/id/bustype", "%04x\n" % bustype)
+    self.symlink("/sys/class/input/input%d" % number, devpath)
+    return devpath
+
+
+def _bluetooth_adapter(self, hci, device_hostpath):
+    """
+    SysfsBuilder.bluetooth_adapter(): the adapter ``hci`` of the USB
+    interface or PCI function ``device_hostpath``
+    """
+    devpath = "%s/bluetooth/%s" % (device_hostpath, hci)
+    self.mkdir(devpath)
+    self.symlink(devpath + "/device", device_hostpath)
+    self.symlink("/sys/class/bluetooth/" + hci, devpath)
+    return devpath
+
+
+SysfsBuilder.input_device = _input_device
+SysfsBuilder.bluetooth_adapter = _bluetooth_adapter

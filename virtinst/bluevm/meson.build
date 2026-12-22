@@ -12,6 +12,7 @@ virtinst_bluevm_sources = files(
   'plan.py',
   'profile.py',
   'provisioning.py',
+  'qemuhook.py',
   'setupcheck.py',
   'topology.py',
   'txn.py',

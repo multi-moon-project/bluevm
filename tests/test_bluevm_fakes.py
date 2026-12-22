@@ -710,6 +710,7 @@ def test_bluevm_fakes_signals_at_points(tmp_path):
 
 
 def test_bluevm_fakes_make_env_defaults(tmp_path, monkeypatch):
+    # Without the factories that the slices after S1 add
     monkeypatch.setattr(fakes, "ENV_SEAMS", {})
     env = fakes.make_env(tmp_path)
     assert env.root == os.path.join(tmp_path, "root")
