@@ -3336,7 +3336,8 @@ def test_bluevm_provisioning_finalize_record_write_fails():
 
 def test_bluevm_provisioning_secure_xml(monkeypatch, caplog, xml_backend):
     """T-06: defines use SECURE XML, and no secret reaches the log"""
-    caplog.set_level(logging.DEBUG)
+    # tests/__init__.py leaves the logger at ERROR, which would hide the records
+    caplog.set_level(logging.DEBUG, logger="virtinst")
     conn = wizard_conn()
     vm = _define_vm(conn, steps=_steps_before(STAGE_FINALIZE))
     conn.defineXML(_with_password(vm.secure_xml()))
@@ -3359,6 +3360,7 @@ def test_bluevm_provisioning_secure_xml(monkeypatch, caplog, xml_backend):
     with pytest.raises(ActionError):
         restore_setup_display(conn, vm.dom, vm.read(), now=LATER)
     assert "s3cret" in vm.secure_xml()
+    assert caplog.records
     assert not [record for record in caplog.records if "s3cret" in record.getMessage()]
 
 
