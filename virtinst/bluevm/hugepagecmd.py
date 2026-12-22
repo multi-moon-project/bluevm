@@ -55,6 +55,7 @@ _UNFINISHED = ("allocating", "releasing")
 # The codes of alloc_manual() when the kernel gave too few pages
 _SHORTAGES = ("manual-alloc-failed", "manual-alloc-no-memory")
 _FREE_COMMAND = "sudo bluevm-host hugepages free"
+_STALE_COMMAND = _FREE_COMMAND + " --stale"
 
 
 #########
@@ -425,13 +426,22 @@ def _stderr_waits(env):
 
 def _run_engine(env, function, *args):
     """
-    A function of qemuhook that takes the ledger lock. Signals only set
-    env.cancel meanwhile: the pool and the ledger always end consistent.
+    Run a function of qemuhook that takes the ledger lock, or one that calls
+    it. Signals only set env.cancel meanwhile, which ends the wait for the
+    lock with Cancelled. Under the lock the work goes on to its end: the pool
+    and the ledger always end consistent.
     """
     # Before the guard: a signal it catches must not be lost
     env.cancel = None
     with _stderr_waits(env), env.signal_guard():
-        return function(env.pool_io, env.ledger, *args)
+        return function(env.pool_io, env.ledger, *args, check_cancel=env.check_cancel)
+
+
+def _too_late_lines(env):
+    """What to say when a signal came under the lock and the work went on to its end"""
+    if not env.cancel:
+        return []
+    return [_("%s came too late to stop this.") % hostrun.signal_name(env.cancel)]
 
 
 class _Ended(Exception):
@@ -457,12 +467,16 @@ def _ended(plan, fresh):
     return None
 
 
-def _failed(plan, error, messages=()):
+def _failed(plan, error, messages=(), rest=None):
     """
     The TxResult for a HookError of the engine, after what ``messages`` say
-    was done. An "internal" error is raised again: main() reports it.
+    was done. When that returned some pages, ``rest`` is the command that
+    returns the others. An "internal" error before that is raised again:
+    main() reports it.
     """
     text = hook_error_text(error)
+    if rest is not None:
+        return _half_done(messages, text, rest)
     messages = list(messages) + [text]
     if error.code in ("manual-exists", "vm-starting"):
         # It was not so yet when the plan was made
@@ -477,6 +491,26 @@ def _failed(plan, error, messages=()):
         code = hostcli.EXIT_RESTORE_INCOMPLETE
         return txn.TxResult("restore-failed", None, code, messages, [_FREE_COMMAND])
     raise error
+
+
+def _half_done(messages, text, rest):
+    """
+    The TxResult of a run that returned what ``messages`` say and then ended
+    for the reason ``text``. No other exit status is true then, whatever the
+    reason is: they say that nothing changed or that everything is back.
+    """
+    messages = list(messages) + [text, _("Finish with these commands:")]
+    code = hostcli.EXIT_RESTORE_INCOMPLETE
+    return txn.TxResult("restore-failed", None, code, messages, [rest])
+
+
+def _cancelled(error, messages=(), rest=None):
+    """The TxResult when a signal ended the wait for the lock; see _failed()"""
+    if rest is not None:
+        text = _("Cancelled by %(signal)s before the other pages were returned.")
+        return _half_done(messages, text % {"signal": error}, rest)
+    message = _("Cancelled by %(signal)s; nothing was changed.") % {"signal": error}
+    return txn.TxResult(None, None, hostcli.EXIT_FAILED_RESTORED, [message])
 
 
 def _returned_text(pages, page_kib):
@@ -878,11 +912,8 @@ def _apply_alloc(env, _op, _argv, plan, replan):
         _("Reserved %(pages)s. '%(command)s' or a restart of the computer returns them.")
         % {"pages": _pages_text(pages, page_kib), "command": _FREE_COMMAND}
     ]
-    if env.cancel:
-        # It cut one write short, and the second one got the rest
-        signal = hostrun.signal_name(env.cancel)
-        messages.append(_("%s came too late to stop this.") % signal)
-    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages)
+    # A signal cuts one write short, but the second one can get the rest
+    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages + _too_late_lines(env))
 
 
 def _shortage_lines(env, error):
@@ -971,19 +1002,26 @@ def _apply_free(env, _op, _argv, plan, replan):
     if ended is not None:
         return ended
     messages = []
-    for entry in fresh.steps:
-        page_kib = entry["page_kib"]
-        try:
-            done = _run_engine(env, qemuhook.free_manual, page_kib, _EngineLog)
-        except qemuhook.HookError as e:
-            return _failed(fresh, e, messages)
-        returned = min(done["freed"], _asked(entry))
-        messages.append(_returned_text(returned, page_kib))
-        messages += _in_use_lines(env, page_kib, returned, done["freed"] - returned)
-        # What an unfinished operation added is only known to be no more
-        if entry["state"] == "allocated" and returned < _asked(entry):
-            messages.append(_("The other reserved pages were not in the pool any more."))
-    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages)
+
+    def free(io, ledger, check_cancel):
+        for entry in fresh.steps:
+            page_kib = entry["page_kib"]
+            done = qemuhook.free_manual(io, ledger, page_kib, _EngineLog, check_cancel)
+            returned = min(done["freed"], _asked(entry))
+            messages.append(_returned_text(returned, page_kib))
+            messages.extend(_in_use_lines(env, page_kib, returned, done["freed"] - returned))
+            # What an unfinished operation added is only known to be no more
+            if entry["state"] == "allocated" and returned < _asked(entry):
+                messages.append(_("The other reserved pages were not in the pool any more."))
+
+    try:
+        # One guard for all sizes: a signal under one lock ends the wait for the next
+        _run_engine(env, free)
+    except hostrun.Cancelled as e:
+        return _cancelled(e, messages, _FREE_COMMAND if messages else None)
+    except qemuhook.HookError as e:
+        return _failed(fresh, e, messages, _FREE_COMMAND if messages else None)
+    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages + _too_late_lines(env))
 
 
 ################
@@ -1077,10 +1115,24 @@ def _apply_stale(env, _op, _argv, plan, replan):
     entries = [entry for entry, _owner in fresh.steps]
     try:
         results = _run_engine(env, qemuhook.release_stale, entries, _EngineLog)
+    except hostrun.Cancelled as e:
+        return _cancelled(e)
     except qemuhook.HookError as e:
-        return _failed(fresh, e)
-    messages, returned = [], {entry["page_kib"]: 0 for entry in entries}
-    for (entry, owner), done in zip(fresh.steps, results):
+        messages = _stale_lines(env, fresh.steps, e.results)
+        released = any(result["kept"] is None for result in e.results)
+        return _failed(fresh, e, messages, _STALE_COMMAND if released else None)
+    messages = _stale_lines(env, fresh.steps, results)
+    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages + _too_late_lines(env))
+
+
+def _stale_lines(env, steps, results):
+    """What became of the ledgers in ``steps`` that release_stale() has ``results`` for"""
+    results = {result["key"]: result for result in results}
+    lines, returned = [], {entry["page_kib"]: 0 for entry, _owner in steps}
+    for entry, owner in steps:
+        done = results.get(qemuhook.entry_key(entry))
+        if done is None:
+            continue
         if done["kept"] == "starting":
             text = _needed_text()
         elif done["kept"] is not None:
@@ -1089,10 +1141,10 @@ def _apply_stale(env, _op, _argv, plan, replan):
         else:
             text = _returned_text(done["freed"], entry["page_kib"])
             returned[entry["page_kib"]] += done["freed"]
-        messages.append("%s: %s" % (owner, text))
+        lines.append("%s: %s" % (owner, text))
     for page_kib, pages in sorted(returned.items()):
-        messages += _in_use_lines(env, page_kib, pages)
-    return txn.TxResult("applied", None, hostcli.EXIT_OK, messages)
+        lines += _in_use_lines(env, page_kib, pages)
+    return lines
 
 
 ################
@@ -1157,14 +1209,18 @@ class _CapacityReport:
         self.warned = False
         self.advice = []
 
-    def warn(self, text, advice=None):
+    def warn(self, text, *advice):
         self.warned = True
         self.lines.append(text)
-        if advice is not None and advice not in self.advice:
-            self.advice.append(advice)
+        for item in advice:
+            if item is not None and item not in self.advice:
+                self.advice.append(item)
 
-    def add_start(self, what, memory_kib, page_kib, overhead_kib, uuid=None):
-        """Would the hook let ``what`` start now, and what stays with the host?"""
+    def add_start(self, what, memory_kib, page_kib, overhead_kib, uuid=None, profile=None):
+        """
+        Would the hook let ``what`` start now, and what stays with the host?
+        It is the VM ``uuid`` or a VM with ``profile``.
+        """
         io, ledger = self.env.pool_io, self.env.ledger
         refusal = _size_refusal(io, page_kib)
         if refusal is not None:
@@ -1176,12 +1232,9 @@ class _CapacityReport:
         fit = _Fit(self.meminfo, pool, needed, page_kib, overhead_kib, pending)
         less = _("Choose a profile with less memory.")
         if fit.refusal == "low-memory":
-            advice = _(
-                "Close applications or other VMs, choose a profile with less memory, or reserve "
-                "the pages right after a restart with 'sudo bluevm-host hugepages alloc --profile "
-                "default'."
-            )
-            self._warn_refused(what, fit.refusal, fit.refusal_text(), advice)
+            advice = _("Close applications or other VMs, or choose a profile with less memory.")
+            reserve = self._reserve_advice(memory_kib, page_kib, profile)
+            self._warn_refused(what, fit.refusal, fit.refusal_text(), advice, reserve)
             if pool.nr > pool.free:
                 used = _pages_text(pool.nr - pool.free, page_kib)
                 self.lines.append(_("In use now, for example by a running VM: %s.") % used)
@@ -1198,9 +1251,26 @@ class _CapacityReport:
             if fit.below_recommended:
                 self.warn(self._about(what, fit.recommended_text()), less)
 
-    def _warn_refused(self, what, code, reason, advice):
+    def _reserve_advice(self, memory_kib, page_kib, profile):
+        """
+        The "alloc" for the pages of this start, in whole GiB, and not for
+        those of a bigger VM. None when it has no option for their size.
+        """
+        command = "sudo bluevm-host hugepages alloc"
+        if profile is not None:
+            command += " --profile %s" % profile
+        else:
+            command += " --gib %d" % qemuhook.pages_needed(memory_kib, _GIB_KIB)
+        if page_kib != self.env.pool_io.default_page_kib():
+            option = {kib: option for option, kib in PAGE_SIZES.items()}.get(page_kib)
+            if option is None:
+                return None
+            command += " --page-size %s" % option
+        return _("Or reserve the pages right after a restart with '%s'.") % command
+
+    def _warn_refused(self, what, code, reason, *advice):
         text = _("a start would be refused now (%(code)s). %(reason)s")
-        self.warn(self._about(what, text % {"code": code, "reason": reason}), advice)
+        self.warn(self._about(what, text % {"code": code, "reason": reason}), *advice)
 
     @staticmethod
     def _about(what, text):
@@ -1227,8 +1297,8 @@ class _CapacityReport:
             PROFILE_BALANCED: _("Balanced profile (%d GiB)"),
         }
         for profile, gib in PROFILE_VM_GIB.items():
-            overhead = qemuhook.QEMU_OVERHEAD_KIB
-            self.add_start(titles[profile] % gib, gib * _GIB_KIB, default, overhead)
+            what, overhead = titles[profile] % gib, qemuhook.QEMU_OVERHEAD_KIB
+            self.add_start(what, gib * _GIB_KIB, default, overhead, profile=profile)
 
 
 def check_hugepages_capacity(env, conn):

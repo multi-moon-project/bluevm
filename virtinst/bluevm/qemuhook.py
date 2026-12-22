@@ -201,7 +201,10 @@ class HookError(Exception):
     the values of its text; strings among them are escaped, so message() is
     one line whatever a VM name or path holds. ``fields`` may have more
     values than the text names, for callers that show the numbers.
+    ``results`` is what release_stale() did before it failed.
     """
+
+    results = ()
 
     def __init__(self, code, **fields):
         super().__init__(code)
@@ -1711,11 +1714,13 @@ class Ledger:
             error = "%s is no directory of the root user with mode %04o" % (hostpath, mode)
             raise HookError("internal", error=error)
 
-    def lock(self, timeout):
+    def lock(self, timeout, check_cancel=None):
         """
         Take the ledger lock and return it for a with block. Raises
         HookError "lock-timeout" after ``timeout`` seconds. The file is
         0600, so no other user can hold it and block the VMs.
+        ``check_cancel()`` may raise to end the wait. It is called before
+        each try, because nobody asks again once the lock is there.
         """
         local = self._local(LOCK_PATH, "read")
         self.ensure_dirs()
@@ -1732,6 +1737,8 @@ class Ledger:
                 os.fchmod(fd, 0o600)
             deadline = self._monotonic() + timeout
             while True:
+                if check_cancel is not None:
+                    check_cancel()
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return _Lock(fd)
@@ -2195,13 +2202,14 @@ def release_pages(key, io, ledger, log):
         lines.flush(log)
 
 
-def alloc_manual(io, ledger, page_kib, pages, log, recount=None):
+def alloc_manual(io, ledger, page_kib, pages, log, recount=None, check_cancel=None):
     """
     "bluevm-host hugepages alloc": reserve ``pages`` more huge pages until
     free_manual() or a restart. The caller checks the memory first
     (capacity()). HookError "manual-exists" when some are reserved already,
     "manual-alloc-failed" or "manual-alloc-no-memory" when the kernel has too
-    few; nothing changed then.
+    few; nothing changed then. ``check_cancel()`` can end the wait for the
+    lock, see Ledger.lock().
 
     A VM can take the memory while this waits for the lock. ``recount()`` is
     called under the lock, before the first write for this reservation: it
@@ -2218,7 +2226,7 @@ def alloc_manual(io, ledger, page_kib, pages, log, recount=None):
 
     lines = _Lines()
     try:
-        with ledger.lock(LOCK_TIMEOUT_SECONDS):
+        with ledger.lock(LOCK_TIMEOUT_SECONDS, check_cancel):
             _finish_interrupted(io, ledger, lines, own=key)
             old = ledger.load(key)
             if old is not None:
@@ -2235,17 +2243,18 @@ def alloc_manual(io, ledger, page_kib, pages, log, recount=None):
     return {"added": entry["added"], "page_kib": page_kib}
 
 
-def free_manual(io, ledger, page_kib, log):
+def free_manual(io, ledger, page_kib, log, check_cancel=None):
     """
     "bluevm-host hugepages free": give back what alloc_manual() reserved,
     never pages of a VM or pages that were there before. HookError
     "vm-starting" while a VM starts that may count on them; checked under
-    the lock, because it can start after the caller looked.
+    the lock, because it can start after the caller looked. ``check_cancel``
+    is that of alloc_manual().
     """
     key = manual_key(page_kib)
     lines = _Lines()
     try:
-        with ledger.lock(LOCK_TIMEOUT_SECONDS):
+        with ledger.lock(LOCK_TIMEOUT_SECONDS, check_cancel):
             # Before the check: a VM whose "prepare" died does not start
             _finish_interrupted(io, ledger, lines, own=key)
             if ledger.pending_need(page_kib):
@@ -2255,7 +2264,7 @@ def free_manual(io, ledger, page_kib, log):
         lines.flush(log)
 
 
-def release_stale(io, ledger, candidates, log):
+def release_stale(io, ledger, candidates, log, check_cancel=None):
     """
     "bluevm-host hugepages free --stale": release the ledgers of VMs that no
     longer run. ``candidates`` are the "vm" entries that the caller read
@@ -2264,24 +2273,26 @@ def release_stale(io, ledger, candidates, log):
     page size while a VM with such pages is starting, for the reason of
     free_manual(): its "prepare" may have counted these free pages.
     Interrupted operations are finished whatever their age, candidates or
-    not. A candidate that cannot be finished or released raises its error;
-    failures of other ledgers are only logged.
-    Returns a dict for each candidate: ``key``, ``freed`` and ``kept``
-    ("changed", "starting" or None).
+    not. Returns a dict for each candidate, in any order: ``key``, ``freed``
+    and ``kept`` ("changed", "starting" or None). The first candidate that
+    cannot be finished or released ends it, and the HookError has the dicts so
+    far as ``results``; failures of other ledgers are only logged.
+    ``check_cancel`` is that of alloc_manual().
     """
     results = []
     lines = _Lines()
     try:
-        with ledger.lock(LOCK_TIMEOUT_SECONDS):
+        with ledger.lock(LOCK_TIMEOUT_SECONDS, check_cancel):
             finished = _finish_interrupted(io, ledger, lines)
-            for candidate in candidates:
+            # First what is over already, in case one of the others fails
+            over = {key for key, freed in finished.items() if not isinstance(freed, Exception)}
+            for candidate in sorted(candidates, key=lambda item: entry_key(item) not in over):
                 key = entry_key(candidate)
                 result = {"key": key, "freed": 0, "kept": None}
-                results.append(result)
-                if isinstance(finished.get(key), Exception):
-                    raise finished[key]
-                if key in finished:
+                if key in over:
                     result["freed"] = finished[key]
+                elif key in finished:
+                    raise finished[key]
                 elif candidate["kind"] != "vm" or ledger.load(key) != candidate:
                     result["kept"] = "changed"
                 elif ledger.pending_need(candidate["page_kib"]):
@@ -2289,6 +2300,10 @@ def release_stale(io, ledger, candidates, log):
                 else:
                     result["freed"] = _release_entry(candidate, io, ledger, lines)
                     lines.info("%s: gave back %d huge pages" % (key, result["freed"]))
+                results.append(result)
+    except HookError as e:
+        e.results = results
+        raise
     finally:
         lines.flush(log)
     return results

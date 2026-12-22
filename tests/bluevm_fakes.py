@@ -3130,9 +3130,9 @@ class RecordingLedger(qemuhook.Ledger):
         self.held = False
 
     @contextlib.contextmanager
-    def lock(self, timeout):
+    def lock(self, timeout, check_cancel=None):
         self.writes.append(("lock", timeout))
-        with super().lock(timeout):
+        with super().lock(timeout, check_cancel):
             self.held = True
             try:
                 yield

@@ -33,7 +33,7 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests.bluevm_fakes import SimulatedCrash
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcheck, hostcli, hostrun, hugepagecmd, plan, qemuhook
+from virtinst.bluevm import hostcheck, hostcli, hostrun, hugepagecmd, plan, qemuhook, txn
 from virtinst.bluevm.qemuhook import HookError
 
 GIB = 1048576
@@ -221,23 +221,26 @@ class Host:
 
     # Others on the host
 
-    def busy(self, work=None):
+    def busy(self, work=None, leaves=True):
         """
         Another process holds the ledger lock. When the next command waits
-        for it, it lets go and ``work`` happens; without ``work`` it never
-        lets go.
+        for it, it lets go and ``work`` happens; without ``work``, or when it
+        does not ``leaves``, it never lets go.
         """
         path = self.builder.local(qemuhook.LOCK_PATH)
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        self._waiting = (fd, work)
+        self._waiting = (fd, work, leaves)
 
     def _sleep(self, seconds):
         self.env.monotonic.sleep(seconds)
-        if self._waiting is not None and self._waiting[1] is not None:
-            (fd, work), self._waiting = self._waiting, None
-            os.close(fd)
-            work()
+        fd, work, leaves = self._waiting or (None, None, False)
+        if work is None:
+            return
+        self._waiting = (fd, None, False)
+        if leaves:
+            self.leave()
+        work()
 
     def leave(self):
         """End busy()"""
@@ -564,6 +567,14 @@ def test_bluevm_hugepagecmd_status_unprivileged(tmp_path):
         "exit": 0,
     }
     assert not host.libvirt.calls
+
+
+def test_bluevm_hugepagecmd_status_mount_without_size(host):
+    # Its pages are of the default size
+    host.mount("seclabel")
+    assert "\nhugetlbfs: /dev/hugepages (2 MiB)\n" in host.read("status")[1]
+    mounts = host.json("status", read=True)["mounts"]
+    assert mounts == [{"path": "/dev/hugepages", "page_kib": SIZE}]
 
 
 def _many_ledgers(host):
@@ -1366,6 +1377,22 @@ def test_bluevm_hugepagecmd_container(host, action):
     assert host.read("status")[0] == 0
 
 
+@pytest.mark.parametrize("action", [DEFAULT, ("free",), STALE])
+def test_bluevm_hugepagecmd_beside_a_record(host, action):
+    # A record that blocks every changing command with a transaction does
+    # not block these: they have none (section 6.4)
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    if action != DEFAULT:
+        host.save(entry(), manual_entry(persistent_before=100, target=200))
+    txdir = txn.TxStore.txdir("20261221T101500Z-setup-vfio-0001")
+    host.builder.write(txdir + "/record.json", "{", 0o600)
+    records = txn.TxStore(host.env).records()
+    refusals = txn.blocking_refusals(records, ["hugepages:manual"], overlapping_only=False)
+    assert [refusal.code for refusal in refusals] == ["record-invalid"]
+    assert host.plan(*action)["refusals"] == []
+    assert host.run(*action, "-y")[0] == 0
+
+
 ####################################
 # When the kernel gives too little #
 ####################################
@@ -1433,7 +1460,8 @@ def test_bluevm_hugepagecmd_alloc_out_of_memory(host):
 def test_bluevm_hugepagecmd_shortage(signals, monkeypatch, code, available, reason, signum):
     host = signals
 
-    def alloc_manual(_io, _ledger, page_kib, pages, _log, recount):
+    def alloc_manual(_io, _ledger, page_kib, pages, _log, recount, check_cancel):
+        check_cancel()
         assert recount() == pages == 8192
         host.builder.meminfo(32 * GIB, available)
         if signum:
@@ -1505,29 +1533,40 @@ def test_bluevm_hugepagecmd_alloc_signal_too_late(signals):
     assert host.states() == {MANUAL: "allocated"}
 
 
-def test_bluevm_hugepagecmd_alloc_cancelled_before(signals):
-    # Ctrl-C while the command waits for the lock
+CANCELLED = [
+    (DEFAULT, "Cancelled by %s before anything was reserved."),
+    (("free",), "Cancelled by %s; nothing was changed."),
+    (STALE, "Cancelled by %s; nothing was changed."),
+]
+
+
+@pytest.mark.parametrize("leaves", [False, True])
+@pytest.mark.parametrize(("action", "text"), CANCELLED)
+def test_bluevm_hugepagecmd_cancelled_while_waiting(signals, action, text, leaves):
+    # Ctrl-C ends the wait for the lock at once. A lock that is free by then
+    # is no reason to go on.
     host = signals
-    host.busy(lambda: signal.raise_signal(signal.SIGINT))
-    code, out, err = host.run(*DEFAULT, "-y")
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    if action != DEFAULT:
+        host.save(entry(), manual_entry(persistent_before=100, target=200))
+    before = host.states()
+    host.busy(lambda: signal.raise_signal(signal.SIGINT), leaves)
+    code, out, err = host.run(*action, "-y")
     assert code == hostcli.EXIT_FAILED_RESTORED
-    assert out.endswith("\nCancelled by SIGINT before anything was reserved.\n")
-    assert "Received SIGINT" in err
-    assert host.states() == {}
+    assert out.endswith("\n%s\n" % text % "SIGINT")
+    assert "Received SIGINT; stopping at the next safe point\n" in err
+    assert len(host.env.monotonic.slept) == 1
+    assert host.states() == before
     assert not host.io.writes
+    if not leaves:
+        host.leave()
     # It does not stop the next run
-    assert host.run(*DEFAULT, "-y")[0] == 0
-    # Those that give pages back finish what they began, and leave the
-    # ledger and the pool consistent
-    host.busy(lambda: signal.raise_signal(signal.SIGTERM))
-    code, out, err = host.run("free", "-y")
-    assert code == 0
-    assert out.endswith("\nReturned 12288 pages of 2 MiB.\n")
-    assert "Received SIGTERM" in err
-    assert (host.pool(), host.states()) == ((0, 0, 0), {})
+    assert host.run(*action, "-y")[0] == 0
+    assert host.io.writes
 
 
-def test_bluevm_hugepagecmd_alloc_cancelled_at_once(host):
+@pytest.mark.parametrize(("action", "text"), CANCELLED)
+def test_bluevm_hugepagecmd_cancelled_at_once(host, action, text):
     # The first moment that the guard catches a signal
     class Guard(hostrun.SignalGuard):
         def __enter__(self):
@@ -1536,10 +1575,33 @@ def test_bluevm_hugepagecmd_alloc_cancelled_at_once(host):
             return self
 
     host.env.signal_guard = functools.partial(Guard, host.env)
-    code, out, _err = host.run(*DEFAULT, "-y")
-    assert code == hostcli.EXIT_FAILED_RESTORED
-    assert out.endswith("\nCancelled by SIGTERM before anything was reserved.\n")
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    if action != DEFAULT:
+        host.save(entry(), manual_entry(persistent_before=100, target=200))
+    obj = host.json(*action, "-y")
+    assert obj["exit"] == hostcli.EXIT_FAILED_RESTORED
+    assert obj["result"] == {
+        "state": None,
+        "txid": None,
+        "messages": [text % "SIGTERM"],
+        "manual_steps": [],
+    }
     assert not host.io.writes
+
+
+@pytest.mark.parametrize("action", [("free",), STALE])
+def test_bluevm_hugepagecmd_signal_too_late(signals, action):
+    # Under the lock the pages go back all the same, and somebody says so
+    host = signals
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    host.save(entry(), manual_entry(persistent_before=100, target=200))
+    host.io.raise_on_set = lambda _size, _count: signal.raise_signal(signal.SIGINT)
+    obj = host.json(*action, "-y")
+    assert (obj["exit"], obj["result"]["state"]) == (0, "applied")
+    assert obj["result"]["messages"][0].endswith("Returned 100 pages of 2 MiB.")
+    assert obj["result"]["messages"][1:] == ["SIGINT came too late to stop this."]
+    assert host.pool() == (100, 100, 0)
+    assert len(host.states()) == 1
 
 
 @pytest.mark.parametrize("debug", [False, True])
@@ -1767,9 +1829,15 @@ def test_bluevm_hugepagecmd_free_start_after_the_first_size(host):
     assert host.run(*BALANCED, "-y")[0] == 0
     host.busy(lambda: host.prepare(gib=8))
     code, out, _err = host.run("free", "-y")
-    assert code == hostcli.EXIT_REFUSED
-    assert "\n  Refused (vm-starting): A VM that uses huge pages of 2048 KiB is starting" in out
-    assert out.endswith("\nReturned 3 pages of 1 GiB.\n")
+    # Not "refused", which says that nothing changed
+    assert code == hostcli.EXIT_RESTORE_INCOMPLETE
+    assert out.endswith(
+        "\nReturned 3 pages of 1 GiB.\n"
+        "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages; try "
+        "again when it runs.\n"
+        "Finish with these commands:\n"
+        "  sudo bluevm-host hugepages free\n"
+    )
     assert host.states() == {MANUAL: "allocated", UUID: "starting"}
 
 
@@ -1918,6 +1986,17 @@ def test_bluevm_hugepagecmd_free_lowered_pool(host):
     assert (host.pool(), host.states()) == ((0, 0, 0), {})
 
 
+def _half_done(host, *action):
+    """The messages of a run that returned some of the pages and then ended"""
+    obj = host.json(*action, "-y")
+    assert obj["exit"] == hostcli.EXIT_RESTORE_INCOMPLETE
+    assert obj["result"]["state"] == "restore-failed"
+    assert obj["result"]["manual_steps"] == ["sudo bluevm-host hugepages " + " ".join(action)]
+    *messages, last = obj["result"]["messages"]
+    assert last == "Finish with these commands:"
+    return messages
+
+
 def test_bluevm_hugepagecmd_free_write_refused(host):
     host.builder.hugepage_pool(SIZE, 100, 100)
     host.builder.hugepage_pool(GIB_PAGE, 3, 3)
@@ -1926,15 +2005,70 @@ def test_bluevm_hugepagecmd_free_write_refused(host):
         manual_entry(page_kib=GIB_PAGE, needed=3, added=3, target=3),
     )
     host.io.raise_on_set = lambda size, _count: errno.EACCES if size == SIZE else None
-    obj = host.json("free", "-y")
-    assert obj["exit"] == hostcli.EXIT_FAILED_RESTORED
-    # What was done before is told too
-    assert obj["result"]["messages"][0] == "Returned 3 pages of 1 GiB."
-    assert obj["result"]["messages"][1].startswith("Cannot change the number of huge pages of 2048")
+    # What was done before is told too, and it is not back as it was
+    messages = _half_done(host, "free")
+    assert messages[0] == "Returned 3 pages of 1 GiB."
+    assert messages[1].startswith("Cannot change the number of huge pages of 2048")
     assert host.states() == {MANUAL: "allocated"}
+    # Nothing was done before
+    obj = host.json("free", "-y")
+    assert (obj["exit"], obj["result"]["state"]) == (6, "failed-restored")
+    assert len(obj["result"]["messages"]) == 1
     host.io.raise_on_set = None
     assert host.run("free", "-y")[0] == 0
     assert (host.pool(), host.pool(GIB_PAGE), host.states()) == ((0, 0, 0), (0, 0, 0), {})
+
+
+@pytest.mark.parametrize("when", ["never", "broken", "signal in the wait", "signal before it"])
+def test_bluevm_hugepagecmd_free_second_lock(signals, monkeypatch, when):
+    # The lock is taken once for each size
+    host = signals
+    run_dir, moved = host.builder.local("/run/bluevm"), host.builder.local("/run/moved")
+    host.builder.hugepage_pool(SIZE, 100, 100)
+    host.builder.hugepage_pool(GIB_PAGE, 3, 3)
+    host.save(
+        manual_entry(),
+        manual_entry(page_kib=GIB_PAGE, needed=3, added=3, target=3),
+    )
+    free_manual = qemuhook.free_manual
+
+    def first_size(*args):
+        done = free_manual(*args)
+        if when == "never":
+            host.busy()
+        elif when == "broken":
+            os.rename(run_dir, moved)
+            host.builder.symlink("/run/bluevm", "/run/moved")
+        else:
+            host.busy(lambda: signal.raise_signal(signal.SIGINT), leaves=False)
+        return done
+
+    with monkeypatch.context() as patch:
+        if when == "signal before it":
+            # Under the lock for the first size
+            host.io.raise_on_set = lambda _size, _count: signal.raise_signal(signal.SIGINT)
+        else:
+            patch.setattr(qemuhook, "free_manual", first_size)
+        messages = _half_done(host, "free")
+    assert messages[0] == "Returned 3 pages of 1 GiB."
+    if when == "never":
+        assert messages[1].startswith("Another huge page operation of blueVM did not finish")
+        host.leave()
+    elif when == "broken":
+        assert messages[1].startswith("Internal error: /run/bluevm is no directory of the root")
+        os.remove(run_dir)
+        os.rename(moved, run_dir)
+    else:
+        assert messages[1] == "Cancelled by SIGINT before the other pages were returned."
+        assert len(host.env.monotonic.slept) == (when == "signal in the wait")
+        if when == "signal in the wait":
+            host.leave()
+    assert len(messages) == 2
+    assert (host.pool(), host.pool(GIB_PAGE)) == ((100, 100, 0), (0, 0, 0))
+    assert host.states() == {MANUAL: "allocated"}
+    host.io.raise_on_set = None
+    assert host.run("free", "-y")[0] == 0
+    assert (host.pool(), host.states()) == ((0, 0, 0), {})
 
 
 @pytest.mark.parametrize("text", ['{"format": 2}', "{"])
@@ -2336,6 +2470,30 @@ def test_bluevm_hugepagecmd_stale_finishes_operations(host):
     assert host.states() == {OTHER: "running"}
 
 
+@pytest.mark.parametrize(
+    ("unfinished", "freed"),
+    [
+        ({"state": "releasing", "pool_at_release": 300, "target": 200}, 100),
+        # It got 60 of its 100 pages
+        ({"state": "allocating", "persistent_before": 240, "target": 340}, 60),
+    ],
+)
+def test_bluevm_hugepagecmd_stale_finishes_that_of_a_running_vm(host, unfinished, freed):
+    # Whoever holds the lock knows that the operation is over, so libvirt's
+    # list of running VMs says nothing about it
+    host.builder.hugepage_pool(SIZE, 300, 300)
+    host.save(entry(**unfinished))
+    host.libvirt.domains = [FakeDomain(UUID, "win11", active=True)]
+    owner = "VM 'win11' (%s)" % UUID
+    assert host.plan(*STALE)["changes"][0]["details"] == [
+        "%s: finish the operation '%s' if it was interrupted" % (owner, unfinished["state"])
+    ]
+    code, out, _err = host.run(*STALE, "-y")
+    assert code == 0
+    assert out.endswith("\n%s: Returned %d pages of 2 MiB.\n" % (owner, freed))
+    assert (host.pool()[0], host.states()) == (300 - freed, {})
+
+
 def test_bluevm_hugepagecmd_stale_in_progress(host):
     # What looked interrupted was at work, and is done under the lock
     host.builder.hugepage_pool(SIZE, 100, 100)
@@ -2367,6 +2525,57 @@ def test_bluevm_hugepagecmd_stale_write_refused(host):
     host.io.raise_on_set = None
     assert host.run(*STALE, "-y")[0] == 0
     assert (host.pool(), host.states()) == ((0, 0, 0), {})
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {},
+        # Finished before the others are looked at, so before the one that fails
+        {"state": "releasing", "pool_at_release": 3, "target": 0},
+    ],
+)
+def test_bluevm_hugepagecmd_stale_half_done(host, first):
+    # Pages of two sizes, and the second pool cannot be written
+    host.builder.hugepage_pool(SIZE, 100, 100)
+    host.builder.hugepage_pool(GIB_PAGE, 3, 1)
+    big, small = (OTHER, UUID) if first else (UUID, OTHER)
+    host.save(
+        entry(small),
+        entry(big, **{"page_kib": GIB_PAGE, "needed": 3, "added": 3, "target": 3, **first}),
+    )
+    host.libvirt.domains = [FakeDomain(big, "gone")]
+    host.io.raise_on_set = lambda size, _count: errno.EACCES if size == SIZE else None
+    messages = _half_done(host, *STALE)
+    assert messages[:2] == [
+        "VM 'gone' (%s): Returned 3 pages of 1 GiB." % big,
+        "2 of the returned pages of 1 GiB are still in use; the kernel frees them when their VM "
+        "stops.",
+    ]
+    assert messages[2].startswith("Cannot change the number of huge pages of 2048 KiB: ")
+    assert len(messages) == 3
+    assert host.states() == {small: "running"}
+    host.io.raise_on_set = None
+    code, out, _err = host.run(*STALE, "-y")
+    assert code == 0
+    assert out.endswith("\nVM %s: Returned 100 pages of 2 MiB.\n" % small)
+    assert (host.pool(), host.states()) == ((0, 0, 0), {})
+
+
+def test_bluevm_hugepagecmd_stale_write_refused_after_a_kept_one(host):
+    # The VM of the first ledger starts again while the command waits, so
+    # nothing was returned when the second one fails
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    host.save(entry(), entry(OTHER))
+    host.busy(lambda: host.save(entry(created=1000.0)))
+    host.io.raise_on_set = errno.EACCES
+    obj = host.json(*STALE, "-y")
+    assert (obj["exit"], obj["result"]["state"]) == (6, "failed-restored")
+    kept, refused = obj["result"]["messages"]
+    assert kept == "VM %s: left alone, its ledger changed meanwhile." % UUID
+    assert refused.startswith("Cannot change the number of huge pages of 2048 KiB: ")
+    assert obj["result"]["manual_steps"] == []
+    assert (host.pool(), len(host.states())) == ((200, 200, 0), 2)
 
 
 def test_bluevm_hugepagecmd_stale_unprivileged(tmp_path):
@@ -2492,10 +2701,13 @@ def test_bluevm_hugepagecmd_check_capacity_warnings(tmp_path):
         "memory for 8192 pages of 2 MiB plus about 512 MiB for QEMU are needed; the host has 18 "
         "GiB available and must keep 2 GiB."
     )
-    # Once, although both need it
+    # Once, although both need it, and the command of each
     assert result.advice == (
-        "Close applications or other VMs, choose a profile with less memory, or reserve the pages "
-        "right after a restart with 'sudo bluevm-host hugepages alloc --profile default'."
+        "Close applications or other VMs, or choose a profile with less memory. "
+        "Or reserve the pages right after a restart with 'sudo bluevm-host hugepages alloc "
+        "--profile default'. "
+        "Or reserve the pages right after a restart with 'sudo bluevm-host hugepages alloc "
+        "--profile balanced'."
     )
     host.builder.meminfo(30 * GIB, 28 * GIB)
     (result,) = _capacity(host, None)
@@ -2515,6 +2727,48 @@ def test_bluevm_hugepagecmd_check_capacity_warnings(tmp_path):
         "4 GiB.\nBalanced profile (16 GiB): fits; "
     )
     assert result.advice == "Choose a profile with less memory."
+
+
+@pytest.mark.parametrize(
+    ("gib", "page_kib", "command"),
+    [
+        (16, SIZE, "alloc --gib 16"),
+        # A part of a GiB needs a whole one
+        (15 + 2 / 1024, SIZE, "alloc --gib 16"),
+        (24, SIZE, "alloc --gib 24"),
+        # Pages of the default size are no use to this VM
+        (16, GIB_PAGE, "alloc --gib 16 --page-size 1G"),
+    ],
+)
+def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, command):
+    # The PC of the owner with applications open. The advice is to reserve
+    # what this VM needs; more would be lost to the desktop.
+    host = Host(tmp_path, 32201008, 17 * GIB)
+    host.builder.hugepage_pool(GIB_PAGE)
+    host.mount("pagesize=2M", "pagesize=1G")
+    pages = "<hugepages><page size='%d' unit='KiB'/></hugepages>" % page_kib
+    host.libvirt.domains = [FakeDomain(UUID, "win11", xml=domain_xml(gib=gib, backing=pages))]
+    (result,) = _capacity(host, host.libvirt)
+    assert result.detail.startswith("VM 'win11': a start would be refused now (low-memory). ")
+    assert result.advice == (
+        "Close applications or other VMs, or choose a profile with less memory. Or reserve the "
+        "pages right after a restart with 'sudo bluevm-host hugepages %s'." % command
+    )
+    # It works
+    host.builder.meminfo(32201008, 28 * GIB)
+    assert host.run(*command.split(), "-y")[0] == 0
+    host.builder.meminfo(32201008, 3 * GIB)
+    assert _capacity(host, host.libvirt)[0].detail.startswith("VM 'win11': fits; ")
+    # Pages that "alloc" has no option for
+    host.builder.hugepage_pool(64)
+    host.mount("pagesize=2M", "pagesize=64K")
+    xml = domain_xml(backing="<hugepages><page size='64' unit='KiB'/></hugepages>")
+    host.libvirt.domains = [FakeDomain(UUID, "win11", xml=xml)]
+    (result,) = _capacity(host, host.libvirt)
+    assert "(low-memory)" in result.detail
+    assert result.advice == (
+        "Close applications or other VMs, or choose a profile with less memory."
+    )
 
 
 def test_bluevm_hugepagecmd_check_capacity_reserved(host):
@@ -2785,6 +3039,13 @@ def _scenarios(tmp_path):
     host.busy()
     objects.append(host.json(*BALANCED, "-y"))
     host.leave()
+    # Half-way, now that no VM is starting any more
+    host.env.ledger.delete(OTHER)
+    host.builder.hugepage_pool(SIZE, 200, 200)
+    host.save(manual_entry(), manual_entry(page_kib=GIB_PAGE))
+    objects.append(host.json("free", "-y"))
+    assert objects[-1]["exit"] == hostcli.EXIT_RESTORE_INCOMPLETE
+    host.env.ledger.delete(MANUAL)
     host.io.raise_on_set = None
     host.builder.hugepage_pool(SIZE, overcommit=2)
     results = _capacity(host, None) + hugepagecmd.check_hugetlbfs(host.env, None)
@@ -2796,6 +3057,8 @@ def _scenarios(tmp_path):
     host.mount()
     results += _capacity(host, host.libvirt) + hugepagecmd.check_hugetlbfs(host.env, None)
     host.builder.meminfo(24 * GIB, 23 * GIB)
+    results += _capacity(host, None)
+    host.builder.meminfo(30 * GIB, 10 * GIB)
     results += _capacity(host, None)
     _no_huge_pages(host)
     results += hugepagecmd.check_hugetlbfs(host.env, None) + _capacity(host, None)
@@ -2820,6 +3083,7 @@ TEXT_KEYS = {"summary", "details", "notes", "warnings", "message", "messages", "
 # What a text may have in it that is no language: units, commands, states
 WORDS = set("KiB MiB GiB s sudo bluevm host hugepages alloc free check".split())
 WORDS |= {"starting", "allocating", "running", "releasing", "allocated"}
+WORDS |= {"profile", "default", "balanced"}
 
 
 def test_bluevm_hugepagecmd_translation(tmp_path, monkeypatch):
