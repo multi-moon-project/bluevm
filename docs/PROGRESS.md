@@ -15,7 +15,7 @@ Legenda: `[x]` selesai dan sudah diverifikasi · `[~]` sedang dikerjakan atau ba
 | 0. Persiapan | Selesai | Repo `origin` berisi commit pertama blueVM; lingkungan uji Fedora siap dan baseline-nya tercatat |
 | 1. Kerangka kode | Selesai | Paket, menu, jendela, dan tes sudah jalan. Hasil seluruh tes upstream sama dengan baseline |
 | 2. Deteksi + Host Check | Selesai | Terverifikasi di hardware nyata, 22 Desember 2026: 11 dari 11 OK, lewat `bluevm-host check` dan di halaman Host Check aplikasi |
-| 3. Wizard dan profil terpadu | Sebagian | Perencana RAM/CPU, XML profil (GPU `managed='no'`), inti provisioning (W1), dan infrastruktur tes GTK (W3) lulus tes sintetis; W2 dan W4–W6 dikerjakan di Fedora; Desktop Hardware belum |
+| 3. Wizard dan profil terpadu | Sebagian | Perencana RAM/CPU, XML profil (GPU `managed='no'`), inti provisioning (W1), model pembuatan VM (W2), dan infrastruktur tes GTK (W3) lulus tes sintetis; W4–W6 dikerjakan di Fedora; Desktop Hardware belum |
 | 4. `bluevm-host` + hook | Sebagian | Rancangan final; S1 (`bluevm-host check`, wrapper root, polkit, tmpfiles) dan S2 (cek kesiapan host) lulus tes sintetis; S3–S13 dikerjakan di Fedora |
 | 5. Looking Glass | Belum | Rumus ukuran shared memory sudah dipakai pembuat XML profil |
 | 6. Switch GPU dinamis | Belum | |
@@ -278,7 +278,8 @@ Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah 
       - Kesalahan apa pun saat post-check memicu rollback dengan satu `ActionError`.
 
       265 tes provisioning. Semua mutan W1 di bagian 6.8 rancangan, 12 mutan sisa verifier gelombang 1, dan 7 mutan sisa verifier perbaikan W1 tertangkap. Status: diimplementasikan dan lulus tes sintetis; belum diverifikasi di hardware. Sisa nit RV-3 dan RV-4 dicatat di [Bug dan temuan review](#bug-dan-temuan-review).
-    - [ ] W2: model pembuatan VM (`wizard.py`), murni tanpa GTK.
+    - [x] W2: model pembuatan VM (`wizard.py`), murni tanpa GTK: fakta host, pemeriksaan tiap halaman, pratinjau, pembuatan VM dengan pembatalan, dan pencarian VM lain yang memakai file disk yang sama. Digabung 22 Desember 2026 dan lulus tes sintetis. Verifikasi independen menemukan 1 major (hanya di koneksi remote: `//` di alamat disk membuat VM lain yang memakainya tidak terlihat), 2 minor, dan 5 nit. Semuanya diperbaiki, dan pemeriksa kedua menyatakan semuanya tertutup. Tiga catatan kecil darinya dikerjakan di W1b. Belum dijalankan dengan libvirt atau QEMU asli.
+    - [ ] W1b: satu pencarian bersama untuk pemakai file disk, supaya Start Over tidak menghapus disk yang masih dipakai VM lain (DISCARD-USERS di [Bug dan temuan review](#bug-dan-temuan-review)), dan tiga catatan kecil dari pemeriksaan W2.
     - [x] W3: infrastruktur tes GTK (`tests/bluevm_gtkstub.py`, aturan di `tests/conftest.py`, `tests/test_bluevm_gtkguard.py`). Diimplementasikan di gelombang 1: tes UI 26 menjadi 48 tanpa satu pun tes lama yang dilemahkan, ditambah 5 tes penjaga tanpa GTK. Verifier terpisah: 21 dari 22 butir terpenuhi, 46 dari 54 mutan tertangkap, 3 minor dan 5 nit, semuanya soal kelengkapan tes (tidak ada bug produk). Dua ronde perbaikan W3 di gelombang 2a menutup semuanya: penjaga fungsi worker sekarang juga menangkap impor langsung dan salinan fungsi worker di modul GTK, dan widget pengganti mengikuti fakta GTK 3.24.52 dari probe Xvfb. Tes UI dan penjaga 63, lolos di kedua backend XML; uji mutasi agen 91 dari 92 tertangkap (1 sisa adalah batas closure yang terdokumentasi). Status: lulus tes sintetis; belum dijalankan di Fedora. Sisa nit RV-1 dan RV-2 dicatat di [Bug dan temuan review](#bug-dan-temuan-review).
     - [ ] W4: jendela wizard (`virtManager/bluevm/wizard.py`, `ui/bluevm-wizard.ui`).
     - [ ] W5: tab Setup dan menu (`virtManager/bluevm/setup.py`, `ui/bluevm-setup.ui`).
@@ -445,6 +446,10 @@ Temuan minor dari review adversarial (kode ID dipakai di catatan review):
 - [x] Tes dan konvensi: kebijakan host lokal untuk URI default, dua implementasi kebijakan host lokal yang berbeda, satu jalur kode tanpa tes, dan tabel lokasi file di ARSITEKTUR (HERM-2, HERM-3, CB-3, CB-6). Diperbaiki: Host Check dan perencana CPU memakai satu kebijakan (`hostfs.local_hostfs()`), yang juga mengenali test driver lewat URI default.
 - [x] CB-5 `PROGRESS.md`: kalimat bahwa hardware PC tidak dibaca sama sekali bertentangan dengan pemeriksaan read-only. Sudah dikoreksi.
 - [ ] CB-7: perubahan nama `README.md` upstream menjadi `README.virt-manager.md` akan konflik setiap kali README upstream berubah. Ini butuh keputusan pemilik (lihat di bawah).
+
+Temuan pemeriksaan W2 (22 Desember 2026):
+
+- [ ] DISCARD-USERS (major, keamanan data, `provisioning.py`): Start Over dengan centang hapus disk bisa menghapus volume yang masih dipakai VM lain, kalau VM itu menulis alamat file yang sama dengan cara lain, misalnya dengan `//` atau lewat symlink. Pemeriksaannya hanya membandingkan teks alamat. Dua agen mereproduksinya dengan test driver libvirt; fitur ini belum punya tombol di aplikasi, jadi belum ada pengguna yang terdampak.
 
 Temuan uji alat Fedora 45 yang asli (22 Desember 2026):
 

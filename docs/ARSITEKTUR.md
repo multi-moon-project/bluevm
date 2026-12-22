@@ -393,7 +393,7 @@ Aturan ini menjaga agar merge dari upstream tetap mudah.
 
    | Lokasi | Isi |
    |---|---|
-   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, serta helper host `hostcli.py` (CLI `bluevm-host`), `hostrun.py` (`HostEnv`, `Runner`, prolog root), `hostinspect.py` (pembacaan host), dan `setupcheck.py` (cek kesiapan). Bisa dites dengan pytest |
+   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, `wizard.py` (model pembuatan VM), serta helper host `hostcli.py` (CLI `bluevm-host`), `hostrun.py` (`HostEnv`, `Runner`, prolog root), `hostinspect.py` (pembacaan host), dan `setupcheck.py` (cek kesiapan). Bisa dites dengan pytest |
    | `virtManager/bluevm/` | UI GTK: Host Check, wizard passthrough, panel Looking Glass |
    | `ui/bluevm-*.ui` | File GtkBuilder baru |
    | `data/bluevm/` | Templat `bluevm-host.in`, kebijakan polkit `org.bluevm.host.policy.in`, entri tmpfiles `bluevm.tmpfiles.conf`, dan `meson.build`; hook libvirt menyusul |
