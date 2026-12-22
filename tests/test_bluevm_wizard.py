@@ -96,6 +96,8 @@ from virtinst.bluevm.wizard import (
     DISK_EXISTING,
     DISK_NEW,
     LG_RESOLUTIONS,
+    MAX_VM_NAME_CHARS,
+    MAX_VOLUME_NAME_CHARS,
     MEMORY_CUSTOM,
     PAGE_GPU,
     PAGE_HOST,
@@ -303,6 +305,17 @@ def _pool_info(free_gib, **overrides):
     return PoolInfo(**values)
 
 
+def _set_free(monkeypatch, name, free):
+    """From now on libvirt measures ``free`` bytes in the pool ``name``"""
+    original = libvirt.virStoragePool.info
+
+    def info(pool):
+        state = original(pool)
+        return state[:3] + [free] if pool.name() == name else state
+
+    monkeypatch.setattr(libvirt.virStoragePool, "info", info)
+
+
 def _host(tmp_path, driver="nouveau", audio_driver="snd_hda_intel", **kwargs):
     """A fake host tree with the reference GPU on the given drivers"""
     tree = FakeHostTree(tmp_path / "host", **kwargs)
@@ -317,6 +330,23 @@ def _define_plain(conn, name):
         "<domain type='test'><name>%s</name><memory>1024</memory>"
         "<os><type>hvm</type></os></domain>" % name
     )
+
+
+def _only_vm(monkeypatch, conn, devices="", boot=""):
+    """Let libvirt list one VM, the running "busy-vm", with this XML"""
+    xml = (
+        "<domain type='test'><name>busy-vm</name><os><type>hvm</type>%s</os>"
+        "<devices>%s</devices></domain>" % (boot, devices)
+    )
+    guest = Guest(conn, parsexml=xml)
+    monkeypatch.setattr(conn, "fetch_all_domains", lambda: [guest])
+
+
+def _overlay_on(monkeypatch, conn, path):
+    """Let a pool have one overlay, which names ``path`` as its backing file"""
+    overlay = StorageVolume(conn)
+    overlay.target_path = "/bluevm-images/other-overlay.qcow2"
+    monkeypatch.setattr(DeviceDisk, "get_volmap", staticmethod(lambda _conn: {str(path): overlay}))
 
 
 def _never(what):
@@ -701,6 +731,30 @@ def test_bluevm_wizard_vm_name_re(name, valid):
     problems = session.check(PAGE_RESOURCES, session.choices(name=name))
     expected = [] if valid else ["Use only letters, digits, dots, hyphens and underscores."]
     assert _errors(problems, "name") == expected
+
+
+def test_bluevm_wizard_name_limits():
+    """A name that is no file name, or too long for the setup record, stops at its page"""
+    session = _Session()
+
+    def vm_errors(name):
+        return _errors(session.check(PAGE_RESOURCES, session.choices(name=name)), "name")
+
+    def volume_errors(name):
+        choices = session.choices(volume_name=name)
+        return _errors(session.check(PAGE_MEDIA, choices), "volume_name")
+
+    dots = "The name cannot be '.' or '..'. Add a letter or a digit."
+    volume = "The name of the disk volume is not valid. "
+    for name in (".", ".."):
+        assert vm_errors(name) == [dots]
+        assert volume_errors(name) == [volume + dots]
+    assert vm_errors("...") == volume_errors("...") == []
+
+    assert vm_errors("x" * 200) == []
+    assert vm_errors("x" * 201) == ["Use at most 200 characters."]
+    assert volume_errors("x" * 255) == []
+    assert volume_errors("x" * 256) == [volume + "Use at most 255 characters."]
 
 
 def test_bluevm_wizard_suggest_volume_name(monkeypatch):
@@ -1128,6 +1182,11 @@ def test_bluevm_wizard_storage_volume_to_dev(monkeypatch, role):
     assert _storage_message(conn, EXISTING_DISK, role) == _device_text(role) % EXISTING_DISK
     # The links of this computer say nothing about a remote host
     assert _storage_message(remote, EXISTING_DISK, role) is None
+    # There, only the path itself can tell
+    volume = remote.storageVolLookupByPath(EXISTING_DISK)
+    for path in ("/dev/sdz9", "/dev//sdz9", "//dev/sdz9"):
+        monkeypatch.setattr(remote, "storageVolLookupByPath", {path: volume}.__getitem__)
+        assert _storage_message(remote, path, role) == _device_text(role) % path
 
 
 def test_bluevm_wizard_storage_volume_unreadable(monkeypatch, role):
@@ -1323,13 +1382,113 @@ def test_bluevm_wizard_disk_users_links(tmp_path, monkeypatch):
     assert disk_users(conn, str(other)) == DiskUsers([], [], False)
 
     # An overlay in a pool names the image as its backing file
-    overlay = StorageVolume(conn)
-    overlay.target_path = str(tmp_path / "overlay.qcow2")
     for path in (image, link):
-        volmap = {str(path): overlay}
-        monkeypatch.setattr(DeviceDisk, "get_volmap", staticmethod(lambda _conn, v=volmap: v))
+        _overlay_on(monkeypatch, conn, path)
         assert disk_users(conn, str(image)) == DiskUsers(["busy-vm"], ["busy-vm"], True)
         assert disk_users(conn, str(other)) == DiskUsers([], [], False)
+    # Also when no VM leads to the other name
+    monkeypatch.setattr(conn, "fetch_all_domains", lambda: [])
+    for chosen, named in ((image, link), (link, image)):
+        _overlay_on(monkeypatch, conn, named)
+        assert disk_users(conn, str(chosen)) == DiskUsers([], [], True)
+
+
+def _disk_xml(path, inside="", after=""):
+    return (
+        "<disk type='file' device='disk'><source file='%s'>%s</source>%s<target dev='vda'/></disk>"
+        % (path, inside, after)
+    )
+
+
+def test_bluevm_wizard_disk_users_remote_links(tmp_path, monkeypatch):
+    """The links of this computer say nothing about the paths of a remote host"""
+    conn = wizard_conn(VARIANT_REMOTE)
+    image = tmp_path / "image.qcow2"
+    image.write_bytes(b"data")
+    link = tmp_path / "link.qcow2"
+    link.symlink_to(image)
+    _only_vm(monkeypatch, conn, _disk_xml(link))
+    _overlay_on(monkeypatch, conn, link)
+    assert disk_users(conn, str(link)) == DiskUsers(["busy-vm"], ["busy-vm"], True)
+    assert disk_users(conn, str(image)) == DiskUsers([], [], False)
+
+
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+@pytest.mark.parametrize("name", [IMAGES + "/existing.qcow2", "/" + EXISTING_DISK])
+def test_bluevm_wizard_disk_users_slashes(monkeypatch, variant, name):
+    """SAF-08: a VM or an overlay can name the image with extra slashes in the path"""
+    conn = wizard_conn(variant)
+    _only_vm(monkeypatch, conn, _disk_xml(name))
+    assert disk_users(conn, EXISTING_DISK) == DiskUsers(["busy-vm"], ["busy-vm"], False)
+    _only_vm(monkeypatch, conn)
+    assert disk_users(conn, EXISTING_DISK) == DiskUsers([], [], False)
+    _overlay_on(monkeypatch, conn, name)
+    assert disk_users(conn, EXISTING_DISK) == DiskUsers([], [], True)
+
+
+@pytest.mark.parametrize("tag", ["kernel", "initrd", "dtb"])
+def test_bluevm_wizard_disk_users_boot_files(tmp_path, monkeypatch, tag):
+    """A VM can also boot from the file, under any of its names"""
+    conn = wizard_conn()
+    image = tmp_path / "image"
+    image.write_bytes(b"data")
+    link = tmp_path / "link"
+    link.symlink_to(image)
+    for chosen, named in ((image, image), (image, link), (link, image)):
+        _only_vm(monkeypatch, conn, boot="<%s>%s</%s>" % (tag, named, tag))
+        assert disk_users(conn, str(chosen)) == DiskUsers(["busy-vm"], ["busy-vm"], False)
+
+
+_BACKING = "<backingStore type='file'><format type='qcow2'/><source file='%s'/>%s</backingStore>"
+_TOP = "/outside/top.qcow2"
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize(
+    "disk",
+    [
+        _disk_xml(_TOP, after=_BACKING % (EXISTING_DISK, "<backingStore/>")),
+        _disk_xml(_TOP, after=_BACKING % ("/outside/a", _BACKING % (EXISTING_DISK, ""))),
+        # The data file of a qcow2 image, and the target of a running copy
+        _disk_xml(_TOP, "<dataStore type='file'><source file='%s'/></dataStore>" % EXISTING_DISK),
+        _disk_xml(_TOP, after="<mirror type='file'><source file='%s'/></mirror>" % EXISTING_DISK),
+    ],
+)
+def test_bluevm_wizard_disk_users_running_chain(monkeypatch, disk):
+    """
+    SAF-08: an overlay outside the pools is not listed, but the XML of a
+    running VM names the files behind its disks
+    """
+    session = _Session()
+    _only_vm(monkeypatch, session.conn, disk)
+    # Not as a user: shutting that VM down would only hide the file, not free it
+    assert disk_users(session.conn, EXISTING_DISK) == DiskUsers([], [], True)
+    assert disk_users(session.conn, SHARED_DISK) == DiskUsers([], [], False)
+    preview = session.preview(session.existing(disk_shared_ack=True))
+    assert _errors(preview.problems) == [
+        "%s is the backing file of another disk image. Windows Setup would corrupt every image "
+        "built on it." % EXISTING_DISK
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pool", "folder"), [("default", IMAGES), ("offline", "/bluevm-offline/"), ("gone", None)]
+)
+def test_bluevm_wizard_disk_users_volume_disk(monkeypatch, pool, folder):
+    """
+    A VM can name its disk by pool and volume. That disk has no path while
+    the volume is missing or the pool is stopped
+    """
+    conn = wizard_conn()
+    disk = (
+        "<disk type='volume' device='disk'><source pool='%s' volume='old.qcow2'/>"
+        "<target dev='vda'/></disk>" % pool
+    )
+    _only_vm(monkeypatch, conn, disk)
+    assert conn.fetch_all_domains()[0].devices.disk[0].get_source_path() is None
+    for path in (IMAGES + "old.qcow2", "/bluevm-offline/old.qcow2", IMAGES + "other.qcow2"):
+        users = ["busy-vm"] if folder and path == folder + "old.qcow2" else []
+        assert disk_users(conn, path) == DiskUsers(users, users, False)
 
 
 ##############
@@ -1475,13 +1634,54 @@ def test_bluevm_wizard_page_media_volume_name():
         taken % "existing.qcow2"
     ]
     invalid = [
-        "The name of the disk volume can have only letters, digits, dots, hyphens and underscores."
+        "The name of the disk volume is not valid. Use only letters, digits, dots, hyphens and "
+        "underscores."
     ]
     for name in ("", "a/b.qcow2", "../x.qcow2", "a b.qcow2", "x\n"):
         assert _new_disk_errors(session, "volume_name", volume_name=name) == invalid
     # Without a name, blueVM's suggestion counts: it is free, but as good as the VM's name
     assert _new_disk_errors(session, "volume_name", name="existing") == []
     assert _new_disk_errors(session, "volume_name", name="../x") == invalid
+
+
+_PATH_USED = (
+    "The VM 'plain-vm' already uses /bluevm-images/used.qcow2, so both VMs would have the same "
+    "disk. Choose another name for the new VM or its disk volume, or remove that disk from the VM "
+    "'plain-vm' first."
+)
+
+
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_wizard_page_media_path_used(monkeypatch, variant):
+    """A VM can still name a volume that was deleted: it must not get the new disk"""
+    session = _Session(variant=variant)
+    session.conn.storageVolLookupByPath(USED_DISK).delete(0)
+    acks = {"disk_growth_ack": True, "disk_shared_ack": True}
+    for overrides in ({"volume_name": "used.qcow2"}, {"name": "used"}, {"name": "used", **acks}):
+        assert _new_disk_errors(session, "volume_name", **overrides) == [_PATH_USED]
+        preview = session.preview(session.choices(**overrides))
+        assert [(problem.field, problem.message) for problem in preview.problems] == [
+            ("volume_name", _PATH_USED)
+        ]
+        assert preview.new_volume.path == USED_DISK
+    assert _new_disk_errors(session, "volume_name") == []
+
+    # An overlay can still name it too
+    with monkeypatch.context() as patch:
+        users = DiskUsers(["one", "two"], ["two"], True)
+        patch.setattr(wizard, "disk_users", lambda _conn, _path: users)
+        assert _new_disk_errors(session, "volume_name") == [
+            "The VMs 'one', 'two' already use %(path)s, so all these VMs would have the same disk. "
+            "Choose another name for the new VM or its disk volume, or remove that disk from the "
+            "VMs 'one', 'two' first." % {"path": NEW_DISK},
+            "%s is the backing file of another disk image, which would then be built on the new "
+            "disk. Choose another name for the new VM or its disk volume." % NEW_DISK,
+        ]
+
+    # Without an answer of libvirt the path is not free
+    monkeypatch.setattr(session.conn, "fetch_all_domains", _fail(libvirt_error()))
+    with pytest.raises(libvirt.libvirtError):
+        session.check(PAGE_MEDIA, session.choices())
 
 
 def test_bluevm_wizard_page_media_size():
@@ -1531,20 +1731,40 @@ def test_bluevm_wizard_page_media_growth():
         assert session.check(PAGE_MEDIA, choices) == []
 
 
-def test_bluevm_wizard_page_media_no_room():
+def test_bluevm_wizard_page_media_no_room(monkeypatch):
     """A pool with less than the reserve: there is no size to advise"""
     session = _Session()
-    session.facts.pool("isos").available = 21 * GIB
+    _set_free(monkeypatch, "isos", 21 * GIB)
     [message] = _errors(session.check(PAGE_MEDIA, session.choices(pool_name="isos")))
     assert " Choose at most 1 GiB, or tick " in message
     for free in (20 * GIB, 5 * GIB, 0):
-        session.facts.pool("isos").available = free
+        _set_free(monkeypatch, "isos", free)
         [message] = _errors(session.check(PAGE_MEDIA, session.choices(pool_name="isos")))
         assert message.startswith("The pool 'isos' has %s free" % format_size(free))
         assert message.endswith(
             " Choose a pool with more free space, or tick 'I understand that this disk can grow "
             "until it fills this computer's storage'."
         )
+
+
+def test_bluevm_wizard_page_media_pool_shrunk(monkeypatch):
+    """SAF-05: the page counts the free space of now, as Create does, not that of the facts"""
+    session = _Session()
+    suggested = session.choices(disk_gib=suggest_disk_gib(session.facts.pool("default")))
+    automatic = session.choices()
+    for choices in (suggested, automatic):
+        volume = session.preview(choices).new_volume
+        assert (volume.gib, volume.available) == (80, 100 * GIB)
+
+    _set_free(monkeypatch, "default", 100 * GIB - 1)
+    [message] = _errors(session.check(PAGE_MEDIA, suggested))
+    assert message.startswith("The pool 'default' has 99.9 GiB free")
+    assert " Choose at most 79 GiB, or tick " in message
+    assert _errors(session.preview(suggested).problems, "disk_gib") == [message]
+    # The suggested size follows, and what the page takes, Create takes
+    preview = session.preview(automatic)
+    assert (preview.new_volume.gib, preview.new_volume.available) == (79, 100 * GIB - 1)
+    assert _create(session, preview).volume.name == NEW_VOLUME
 
 
 def test_bluevm_wizard_page_media_existing():
@@ -1595,6 +1815,39 @@ def test_bluevm_wizard_page_media_backing_file():
             "%s is the backing file of another disk image. Windows Setup would corrupt every image "
             "built on it." % BASE_DISK
         ]
+
+
+@pytest.mark.parametrize("spelling", [IMAGES + "/%s", IMAGES + "%s/"])
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        ("busy.qcow2", "The VM 'busy-vm' is running and uses %s."),
+        ("used.qcow2", "The VM 'plain-vm' also uses %s."),
+        ("base.qcow2", "%s is the backing file of another disk image."),
+    ],
+)
+def test_bluevm_wizard_remote_disk_slashes(monkeypatch, spelling, name, text):
+    """
+    SAF-08: libvirt ignores extra slashes in the path of a volume, so they
+    must not hide who uses it, neither from the page nor from Create
+    """
+    session = _Session(variant=VARIANT_REMOTE)
+    lookup = session.conn.storageVolLookupByPath
+    # The test driver takes only the exact path
+    monkeypatch.setattr(
+        session.conn, "storageVolLookupByPath", lambda path: lookup(os.path.normpath(path))
+    )
+    path = spelling % name
+    [message] = _errors(session.preview(session.existing(path)).problems)
+    assert message.startswith(text % path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(wizard, "disk_users", lambda _conn, _path: DiskUsers([], [], False))
+        preview = session.preview(session.existing(path))
+    assert preview.can_create
+    before = state_snapshot(session.conn)
+    assert _create_error(session, preview).details == message
+    assert state_snapshot(session.conn) == before
 
 
 def test_bluevm_wizard_page_media_several_users(monkeypatch):
@@ -2433,8 +2686,13 @@ def test_bluevm_wizard_create_confirmation_new(tmp_path):
 
     choices = session.choices(pool_name="small", disk_growth_ack=True)
     details = create_confirmation(session.preview(choices)).details
-    assert details[1] == "This disk can grow until it fills this computer's storage."
+    growth = "This disk can grow until it fills this computer's storage."
+    assert details[1] == growth
     assert "50 GiB free" in details[0]
+    # The tick can be older than the size: 30 GiB leave the reserve of 20 GiB
+    for size, shown in ((31, True), (30, False)):
+        choices = session.choices(pool_name="small", disk_gib=size, disk_growth_ack=True)
+        assert (growth in create_confirmation(session.preview(choices)).details) == shown
 
 
 def test_bluevm_wizard_create_confirmation_existing():
@@ -2484,8 +2742,17 @@ def test_bluevm_wizard_access_fix_confirmation():
         AccessProblem("/home/user/isos/a.iso", "qemu", _HOME_DIRS),
         AccessProblem("/home/user/b.iso", "qemu", ["/home/user"]),
     ]
-    pools = ["/home/user/isos/pool", "/home/user", None, "/home/username/images", "/srv"]
-    confirmation = access_fix_confirmation(problems, pools)
+    closed = [_pool_info(1, target_path=path) for path in ("/home/user/isos/pool", "/home/user")]
+    # Not a place for a file: no folder, in memory, or not made for image files
+    unfit = [
+        _pool_info(1, target_path=None, pool_type="rbd", can_create_qcow2=False),
+        _pool_info(1, target_path="/dev/bluevm-vg", pool_type="logical", can_create_qcow2=False),
+        _pool_info(1, target_path="/dev/shm/images"),
+        _pool_info(1, target_path="//dev"),
+        _pool_info(1, target_path="/iscsi", pool_type="iscsi", can_create_qcow2=False),
+    ]
+    good = [_pool_info(1, target_path=path) for path in ("/home/username/images", "/srv")]
+    confirmation = access_fix_confirmation(problems, closed + unfit + good)
     assert confirmation.text == "Let QEMU read /home/user/isos/a.iso, /home/user/b.iso?"
     assert confirmation.details == [
         "QEMU runs as user qemu and cannot open /home/user/isos/a.iso, because it may not search "
@@ -2504,11 +2771,25 @@ def test_bluevm_wizard_access_fix_confirmation():
     assert confirmation.checkbox == "Don't ask about these folders again"
     assert not confirmation.checkbox_required
 
-    # Every pool is below a closed folder: there is no alternative
-    confirmation = access_fix_confirmation(problems[:1], pools[:3])
+    # Without such a pool there is no alternative
+    confirmation = access_fix_confirmation(problems[:1], closed + unfit)
     assert confirmation.text == "Let QEMU read /home/user/isos/a.iso?"
     assert len(confirmation.details) == 3
     assert not [text for text in confirmation.details if text.startswith("Alternatively")]
+
+
+def test_bluevm_wizard_access_fix_confirmation_facts():
+    """The caller passes the pools of the host facts as they are"""
+
+    def alternative(path, folder):
+        problem = AccessProblem(path, "qemu", [folder])
+        return access_fix_confirmation([problem], _Session().facts.pools).details[-1]
+
+    # "blockpool", in /dev, comes before "isos"
+    assert "the storage pool folder /bluevm-isos, " in alternative(WINDOWS_ISO, "/bluevm-images")
+    assert "the storage pool folder /bluevm-images, " in alternative("/home/a.iso", "/home")
+    # A closed folder can have extra slashes, as the path that the user typed
+    assert "/bluevm-isos, " in alternative("//bluevm-images/a.iso", "//bluevm-images")
 
 
 ##########
@@ -2696,6 +2977,17 @@ def test_bluevm_wizard_create_choices():
     ).guest
     assert (guest.memory, guest.vcpus) == (16 * 1024 * 1024, 8)
     assert provisioning.display_mode(guest) == provisioning.DISPLAY_DIRECT
+
+
+def test_bluevm_wizard_create_longest_names():
+    """Names as long as the pages take them fit the setup record, blueVM's suggestion too"""
+    longest = "v" * MAX_VOLUME_NAME_CHARS
+    for volume_name, created in ((longest, longest), (None, "x" * MAX_VM_NAME_CHARS + ".qcow2")):
+        session = _Session()
+        choices = session.choices(name="x" * MAX_VM_NAME_CHARS, volume_name=volume_name)
+        result = _create(session, session.preview(choices))
+        record = provisioning.read_record(session.conn, session.conn.lookupByName(result.name))
+        assert record.created_volume.name == created
 
 
 def test_bluevm_wizard_create_remote():
@@ -2958,6 +3250,18 @@ def test_bluevm_wizard_create_drift(monkeypatch, disk_mode):
     assert state_snapshot(session.conn) == before
 
 
+def test_bluevm_wizard_create_drift_delete_fails(monkeypatch):
+    """SAF-06: what stays is also named when Create itself refuses to go on"""
+    session = _Session()
+    preview = session.preview(session.choices())
+    _build_with(monkeypatch, lambda guest: guest.warnings.append("a new problem"))
+    monkeypatch.setattr(libvirt.virStorageVol, "delete", _fail(libvirt_error(message="busy")))
+    error = _create_error(session, preview)
+    assert error.details == "a new problem"
+    assert error.leftovers == ["The disk volume '%s' could not be deleted: busy" % NEW_DISK]
+    assert NEW_VOLUME in session.volumes()
+
+
 def test_bluevm_wizard_create_known_warnings(monkeypatch):
     """Warnings that the summary showed do not stop Create, and may be gone by now"""
     session = _Session()
@@ -3066,6 +3370,28 @@ def test_bluevm_wizard_create_volume_taken():
     assert error.message == _FAILED
     assert "already in use" in error.details
     assert error.leftovers == []
+    assert state_snapshot(session.conn) == before
+
+
+def test_bluevm_wizard_create_path_used(monkeypatch):
+    """The planned path got a user since the preview: no volume is made there"""
+    session = _Session()
+    session.conn.storageVolLookupByPath(USED_DISK).delete(0)
+    with monkeypatch.context() as patch:
+        patch.setattr(session.conn, "fetch_all_domains", lambda: [])
+        preview = session.preview(session.choices(volume_name="used.qcow2"))
+    assert preview.can_create
+    before = state_snapshot(session.conn)
+    monkeypatch.setattr(DeviceDisk, "build_vol_install", _never("build_vol_install"))
+    error = _create_error(session, preview)
+    assert error.message == "The disk image is in use now. Review the choices and create again."
+    assert (error.details, error.leftovers) == (_PATH_USED, [])
+    assert state_snapshot(session.conn) == before
+
+    # Without an answer of libvirt the path is not free
+    monkeypatch.setattr(session.conn, "fetch_all_domains", _fail(libvirt_error(message="broken")))
+    error = _create_error(session, preview)
+    assert (error.message, error.details, error.leftovers) == (_FAILED, "broken", [])
     assert state_snapshot(session.conn) == before
 
 

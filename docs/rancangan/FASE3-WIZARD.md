@@ -304,6 +304,8 @@ LG_RESOLUTIONS = ((1920, 1080), (2560, 1440), (3840, 2160))
 CREATE_BLOCKING_CHECKS = (CHECK_KVM, CHECK_SPICE, CHECK_FIRMWARE, CHECK_TPM)
 VIRTIO_WIN_HINT = "/usr/share/virtio-win/virtio-win.iso"   # pre-filled only if it exists locally
 VM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")              # SAF-11, on top of Guest.validate_name
+MAX_VOLUME_NAME_CHARS = 255       # of a file name, and of the setup record
+MAX_VM_NAME_CHARS = 200           # leaves room for "-2.qcow2", "_VARS.qcow2" and the like
 ```
 
 v1's `HOST_DISPLAY_DRIVERS` is gone. The checks now classify functions by
@@ -432,7 +434,7 @@ class CPUOption:
 class DiskUsers:
     names: list[str]          # VMs whose disks use the path (DeviceDisk.path_in_use_by)
     running: list[str]        # those of them that are active
-    is_backing_file: bool     # path is the backing file of a pool volume (DeviceDisk.get_volmap)
+    is_backing_file: bool     # backing file of a pool volume, or of a running VM's disk
 
 def suggest_vm_name(conn) -> str
 def suggest_volume_name(conn, pool_name, vm_name) -> str
@@ -474,6 +476,11 @@ On a pool with 110 GiB free it suggests 90 GiB. On a pool with 60 GiB free
 it suggests 64 GiB, which is above `room`, so the media page shows the
 growth error until the user lowers the size or ticks the box.
 
+The media check and the preview use the free space that the pool has at that
+moment (`virStoragePool.info()`), as Create does, and not the older number of
+the host facts. So Create refuses a size that they accepted only when the pool
+shrank in between.
+
 **`cpu_options`**: as v1.
 - It tries `plan_cpus(topology, max_vm_cores, strategy)` for
   `STRATEGY_HYBRID`, `STRATEGY_L3` and `STRATEGY_DEFAULT`, and keeps those
@@ -494,7 +501,17 @@ growth error until the user lowers the size or ticks the box.
   chains;
 - `running` = the names whose `conn.lookupByName(name).isActive()` is true.
   A name that no longer resolves is skipped;
-- `is_backing_file = path in DeviceDisk.get_volmap(conn)`.
+- `is_backing_file` = `path` is in `DeviceDisk.get_volmap(conn)`, or libvirt
+  names it behind a disk of a VM: in `<backingStore>`, `<dataStore>` or
+  `<mirror>`, which it adds to the XML of a running VM. That VM is not in
+  `names`: after a shutdown its XML may not name these files any more, although
+  its image still needs them, so "Shut the VM down" would be wrong advice.
+
+`path_in_use_by` and `get_volmap` compare only the text of a path. So
+`disk_users` asks for every name that a VM or a backing file has for the same
+file: with extra slashes, and on a local connection also through a link. It
+adds the VMs that name the image by pool and volume, because such a disk has
+no path while the volume is missing or the pool is inactive.
 
 On a vmmConnection backend, `path_in_use_by` reads virt-manager's live
 domain list. In tests it sees only static fixture domains (T-11).
@@ -505,8 +522,8 @@ so the acknowledgements are enforced without GTK (W-D20).
 | Page | Errors | Warnings |
 |---|---|---|
 | host | `facts.conn_problem`; an ERROR in any of `CREATE_BLOCKING_CHECKS`; `facts.ready_gpus` empty ("No NVIDIA GPU is ready for passthrough. The Host Check shows why: usually IOMMU is off or the GPU shares its IOMMU group."); results missing | none (the page lists non-OK results itself) |
-| resources | `memory_plan`/`cpu_plan` ValueError; a name that fails `VM_NAME_RE` ("Use only letters, digits, dots, hyphens and underscores."); `Guest.validate_name(conn, name)` ValueError (invalid or in use; the message suggests `suggest_vm_name`) | `MemoryPlan.warnings`, `CPUPlan.warnings`, unknown host memory |
-| media | A missing Windows or virtio-win ISO; the same path used twice (compared after `os.path.abspath` on local connections); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name exists (`storageVolLookupByName`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
+| resources | `memory_plan`/`cpu_plan` ValueError; a name that fails `VM_NAME_RE` ("Use only letters, digits, dots, hyphens and underscores."), is "." or "..", or is longer than `MAX_VM_NAME_CHARS`; `Guest.validate_name(conn, name)` ValueError (invalid or in use; the message suggests `suggest_vm_name`) | `MemoryPlan.warnings`, `CPUPlan.warnings`, unknown host memory |
+| media | A missing Windows or virtio-win ISO; the same path used twice (compared after `os.path.abspath` on local connections); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
 | gpu | No GPU chosen; the chosen GPU is not ready; an LG resolution not in `LG_RESOLUTIONS` | The readiness of the chosen GPU's functions (section 4.7) as text, with the hand-off of section 3.9. This never blocks Forward: the VM can be created before the host is prepared. |
 | summary | every `build_preview` problem | every `build_preview` warning |
 
@@ -520,6 +537,16 @@ The texts for the existing-disk errors are:
 - **Shared, not ticked:** "The VMs %(names)s also use %(path)s. Windows Setup
   can erase that disk, and then these VMs lose their data. Tick 'Use this
   disk anyway' only if you are sure."
+
+For a new disk whose planned path is in use, for example because a volume was
+deleted while a VM still names it:
+
+- **VM:** "The VM %(names)s already uses %(path)s, so both VMs would have the
+  same disk. Choose another name for the new VM or its disk volume, or remove
+  that disk from the VM %(names)s first."
+- **Overlay:** "%(path)s is the backing file of another disk image, which
+  would then be built on the new disk. Choose another name for the new VM or
+  its disk volume."
 
 The growth error reads: "The pool '%(pool)s' has %(free)s free, as libvirt
 last measured it. A disk of %(size)d GiB can grow until less than
@@ -581,8 +608,13 @@ a path that became a block device in between.
 to the stored XML (section 4.7).
 
 **Documented limits:**
-- An overlay outside the pools that uses an image as its backing file cannot
-  be detected.
+- An overlay outside the pools that uses an image as its backing file is
+  detected only through the XML of its VM, so normally only while that VM runs
+  (section 3.4).
+- A disk that a running VM has only in its stored definition, for its next
+  start, is not detected.
+- Links on a remote host cannot be followed, so a VM that names an image
+  through one is not detected there.
 - An image file can hold data that Windows Setup erases. The summary and the
   Create confirmation say so for every existing disk.
 
@@ -667,6 +699,7 @@ Remote privileged connections pass (O-W20), with these notes:
 ```python
 class NewVolume:
     pool_name: str; pool_uuid: str; name: str; gib: int; path: str   # planned path
+    available: int                    # free bytes of the pool when it was planned
 
 class CreatePreview:
     choices: WizardChoices            # copy taken at preview time
@@ -834,7 +867,9 @@ confirmation.
       The active check comes before sub-step 3.2, because assigning an
       inactive pool to a `StorageVolume` starts it (T-13). A pool stopped
       exactly between this check and sub-step 3.2 would be started; that
-      window is documented.
+      window is documented. Refuse also when the free space of now needs the
+      growth tick and it is not set (SAF-05), and when `disk_users()` finds a
+      VM or an overlay that names the planned path.
    2. `vol_install = DeviceDisk.build_vol_install(conn, name, pool, gib,
       sparse=True, fmt="qcow2")`, then `vol_install.validate()`. validate()
       raises "Name ... already in use" when the name was taken meanwhile
@@ -1802,7 +1837,7 @@ def reset_record_confirmation(guest, record_state) -> Confirmation
 def start_over_confirmation(guest, record) -> Confirmation
 # wizard.py:
 def create_confirmation(preview) -> Confirmation
-def access_fix_confirmation(problems, pool_paths) -> Confirmation
+def access_fix_confirmation(problems, pools) -> Confirmation    # pools: HostFacts.pools
 ```
 
 There is no `title` field. `warn_chkbox` has no title parameter, so every
@@ -2063,8 +2098,8 @@ the tick does nothing, and the pure function refuses anyway (W-D20).
 
 | Action | Text (key content) | Checkbox |
 |---|---|---|
-| Fix permissions | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool." | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays) |
-| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and with the growth tick "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s" | none (the disk ticks are on the media page) |
+| Fix permissions | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO or the disk image into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool.", for the first qcow2-capable pool that is not below one of these folders or `/dev` | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays) |
+| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s" | none (the disk ticks are on the media page) |
 | Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) the gate warnings and "not checked" items; <br>(4) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'virsh -c qemu:///system destroy %(uuid)s'."; remote: "If the remote host stops responding, use that host's own console and run 'virsh destroy %(uuid)s' there."; <br>(5) "If the start fails, the VM stays shut off and you can try again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
 | Force off | "Force off '%(name)s'?" Details: "Force off ends the VM at once, like pulling the power cable. Unsaved work in Windows is lost. Use it before Windows Setup copies files, when Windows does not respond, or when the VM is paused." | none |
 | Finalise | "Change the devices of '%(name)s'?" Details: the plan texts and notices; "The VM must stay shut off. Its UUID, firmware variables (NVRAM) and TPM state are not changed."; "If Windows uses BitLocker, it may ask for the recovery key after this change (unverified); keep the key at hand."; LG only: "Restore Setup Display undoes the display change." | none |
@@ -2685,6 +2720,8 @@ of these:
     `win11-nvidia-2` after defining `win11-nvidia` at runtime.
   - `VM_NAME_RE` refuses `"win 11; x"` and `"a/b"`, and accepts
     `win11_nvidia-2.test` (SAF-11).
+  - "." and "..", and a name above the limit, are refused for the VM and for
+    the volume. The longest names pass Create with its record.
 - **Volume names.** `suggest_volume_name` skips existing volumes. It never
   calls `refresh()` (counting wrapper), and never constructs a
   `StorageVolume` (`StorageVolume.__init__` monkeypatched to fail; T-13).
@@ -2714,13 +2751,20 @@ negative:
   - A pool volume of type dir.
 - **Names.** A name in use, and a name with invalid characters.
 - **Growth (SAF-05).** On `small` with 64 GiB: an error without
-  `disk_growth_ack`, and a warning with it.
+  `disk_growth_ack`, and a warning with it. The free space of now counts, not
+  that of the facts.
+- **Planned path.** `used.qcow2` was deleted, but `plain-vm` still names it: an
+  error on `volume_name`, also when libvirt lists the VM only after the
+  preview (Create refuses). A libvirt error is not a pass.
 - **Existing disks (SAF-08).**
   - `used.qcow2` (shut-off `plain-vm`): an error naming `plain-vm` without
     `disk_shared_ack`, and a warning with it.
   - `busy.qcow2` (running `busy-vm`): an error even with the tick.
   - `base.qcow2` (backing file of `overlay.qcow2`): an error.
   - `existing.qcow2`: only the "can erase everything" warning.
+  - The same results for other names of the file: a link, extra slashes in the
+    chosen path or in the XML of the VM (also remote), and a disk by pool and
+    volume. A file behind the disk of a running VM is a backing file.
 - **Size and pool.** A size below 64 GiB gives a warning. A pool UUID that
   differs from `choices.pool_uuid` gives an error.
 
@@ -3106,6 +3150,8 @@ make at least one test fail.
   - drop `ignored_dirs` filtering;
   - ignore `disk_growth_ack`;
   - ignore `disk_shared_ack`;
+  - compare paths only by their text on a remote connection;
+  - skip `disk_users()` for the planned path, on the page or in `create_vm`;
   - check `pool.isActive()` after `build_vol_install`.
 - **W3:** match only `test_bluevm_ui.py` in conftest; allow a module-level
   `from ..vmwindow import`.

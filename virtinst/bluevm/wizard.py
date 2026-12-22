@@ -32,6 +32,7 @@ import re
 import stat
 import traceback
 import typing
+import xml.etree.ElementTree as ET
 
 import libvirt
 
@@ -98,6 +99,11 @@ CREATE_BLOCKING_CHECKS = (
 VIRTIO_WIN_HINT = "/usr/share/virtio-win/virtio-win.iso"
 # On top of Guest.validate_name(). Use fullmatch(): "$" accepts a newline
 VM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# The setup record and the file systems take names of up to 255 characters. The
+# VM's name leaves room for what blueVM and libvirt add to it in the names of
+# files, for example "-2.qcow2" and "_VARS.qcow2".
+MAX_VOLUME_NAME_CHARS = 255
+MAX_VM_NAME_CHARS = 200
 
 # Roles of storage_problems(), the ISO ones as in the setup record
 ROLE_DISK = "disk"
@@ -459,7 +465,7 @@ class DiskUsers:
     """
     Who uses a disk image: the VMs with it, or with an image built on it,
     as a disk; those of them that are active; and whether it is the backing
-    file of a pool volume.
+    file of a pool volume or, as far as libvirt says, of a VM's disk.
     """
 
     names: typing.List[str]
@@ -613,12 +619,18 @@ def _storage_path(conn, path):
     return os.path.abspath(path)
 
 
+def _normal_path(path):
+    """os.path.normpath(), and without the second slash at the start that it keeps"""
+    path = os.path.normpath(path)
+    return path[1:] if path.startswith("//") else path
+
+
 def _same_file(conn, first, second):
     """True when two paths name one file, on a local connection also through links"""
     if first == second:
         return True
     if conn.is_remote():
-        return os.path.normpath(first) == os.path.normpath(second)
+        return _normal_path(first) == _normal_path(second)
     try:
         return os.path.samefile(first, second)
     except (OSError, ValueError):
@@ -631,7 +643,7 @@ def _is_host_device(path, remote):
     to one and for a device node elsewhere: a directory pool lists both as
     file volumes.
     """
-    real = path if remote else os.path.realpath(path)
+    real = _normal_path(path) if remote else os.path.realpath(path)
     if real == "/dev" or real.startswith("/dev/"):
         return True
     if remote:
@@ -764,38 +776,64 @@ def guest_storage_problems(guest, is_remote):
     return problems
 
 
-def _known_paths(conn, path, volmap):
+def _nested_files(guest):
     """
-    ``path`` and, on a local connection, the other paths that name the same
-    file in a VM or as a backing file: upstream compares only the text, and
-    a VM can have the image through a link.
+    The files behind the disk images of ``guest``: backing files, data files
+    and the target of a copy. libvirt adds them to the XML of a running VM.
     """
-    paths = [path]
-    if conn.is_remote():
-        return paths
-    candidates = [os.path.realpath(path)]
+    nested = ET.fromstring(guest.get_xml()).iterfind("./devices/disk/*//source")
+    return [source.get("file") for source in nested]
+
+
+def _known_paths(conn, path, backing):
+    """
+    ``path`` and the other names that the VMs and the ``backing`` files have
+    for the same file: upstream compares only the text, and a VM can have the
+    image through a link or with extra slashes in the path.
+    """
+    candidates = list(backing)
     for guest in conn.fetch_all_domains():
+        candidates += [guest.os.kernel, guest.os.initrd, guest.os.dtb]
         candidates += [disk.get_source_path() for disk in guest.devices.disk]
-    for other in candidates + list(volmap):
+    paths = [path]
+    for other in candidates:
         if other and other not in paths and _same_file(conn, path, other):
             paths.append(other)
     return paths
 
 
+def _volume_disk_users(conn, path):
+    """
+    The VMs that name ``path`` by its pool and volume. Such a disk has no
+    path while the volume is missing or the pool is not active.
+    """
+    folders = {pool.name: pool.target_path for pool in conn.fetch_all_pools()}
+    names = []
+    for guest in conn.fetch_all_domains():
+        for disk in guest.devices.disk:
+            folder = folders.get(disk.source.pool)
+            volume = disk.source.volume
+            if folder and volume and _same_file(conn, path, os.path.join(folder, volume)):
+                names.append(guest.name)
+    return names
+
+
 def disk_users(conn, path):
     """
-    The DiskUsers of the disk image ``path``. Overlays outside the storage
-    pools that use it as their backing file cannot be found.
+    The DiskUsers of the disk image ``path``, or of the planned path of one.
+    An overlay outside the storage pools is found only through the XML of its
+    VM, which normally names the backing files only while the VM runs.
     """
     path = _storage_path(conn, path)
-    volmap = DeviceDisk.get_volmap(conn)
+    backing = list(DeviceDisk.get_volmap(conn))
+    for guest in conn.fetch_all_domains():
+        backing += _nested_files(guest)
     names = []
     is_backing_file = False
-    for known in _known_paths(conn, path, volmap):
-        is_backing_file = is_backing_file or known in volmap
-        for name in DeviceDisk.path_in_use_by(conn, known):
-            if name not in names:
-                names.append(name)
+    for known in _known_paths(conn, path, backing):
+        is_backing_file = is_backing_file or known in backing
+        names += DeviceDisk.path_in_use_by(conn, known)
+    names = _unique(names + _volume_disk_users(conn, path))
     running = []
     for name in names:
         try:
@@ -856,6 +894,38 @@ def _disk_user_errors(path, users, accepted):
     return errors
 
 
+def _volume_user_errors(conn, path):
+    """
+    Translated reasons not to make a new volume at ``path``. A VM or an
+    overlay can still name a volume that was deleted, and would get this one.
+    """
+    users = disk_users(conn, path)
+    names = {"path": path, "names": _quoted(users.names)}
+    errors = []
+    if users.names:
+        errors.append(
+            ngettext(
+                "The VM %(names)s already uses %(path)s, so both VMs would have the same disk. "
+                "Choose another name for the new VM or its disk volume, or remove that disk from "
+                "the VM %(names)s first.",
+                "The VMs %(names)s already use %(path)s, so all these VMs would have the same "
+                "disk. Choose another name for the new VM or its disk volume, or remove that disk "
+                "from the VMs %(names)s first.",
+                len(users.names),
+            )
+            % names
+        )
+    if users.is_backing_file:
+        errors.append(
+            _(
+                "%(path)s is the backing file of another disk image, which would then be built on "
+                "the new disk. Choose another name for the new VM or its disk volume."
+            )
+            % names
+        )
+    return errors
+
+
 def _erase_text(path):
     return _("Windows Setup can erase everything on %(path)s.") % {"path": path}
 
@@ -892,9 +962,20 @@ def _host_problems(facts, results):
     return problems
 
 
-def _name_problems(conn, name):
+def _name_error(name, max_chars):
+    """Translated reason why ``name`` cannot name a VM or its volume, or None"""
     if not VM_NAME_RE.fullmatch(name):
-        message = _("Use only letters, digits, dots, hyphens and underscores.")
+        return _("Use only letters, digits, dots, hyphens and underscores.")
+    if name in (".", ".."):
+        return _("The name cannot be '.' or '..'. Add a letter or a digit.")
+    if len(name) > max_chars:
+        return _("Use at most %(max)d characters.") % {"max": max_chars}
+    return None
+
+
+def _name_problems(conn, name):
+    message = _name_error(name, MAX_VM_NAME_CHARS)
+    if message:
         return [_error(PAGE_RESOURCES, "name", message)]
     try:
         Guest.validate_name(conn, name)
@@ -984,41 +1065,42 @@ def _pool_gone_text(name):
     ) % {"pool": name}
 
 
-def _pool_error(conn, choices, facts):
-    """Translated reason why the chosen pool cannot hold the new disk, or None"""
+def _chosen_pool(conn, choices, facts):
+    """
+    (PoolInfo, None) of the chosen pool, with the free space that it has now,
+    or (None, translated reason) when the new disk cannot go there.
+    """
     name = choices.pool_name
     if not name:
-        return _("Choose a storage pool for the new disk.")
+        return None, _("Choose a storage pool for the new disk.")
     pool = facts.pool(name)
     if pool is None:
-        return _pool_gone_text(name)
+        return None, _pool_gone_text(name)
     if not pool.can_create_qcow2:
-        return _(
+        return None, _(
             "blueVM cannot create a qcow2 volume in the storage pool '%(pool)s' of type %(type)s. "
             "Choose a pool of type dir, fs or netfs."
         ) % {"pool": name, "type": pool.pool_type}
     if pool.uuid != choices.pool_uuid:
-        return _pool_changed_text(name)
+        return None, _pool_changed_text(name)
     # The facts can be older than this check
     try:
         live = conn.storagePoolLookupByName(name)
         if live.UUIDString() != pool.uuid:
-            return _pool_changed_text(name)
+            return None, _pool_changed_text(name)
         if not live.isActive():
-            return _pool_gone_text(name)
+            return None, _pool_gone_text(name)
+        return dataclasses.replace(pool, available=live.info()[3]), None
     except libvirt.libvirtError as e:
         log.debug("Cannot look up the storage pool %s: %s", name, e)
-        return _pool_gone_text(name)
-    return None
+        return None, _pool_gone_text(name)
 
 
 def _volume_name_error(conn, pool, name):
     """Translated reason why the pool cannot create the volume ``name``, or None"""
-    if not VM_NAME_RE.fullmatch(name):
-        return _(
-            "The name of the disk volume can have only letters, digits, dots, hyphens and "
-            "underscores."
-        )
+    reason = _name_error(name, MAX_VOLUME_NAME_CHARS)
+    if reason:
+        return _("The name of the disk volume is not valid. %(reason)s") % {"reason": reason}
     live = conn.storagePoolLookupByName(pool.name)
     if generatename.check_libvirt_collision(live.storageVolLookupByName, name):
         return _(
@@ -1054,10 +1136,9 @@ def _plan_volume(conn, choices, facts):
     (NewVolume, problems) of a new disk. The volume is None when an error
     of the pool, the name or the size keeps blueVM from planning it.
     """
-    message = _pool_error(conn, choices, facts)
+    pool, message = _chosen_pool(conn, choices, facts)
     if message:
         return None, [_error(PAGE_MEDIA, "pool_name", message)]
-    pool = facts.pool(choices.pool_name)
     problems = []
     name = choices.volume_name
     if name is None:
@@ -1073,6 +1154,9 @@ def _plan_volume(conn, choices, facts):
     if not problems:
         path = os.path.join(pool.target_path, name)
         volume = NewVolume(pool.name, pool.uuid, name, gib, path, pool.available)
+        problems += [
+            _error(PAGE_MEDIA, "volume_name", text) for text in _volume_user_errors(conn, path)
+        ]
         problems += _size_problems(choices, pool, gib)
     if pool.is_default:
         problems.append(_warning(PAGE_MEDIA, "pool_name", _default_pool_text()))
@@ -1703,7 +1787,7 @@ def create_confirmation(preview):
             )
             % names
         )
-        if preview.choices.disk_growth_ack:
+        if volume.gib > _room_gib(volume.available):
             details.append(_("This disk can grow until it fills this computer's storage."))
         details.append(
             _(
@@ -1745,16 +1829,16 @@ def create_confirmation(preview):
 
 
 def _is_within(path, folder):
-    return os.path.normpath(path) == os.path.normpath(folder) or os.path.normpath(path).startswith(
-        os.path.join(os.path.normpath(folder), "")
-    )
+    path = _normal_path(path)
+    folder = _normal_path(folder)
+    return path == folder or path.startswith(os.path.join(folder, ""))
 
 
-def access_fix_confirmation(problems, pool_paths):
+def access_fix_confirmation(problems, pools):
     """
-    The confirmation before fix_access(). ``pool_paths`` are the folders of
-    the storage pools: the first one that QEMU can reach is named as the
-    alternative.
+    The confirmation before fix_access(). ``pools`` are HostFacts.pools: the
+    folder of the first one that is made for image files and that QEMU can
+    reach is named as the alternative.
     """
     details = [
         _(
@@ -1780,9 +1864,11 @@ def access_fix_confirmation(problems, pool_paths):
         )
         % names
     )
-    closed = [folder for problem in problems for folder in problem.dirs]
-    for path in pool_paths:
-        if path and not any(_is_within(path, folder) for folder in closed):
+    # A file copied below /dev is only in memory
+    avoid = ["/dev"] + [folder for problem in problems for folder in problem.dirs]
+    for pool in pools:
+        path = pool.target_path
+        if pool.can_create_qcow2 and not any(_is_within(path, folder) for folder in avoid):
             details.append(
                 _(
                     "Alternatively, copy the ISO or the disk image into the storage pool folder "
@@ -1884,6 +1970,14 @@ class _Creation:
                 _growth_error(volume.pool_name, available, volume.gib),
             )
 
+    @staticmethod
+    def _refuse_users(errors):
+        if errors:
+            raise CreateError(
+                _("The disk image is in use now. Review the choices and create again."),
+                "\n".join(errors),
+            )
+
     def _create_volume(self, meter):
         """Create the planned volume and return its path"""
         volume = self._preview.new_volume
@@ -1895,6 +1989,7 @@ class _Creation:
         if not pool.isActive():
             raise CreateError(_pool_gone_text(volume.pool_name))
         self._check_growth(pool)
+        self._refuse_users(_volume_user_errors(self._conn, volume.path))
         vol_install = DeviceDisk.build_vol_install(
             self._conn, volume.name, pool, volume.gib, sparse=True, fmt=_DISK_FORMAT
         )
@@ -1924,12 +2019,7 @@ class _Creation:
         accepted = ()
         if self._preview.choices.disk_shared_ack:
             accepted = self._preview.disk_users.names
-        errors = _disk_user_errors(path, disk_users(self._conn, path), accepted)
-        if errors:
-            raise CreateError(
-                _("The disk image is in use now. Review the choices and create again."),
-                "\n".join(errors),
-            )
+        self._refuse_users(_disk_user_errors(path, disk_users(self._conn, path), accepted))
 
     def _build(self, options):
         guest = build_guest(self._conn, options)
