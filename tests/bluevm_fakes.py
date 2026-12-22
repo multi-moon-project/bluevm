@@ -3005,6 +3005,9 @@ class SimKernel(qemuhook.PoolIO):
       None for as many as MemAvailable holds. Pages given back count again.
     - ``after_compact_pages``: what compact() raises that to; None when a
       compaction helps nothing
+    - ``signal_after``: a signal cuts the next writes that make fresh pages
+      short, each after the pages of one number of this list. The kernel
+      reports no error then.
     - ``raise_on_set``: the errno of every write to nr_hugepages, or a
       function f(page_kib, count) that returns one or None
     - ``euid``: writes fail for every user but 0
@@ -3019,6 +3022,7 @@ class SimKernel(qemuhook.PoolIO):
         self.euid = euid
         self.contiguous_pages = None
         self.after_compact_pages = None
+        self.signal_after = []
         self.raise_on_set = None
         self.writes = []
         self.calls = []
@@ -3041,10 +3045,9 @@ class SimKernel(qemuhook.PoolIO):
         before = pool.nr
         # Surplus pages turn persistent first, then come fresh ones
         pool.surplus -= min(pool.surplus, max(0, count - pool.persistent))
-        available = qemuhook.read_meminfo(self)["MemAvailable"] // page_kib
-        fresh = min(max(0, count - pool.persistent), available)
-        if self.contiguous_pages is not None:
-            fresh = min(fresh, self.contiguous_pages)
+        fresh = min(max(0, count - pool.persistent), self._fresh_pages(page_kib))
+        if fresh and self.signal_after:
+            fresh = min(fresh, self.signal_after.pop(0))
         pool.nr += fresh
         pool.free += fresh
         # Down: free pages go, but not those that somebody has reserved. The
@@ -3066,19 +3069,33 @@ class SimKernel(qemuhook.PoolIO):
             self.contiguous_pages = self.after_compact_pages
         return True
 
-    def set_in_use(self, page_kib, pages):
+    def _fresh_pages(self, page_kib):
+        """How many pages the kernel can still make"""
+        pages = self.meminfo()["MemAvailable"] // page_kib
+        return pages if self.contiguous_pages is None else min(pages, self.contiguous_pages)
+
+    def set_in_use(self, page_kib, pages, reserved=None):
         """
-        The VMs together use ``pages`` pages: they take free ones, and what
-        they give back leaves the pool first where it is surplus
+        The VMs together use ``pages`` pages, and ``reserved`` more are kept
+        for them until they touch those (None: as many as before). They get
+        free pages that nobody has reserved, then surplus ones, as many as
+        nr_overcommit_hugepages allows. What they give back leaves the pool
+        first where it is surplus.
         """
         pool = self.read_pool(page_kib)
-        back = pool.nr - pool.free - pages
-        assert pool.free + back >= 0, "the pool has too few free pages"
-        gone = max(0, min(back, pool.surplus))
-        pool.nr -= gone
-        pool.surplus -= gone
-        pool.free += back - gone
-        self._store(page_kib, pool, -gone)
+        reserved = pool.resv if reserved is None else reserved
+        more = pages + reserved - (pool.nr - pool.available)
+        fresh = max(0, more - pool.available)
+        if fresh:
+            room = min(pool.overcommit - pool.surplus, self._fresh_pages(page_kib))
+            assert fresh <= room, "the pool has too few free pages"
+        elif more < 0:
+            fresh = -min(-more, pool.surplus)
+        pool.nr += fresh
+        pool.surplus += fresh
+        pool.free = pool.nr - pages
+        pool.resv = reserved
+        self._store(page_kib, pool, fresh)
 
     def _store(self, page_kib, pool, added):
         """Write the counters of ``pool``, which got ``added`` pages"""
@@ -3155,7 +3172,7 @@ def _reboot_huge_pages(builder, _now):
     kernel = SimKernel(builder.root, trusted_uid=os.getuid())
     for page_kib in kernel.page_sizes():
         if kernel.read_pool(page_kib).nr:
-            kernel.set_in_use(page_kib, 0)
+            kernel.set_in_use(page_kib, 0, reserved=0)
             kernel.set_persistent(page_kib, 0)
 
 

@@ -59,7 +59,10 @@ MIN_AVAILABLE_AFTER_KIB = 2 * 1024 * 1024
 QEMU_OVERHEAD_KIB = 512 * 1024
 # A VM that did not reach "started" by then does not start any more
 STALE_STARTING_SECONDS = 900
-LOCK_TIMEOUT_SECONDS = 60
+# Others wait for a hook that waits: a reload of virtqemud fails after 45 s, a
+# virtqemud that stops gives up after 30 s and leaves the hook behind, and a
+# client that lists VMs hangs until the hook ends
+LOCK_TIMEOUT_SECONDS = 20
 STARTED_LOCK_TIMEOUT_SECONDS = 5
 MAX_XML_BYTES = 8 << 20
 RUN_DIR = "/run/bluevm"
@@ -127,10 +130,21 @@ MESSAGES = {
         "close applications or restart the host, or reserve the pages right after boot with "
         "'sudo bluevm-host hugepages alloc --profile default'."
     ),
+    "alloc-no-memory": (
+        "could not reserve {wanted} huge pages of {size} KiB for VM '{name}' (got {got} after "
+        "compaction and one retry); the VM was not started. The memory ran out: close "
+        "applications, choose the balanced profile, or reserve the pages right after boot with "
+        "'sudo bluevm-host hugepages alloc --profile default'."
+    ),
     "manual-alloc-failed": (
         "could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
         "retry; they were given back. The free memory is too fragmented: close applications, or "
         "try again right after a restart."
+    ),
+    "manual-alloc-no-memory": (
+        "could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
+        "retry; they were given back. The memory ran out: close applications, or reserve fewer "
+        "pages."
     ),
     "manual-exists": (
         "{pages} huge pages of {size} KiB are already reserved by 'bluevm-host hugepages alloc'; "
@@ -741,7 +755,7 @@ class DomainInfo:
         self.shmem_kib = 0
         self.overhead_kib = 0
         # (PCI address, origin, managed); origin "hostdev", "interface" or
-        # "disk nvme"
+        # "disk nvme". ``managed``: libvirt takes it from its host driver.
         self.pci_hostdevs = []
         # (vendor, product, bus, device), None where the XML has no value
         self.usb_hostdevs = []
@@ -939,7 +953,9 @@ def _add_pci(domain, address, origin, owner, what):
     if address is None:
         domain.unverified.append((what, origin))
     else:
-        managed = owner.get("managed") == "yes"
+        # libvirt 12.6.0 takes the controller of an nvme disk also when the
+        # XML says managed='no'
+        managed = owner.get("managed") == "yes" or origin == "disk nvme"
         domain.pci_hostdevs.append((_pci_address(address), origin, managed))
 
 
@@ -1703,13 +1719,17 @@ class Ledger:
         """
         local = self._local(LOCK_PATH, "read")
         self.ensure_dirs()
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        # SELinux does not let the hook write to a file that bluevm-host made
+        # first, or change its mode; flock() needs neither. With O_NONBLOCK a
+        # FIFO is refused below, and not waited for.
+        flags = os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
         fd = os.open(local, flags, 0o600)
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_uid != self.trusted_uid:
                 raise HookError("internal", error="%s is no file of the root user" % LOCK_PATH)
-            os.fchmod(fd, 0o600)
+            if stat.S_IMODE(st.st_mode) != 0o600:
+                os.fchmod(fd, 0o600)
             deadline = self._monotonic() + timeout
             while True:
                 try:
@@ -1914,8 +1934,10 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
     Add ``count`` fresh pages to the ``pool`` for ``entry``, which is saved
     as "allocating" first. When the kernel gives fewer, compact memory and
     try once more. When ``enough(pool)`` is still not true, give the pages
-    back and raise ``failure(got)``, or "pool-write-failed" for an error.
-    Changes ``entry``; the caller saves it with its next state.
+    back and raise ``failure(got, ran_out)``, or "pool-write-failed" for an
+    error. ``got`` fresh pages came; ``ran_out`` is False when there was
+    memory for the others, but too fragmented. Changes ``entry``; the caller
+    saves it with its next state.
     """
     size = entry["page_kib"]
     before = entry["persistent_before"]
@@ -1924,7 +1946,6 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
     target = pool.nr + count
     entry.update(added=target - before, target=target)
     ledger.save(dict(entry, state="allocating"))
-    error = None
     try:
         io.set_persistent(size, target)
         pool = io.read_pool(size)
@@ -1934,10 +1955,14 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
             pool = io.read_pool(size)
         if pool.persistent >= target and enough(pool):
             return
+        # Each page that came lowered MemAvailable by its size. So this tells
+        # whether there was memory for all of them before the write, and it
+        # sees what other programs took meanwhile.
+        missing = max(0, target - pool.persistent)
+        ran_out = io.meminfo()["MemAvailable"] < missing * size
+        error = failure(max(0, min(count - missing, pool.available)), ran_out)
     except OSError as e:
         error = HookError("pool-write-failed", size=size, error=str(e))
-    if error is None:
-        error = failure(max(0, min(pool.persistent - before, pool.available)))
     _shrink_back(entry, io, ledger)
     raise error
 
@@ -2077,10 +2102,12 @@ def prepare_pages(domain, io, ledger, log):
             raise _capacity_error(domain, numbers["refusal"], numbers, needed, size, mem)
         return numbers["shortfall"]
 
-    def failure(got):
-        return HookError(
-            "alloc-failed", name=domain.name, size=size, wanted=entry["added"], got=got
-        )
+    def failure(got, ran_out):
+        if ran_out:
+            return HookError(
+                "alloc-no-memory", name=domain.name, size=size, wanted=shortfall, got=got
+            )
+        return HookError("alloc-failed", name=domain.name, size=size, wanted=shortfall, got=got)
 
     # A host that is too small needs no lock to be told so
     check(Pool(needed, needed, 0, 0, 0), 0)
@@ -2105,8 +2132,8 @@ def prepare_pages(domain, io, ledger, log):
                 )
             ledger.save(entry)
         lines.info(
-            "added %d of %d huge pages of %d KiB (%s)"
-            % (entry["added"], needed, size, _size_text(needed * size))
+            "got %d huge pages of %d KiB (%s); added %d to the pool"
+            % (needed, size, _size_text(needed * size), entry["added"])
         )
     finally:
         lines.flush(log)
@@ -2171,14 +2198,17 @@ def alloc_manual(io, ledger, page_kib, pages, log):
     "bluevm-host hugepages alloc": reserve ``pages`` more huge pages until
     free_manual() or a restart. The caller checks the memory first
     (capacity()). HookError "manual-exists" when some are reserved already,
-    "manual-alloc-failed" when the kernel has too few; nothing changed then.
+    "manual-alloc-failed" or "manual-alloc-no-memory" when the kernel has too
+    few; nothing changed then.
     """
     if pages <= 0:
         raise ValueError("no pages to reserve: %r" % pages)
     key = manual_key(page_kib)
 
-    def failure(got):
-        return HookError("manual-alloc-failed", size=page_kib, wanted=entry["added"], got=got)
+    def failure(got, ran_out):
+        if ran_out:
+            return HookError("manual-alloc-no-memory", size=page_kib, wanted=pages, got=got)
+        return HookError("manual-alloc-failed", size=page_kib, wanted=pages, got=got)
 
     lines = _Lines()
     try:

@@ -122,12 +122,15 @@ def _interface(bdf, managed=" managed='no'"):
     return "<interface type='hostdev'%s><source>%s</source></interface>" % (managed, _address(bdf))
 
 
-def _nvme(bdf, managed=" managed='no'"):
-    return (
-        "<disk type='nvme' device='disk'><source type='pci'%s namespace='1'>%s</source>"
-        "<target dev='vdn' bus='virtio'/></disk>"
-        % (managed, _address(bdf).replace("type='pci' ", ""))
+def _nvme_source(bdf, managed=" managed='no'"):
+    return "<source type='pci'%s namespace='1'>%s</source>" % (
+        managed,
+        _address(bdf).replace("type='pci' ", ""),
     )
+
+
+def _nvme(bdf, managed=" managed='no'"):
+    return _disk("nvme", _nvme_source(bdf, managed), "vdn")
 
 
 def _usb(vendor=None, product=None, address=None):
@@ -319,7 +322,7 @@ def test_bluevm_qemuhook_constants():
     assert qemuhook.MIN_AVAILABLE_AFTER_KIB == 2 * GIB
     assert qemuhook.QEMU_OVERHEAD_KIB == 512 * 1024
     assert qemuhook.STALE_STARTING_SECONDS == 900
-    assert qemuhook.LOCK_TIMEOUT_SECONDS == 60
+    assert qemuhook.LOCK_TIMEOUT_SECONDS == 20
     assert qemuhook.STARTED_LOCK_TIMEOUT_SECONDS == 5
     assert qemuhook.MAX_XML_BYTES == 8 * 1024 * 1024
     assert qemuhook.LEDGER_DIR == "/run/bluevm/hugepages"
@@ -396,6 +399,7 @@ def test_bluevm_qemuhook_messages():
         "low-memory",
         "lock-timeout",
         "alloc-failed",
+        "alloc-no-memory",
         "pool-write-failed",
         "restore-incomplete",
         "boot-vga",
@@ -405,9 +409,10 @@ def test_bluevm_qemuhook_messages():
         "guard-unverified",
         "internal",
     }
-    # Those of section 7.8 and three for the "hugepages" commands
+    # Those of section 7.8 and four for the "hugepages" commands
     assert set(qemuhook.MESSAGES) == codes | {
         "manual-alloc-failed",
+        "manual-alloc-no-memory",
         "manual-exists",
         "vm-starting",
     }
@@ -460,7 +465,7 @@ def test_bluevm_qemuhook_error():
     assert error.message().startswith(text)
     assert str(error) == error.message()
     assert "\n" not in str(error)
-    assert HookError("lock-timeout", seconds=60).fields == {"seconds": 60}
+    assert HookError("lock-timeout", seconds=20).fields == {"seconds": 20}
 
 
 def test_bluevm_qemuhook_printable():
@@ -587,10 +592,21 @@ DEVICES = {
         {"pci_hostdevs": [(NIC, "interface", False)]},
     ),
     "interface-network": ("<interface type='network'><source network='default'/></interface>", {}),
-    "nvme": (_nvme(NVME), {"pci_hostdevs": [(NVME, "disk nvme", False)]}),
+    # libvirt takes this controller from its host driver whatever the XML says
+    "nvme": (_nvme(NVME), {"pci_hostdevs": [(NVME, "disk nvme", True)]}),
     "nvme-managed": (
         _nvme(NVME, " managed='yes'"),
         {"pci_hostdevs": [(NVME, "disk nvme", True)]},
+    ),
+    "nvme-managed-absent": (_nvme(NVME, ""), {"pci_hostdevs": [(NVME, "disk nvme", True)]}),
+    "nvme-backing": (
+        "<disk type='file' device='disk'><source file='/var/top.qcow2'/><backingStore type='nvme'>"
+        "<format type='raw'/>%s<backingStore/></backingStore><target dev='vda' bus='virtio'/>"
+        "</disk>" % _nvme_source(NVME),
+        {
+            "image_sources": [("/var/top.qcow2", "disk")],
+            "pci_hostdevs": [(NVME, "disk nvme", True)],
+        },
     ),
     "usb-product": (_usb(0x046D, 0xC52B), {"usb_hostdevs": [(0x046D, 0xC52B, None, None)]}),
     "usb-address": (_usb(address=(1, 2)), {"usb_hostdevs": [(None, None, 1, 2)]}),
@@ -706,19 +722,6 @@ def test_bluevm_qemuhook_parse_devices_libvirt(name):
     finally:
         conn.close()
     assert _devices(domain) == expected
-
-
-def test_bluevm_qemuhook_parse_nvme_managed():
-    # libvirt manages an nvme disk that does not say otherwise, and writes
-    # that down: the hook sees it as managed
-    xml = _domain(_nvme(NVME, ""))
-    assert qemuhook.parse_domain(xml).pci_hostdevs == [(NVME, "disk nvme", False)]
-    conn = _connect()
-    try:
-        domain = qemuhook.parse_domain(_libvirt_xml(conn, xml))
-    finally:
-        conn.close()
-    assert domain.pci_hostdevs == [(NVME, "disk nvme", True)]
 
 
 @pytest.mark.parametrize(
@@ -1287,7 +1290,10 @@ def test_bluevm_qemuhook_no_stdout(host, capfd, marked):
 def test_bluevm_qemuhook_logs_each_operation(host):
     # "journalctl -t bluevm-hook" shows every prepare that ran (H-10)
     for operation, expected in (
-        ("prepare", "prepare win11: added 12288 of 12288 huge pages of 2048 KiB (24.0 GiB)"),
+        (
+            "prepare",
+            "prepare win11: got 12288 huge pages of 2048 KiB (24.0 GiB); added 12288 to the pool",
+        ),
         ("started", "started win11: started with 12288 huge pages of 2048 KiB"),
         ("release", "release win11: gave back 12288 huge pages of 2048 KiB"),
     ):
@@ -1577,6 +1583,20 @@ def test_bluevm_qemuhook_release_in_use(host):
     assert host.pool() == (0, 0, 0)
 
 
+def test_bluevm_qemuhook_overcommit(host):
+    # Somebody allowed surplus pages, and QEMU takes more than its own: only
+    # what the hook added goes back
+    host.set_pool(0, overcommit=40)
+    assert host.prepare()["added"] == DEFAULT_PAGES
+    host.io.set_in_use(SIZE, DEFAULT_PAGES + 10)
+    host.started()
+    assert host.pool() == (DEFAULT_PAGES, 0, 10)
+    assert host.release()["freed"] == DEFAULT_PAGES
+    assert host.pool() == (0, 0, DEFAULT_PAGES + 10)
+    host.io.set_in_use(SIZE, 0)
+    assert host.pool() == (0, 0, 0)
+
+
 def test_bluevm_qemuhook_surplus_pages(host):
     # A VM that starts while pages of the last one are still in use: those
     # turn into persistent pages, but it needs fresh ones
@@ -1588,11 +1608,51 @@ def test_bluevm_qemuhook_surplus_pages(host):
         "page_kib": SIZE,
     }
     assert host.pool() == (5000 + DEFAULT_PAGES, DEFAULT_PAGES, 0)
+    # The VM did not get all that came to the pool
+    text = "got 12288 huge pages of 2048 KiB (24.0 GiB); added 17288 to the pool"
+    assert host.log.lines == [("info", text)]
     host.io.set_in_use(SIZE, DEFAULT_PAGES)
     assert host.pool() == (5000 + DEFAULT_PAGES, 5000, 0)
     host.io.set_in_use(SIZE, 0)
     host.release()
     assert host.pool() == (0, 0, 0)
+
+
+@pytest.mark.parametrize("ran_out", [False, True])
+@pytest.mark.parametrize(
+    ("operation", "wanted", "code"),
+    [("prepare", DEFAULT_PAGES - 100, "alloc-"), ("alloc", 3000, "manual-alloc-")],
+)
+def test_bluevm_qemuhook_surplus_pages_fail(host, monkeypatch, operation, wanted, code, ran_out):
+    # The numbers of a failure count fresh pages only: neither the surplus
+    # pages that turn persistent, nor the free ones that were there before
+    host.set_pool(5100, free=100, surplus=5000)
+    host.io.contiguous_pages = 2000
+    host.io.after_compact_pages = 900
+    if ran_out:
+        _memory_taken(host, monkeypatch, 2900 * SIZE)
+    calls = {"prepare": host.prepare, "alloc": functools.partial(host.alloc, wanted)}
+    with pytest.raises(HookError) as excinfo:
+        calls[operation]()
+    assert excinfo.value.code == code + ("no-memory" if ran_out else "failed")
+    assert (excinfo.value.fields["wanted"], excinfo.value.fields["got"]) == (wanted, 2900)
+    # The kernel only counts: the 100 pages are free again when the others are
+    assert host.pool() == (100, 0, 4900)
+    assert not host.ledgers()
+    host.io.set_in_use(SIZE, 0)
+    assert host.pool() == (100, 100, 0)
+
+
+def _memory_taken(host, monkeypatch, left):
+    """Another program takes all but ``left`` KiB when the kernel starts to make pages"""
+    real = host.io.set_persistent
+
+    def set_persistent(page_kib, count):
+        if not host.io.writes:
+            host.builder.meminfo(32 * GIB, left)
+        real(page_kib, count)
+
+    monkeypatch.setattr(host.io, "set_persistent", set_persistent)
 
 
 def test_bluevm_qemuhook_existing_pages(host):
@@ -1617,7 +1677,8 @@ def test_bluevm_qemuhook_manual_pages(host):
     assert host.run("prepare") == 0
     assert host.ledger.load(UUID)["added"] == 0
     assert host.ledger.load(UUID)["state"] == "starting"
-    assert host.log.lines[-1][1].startswith("prepare win11: added 0 of 12288 huge pages")
+    text = "prepare win11: got 12288 huge pages of 2048 KiB (24.0 GiB); added 0 to the pool"
+    assert host.log.lines[-1] == ("info", text)
     assert host.run("started") == 0
     assert host.run("release") == 0
     assert not host.io.writes
@@ -1668,10 +1729,53 @@ def test_bluevm_qemuhook_fragmented(host, capsys, foreign):
     err = capsys.readouterr().err
     assert "could not reserve %d huge pages of 2048 KiB for VM 'win11-nvidia'" % wanted in err
     assert "(got 11000 after compaction and one retry)" in err
+    assert "The free memory is too fragmented" in err
     # libvirt runs "release" after a failed "prepare": it frees nothing
     assert host.run("release") == 0
     assert len(host.io.writes) == 4
     assert host.log.lines[-1] == ("info", "release win11: no huge pages to give back")
+
+
+@pytest.mark.parametrize(("less", "ran_out"), [(0, False), (1, True), (5 * GIB, True)])
+def test_bluevm_qemuhook_memory_runs_out(host, monkeypatch, capsys, less, ran_out):
+    # There was enough memory at the check. With ``less`` KiB than all pages
+    # need, a memory that is not fragmented would not help either.
+    _memory_taken(host, monkeypatch, DEFAULT_PAGES * SIZE - less)
+    host.io.contiguous_pages = 10000
+    host.io.after_compact_pages = 1000
+    assert host.run("prepare") == 1
+    got = min(11000, (DEFAULT_PAGES * SIZE - less) // SIZE)
+    err = capsys.readouterr().err
+    assert "could not reserve 12288 huge pages of 2048 KiB" in err
+    assert "for VM 'win11-nvidia' (got %d after" % got in err
+    assert ("The memory ran out: close applications, choose the balanced profile" in err) is ran_out
+    assert ("The free memory is too fragmented" in err) is not ran_out
+    assert host.errors()[-1].endswith("(alloc-no-memory)" if ran_out else "(alloc-failed)")
+    assert host.pool() == (0, 0, 0)
+    assert not host.ledgers()
+
+
+def test_bluevm_qemuhook_memory_unreadable(host, monkeypatch):
+    # The hook looks at the memory once more after a failed try. When it
+    # cannot, the pages go back all the same.
+    set_persistent, meminfo = host.io.set_persistent, host.io.meminfo
+
+    def broken():
+        raise OSError(errno.EIO, "Input/output error", "/proc/meminfo")
+
+    def then_broken(page_kib, count):
+        monkeypatch.setattr(host.io, "meminfo", meminfo)
+        set_persistent(page_kib, count)
+        monkeypatch.setattr(host.io, "meminfo", broken)
+
+    monkeypatch.setattr(host.io, "set_persistent", then_broken)
+    host.io.contiguous_pages = 10
+    with pytest.raises(HookError) as excinfo:
+        host.prepare()
+    assert excinfo.value.code == "pool-write-failed"
+    assert "/proc/meminfo" in excinfo.value.message()
+    assert host.pool() == (0, 0, 0)
+    assert not host.ledgers()
 
 
 def _taken_meanwhile(host, monkeypatch, pages):
@@ -1697,6 +1801,32 @@ def test_bluevm_qemuhook_pages_taken_meanwhile(host, monkeypatch):
     assert not host.ledgers()
     # Their 10 pages stay until they are done with them
     assert host.pool() == (0, 0, 10)
+
+
+@pytest.mark.parametrize(
+    ("pages", "in_use", "got"),
+    [(0, 0, 0), (DEFAULT_PAGES + 500, 600, DEFAULT_PAGES - 1000)],
+)
+def test_bluevm_qemuhook_pool_set_meanwhile(host, monkeypatch, pages, in_use, got):
+    # Somebody else sets the pool, lower or higher, while the kernel makes the
+    # pages: the text never says less than none or more than all of them
+    host.set_pool(1000)
+    real = host.io.set_persistent
+
+    def set_persistent(page_kib, count):
+        real(page_kib, count)
+        if count == DEFAULT_PAGES:
+            real(page_kib, pages)
+            host.io.set_in_use(page_kib, in_use)
+
+    monkeypatch.setattr(host.io, "set_persistent", set_persistent)
+    with pytest.raises(HookError) as excinfo:
+        host.prepare()
+    assert excinfo.value.code == "alloc-failed"
+    fields = excinfo.value.fields
+    assert (fields["wanted"], fields["got"]) == (DEFAULT_PAGES - 1000, got)
+    assert host.pool() == (1000, 1000 - in_use, 0)
+    assert not host.ledgers()
 
 
 @pytest.mark.parametrize("number", [errno.EACCES, errno.EPERM, errno.EINVAL])
@@ -1905,6 +2035,27 @@ def test_bluevm_qemuhook_two_vms(big):
     big.release(OTHER)
     assert big.pool() == (8192, 8192, 0)
     big.release()
+    assert big.pool() == (0, 0, 0)
+
+
+def test_bluevm_qemuhook_two_vms_reserved(big):
+    # The QEMU of the first VM has mapped its pages but not touched them: the
+    # kernel and the ledger both keep them, so the next VM adds too many,
+    # never too few, and gives all of those back
+    big.prepare(16)
+    big.io.set_in_use(SIZE, 0, reserved=INSTALL_PAGES)
+    assert big.prepare(8, OTHER)["added"] == INSTALL_PAGES + 4096
+    big.io.set_in_use(SIZE, 1000, reserved=INSTALL_PAGES - 1000)
+    big.started()
+    big.release(OTHER)
+    assert big.pool() == (INSTALL_PAGES, INSTALL_PAGES - 1000, 0)
+    # Once it runs they count only once
+    assert big.prepare(8, OTHER)["added"] == 4096
+    big.release(OTHER)
+    # Pages that a QEMU only reserved stay with it like those in use
+    big.release()
+    assert big.pool() == (0, INSTALL_PAGES - 1000, INSTALL_PAGES)
+    big.io.set_in_use(SIZE, 0, reserved=0)
     assert big.pool() == (0, 0, 0)
 
 
@@ -2423,7 +2574,7 @@ def test_bluevm_qemuhook_finish_all(big):
         text % (OTHER, 20, SIZE),
         text % (THIRD, 2, GIB_PAGE),
         text % (MANUAL, 50, SIZE),
-        "added 924 of 1024 huge pages of 2048 KiB (2.0 GiB)",
+        "got 1024 huge pages of 2048 KiB (2.0 GiB); added 924 to the pool",
     ]
 
 
@@ -2739,12 +2890,41 @@ def test_bluevm_qemuhook_alloc_fails(big):
         big.alloc(1000)
     assert excinfo.value.code == "manual-alloc-failed"
     assert excinfo.value.message().startswith("could only reserve 600 of 1000 huge pages")
+    assert "The free memory is too fragmented" in excinfo.value.message()
     assert big.pool() == (100, 100, 0)
+    assert not big.ledgers()
+    # The caller looked at the memory a while ago, and now it is not enough
+    big.io.contiguous_pages = None
+    big.builder.meminfo(128 * GIB, 1000 * SIZE - 1)
+    with pytest.raises(HookError) as excinfo:
+        big.alloc(1000)
+    assert excinfo.value.code == "manual-alloc-no-memory"
+    assert excinfo.value.message().startswith("could only reserve 999 of 1000 huge pages")
+    assert "The memory ran out" in excinfo.value.message()
+    assert big.pool() == (100, 100, 0)
+    assert big.available() == 1000 * SIZE - 1
     assert not big.ledgers()
     big.io.raise_on_set = errno.EACCES
     with pytest.raises(HookError) as excinfo:
         big.alloc(1000)
     assert excinfo.value.code == "pool-write-failed"
+    assert not big.ledgers()
+
+
+def test_bluevm_qemuhook_alloc_signal(big):
+    # Ctrl-C while the kernel makes the pages: it stops and reports success.
+    # The second try gets the rest, unless a signal comes then too.
+    big.set_pool(100)
+    big.io.signal_after = [13]
+    assert big.alloc(700) == {"added": 700, "page_kib": SIZE}
+    assert big.io.writes == [("set", SIZE, 800), ("compact",), ("set", SIZE, 800)]
+    big.free()
+    big.io.signal_after = [13, 22]
+    with pytest.raises(HookError) as excinfo:
+        big.alloc(700)
+    assert excinfo.value.code == "manual-alloc-failed"
+    assert excinfo.value.fields["got"] == 35
+    assert big.pool() == (100, 100, 0)
     assert not big.ledgers()
 
 
@@ -2867,7 +3047,7 @@ class _OtherHolder:
 
     def __init__(self, host):
         path = host.local(qemuhook.LOCK_PATH)
-        self._fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        self._fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)
         fcntl.flock(self._fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def close(self):
@@ -2904,12 +3084,13 @@ def test_bluevm_qemuhook_lock_timeout(host, capsys):
     held = _OtherHolder(host)
     before = host.ledger.load(UUID)
     slept = host.env.monotonic.slept
-    # "prepare" gives up after a minute, long before anybody else does
+    # "prepare" gives up after 20 s, before libvirt (30 s) and systemd (45 s)
+    # give up on the hook
     assert host.run("prepare") == 1
     err = capsys.readouterr().err
-    assert "another huge page operation of blueVM did not finish within 60 s" in err
+    assert "another huge page operation of blueVM did not finish within 20 s" in err
     assert set(slept) == {0.1}
-    assert 60 <= sum(slept) < 60.2
+    assert 20 <= sum(slept) < 20.2
     # libvirt holds the lock of the VM during "started": only a little then
     slept.clear()
     assert host.run("started") == 0
@@ -2919,7 +3100,7 @@ def test_bluevm_qemuhook_lock_timeout(host, capsys):
     # "release" keeps the ledger for "hugepages free --stale"
     slept.clear()
     assert host.run("release") == 0
-    assert 60 <= sum(slept) < 60.2
+    assert 20 <= sum(slept) < 20.2
     assert host.errors()[-1].endswith("(lock-timeout)")
     assert host.ledger.load(UUID) == before
     assert host.pool() == (DEFAULT_PAGES, DEFAULT_PAGES, 0)
@@ -2927,7 +3108,7 @@ def test_bluevm_qemuhook_lock_timeout(host, capsys):
         with pytest.raises(HookError) as excinfo:
             call()
         assert excinfo.value.code == "lock-timeout"
-        assert excinfo.value.fields == {"seconds": 60}
+        assert excinfo.value.fields == {"seconds": 20}
     held.close()
     assert host.run("release") == 0
     assert host.pool() == (0, 0, 0)
@@ -2948,20 +3129,84 @@ def test_bluevm_qemuhook_lock_waits(host, monkeypatch):
     assert sleeps == [0.1, 0.1, 0.1]
 
 
-def test_bluevm_qemuhook_lock_file(host):
+def test_bluevm_qemuhook_lock_file(host, monkeypatch):
+    local = host.local(qemuhook.LOCK_PATH)
+    real = os.open
+
+    def checked_open(path, flags, *args, **kwargs):
+        # An open that waits for the other end would hold up libvirt for ever
+        if path == local and os.path.lexists(local) and stat.S_ISFIFO(os.lstat(local).st_mode):
+            assert flags & os.O_NONBLOCK
+        return real(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", checked_open)
     for make in (
-        lambda local: os.symlink(host.local("/run/other"), local),
-        lambda local: os.mkdir(local, 0o755),
-        lambda local: os.mkfifo(local, 0o600),
+        lambda: os.symlink(host.local("/run/other"), local),
+        lambda: os.symlink(host.local("/etc/os-release"), local),
+        lambda: os.mkdir(local, 0o755),
+        lambda: os.mkfifo(local, 0o600),
     ):
-        local = host.local(qemuhook.LOCK_PATH)
-        make(local)
+        make()
         with pytest.raises((OSError, HookError)):
             host.prepare()
         assert not os.path.exists(host.local("/run/other"))
         host.builder.remove(qemuhook.LOCK_PATH)
     assert not host.io.writes
     host.prepare()
+
+
+@pytest.mark.parametrize("mode", [0o400, 0o644, 0o666, 0o4600])
+def test_bluevm_qemuhook_lock_file_mode(host, monkeypatch, mode):
+    # Who may open the file can hold the lock, so a wrong mode is put right,
+    # or the start is refused
+    host.builder.write(qemuhook.LOCK_PATH, "", mode=mode)
+    host.prepare()
+    assert _mode(host, qemuhook.LOCK_PATH) == 0o600
+    host.release()
+    host.builder.write(qemuhook.LOCK_PATH, "", mode=mode)
+    host.io.writes.clear()
+    _refuse_changes(monkeypatch, host.local(qemuhook.LOCK_PATH))
+    assert host.run("prepare") == 1
+    assert host.errors()[-1].endswith("PermissionError: [Errno 13] Permission denied (internal)")
+    assert not host.io.writes
+
+
+def _refuse_changes(monkeypatch, local):
+    """Like SELinux for a file that the hook may only read and lock"""
+    real_open, real_fchmod = os.open, os.fchmod
+
+    def refusing_open(path, flags, *args, **kwargs):
+        if path == local and flags & (os.O_WRONLY | os.O_RDWR | os.O_APPEND | os.O_TRUNC):
+            raise PermissionError(errno.EACCES, "Permission denied", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    def refusing_fchmod(fd, mode):
+        if os.path.samestat(os.fstat(fd), os.lstat(local)):
+            raise PermissionError(errno.EACCES, "Permission denied")
+        real_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "open", refusing_open)
+    monkeypatch.setattr(os, "fchmod", refusing_fchmod)
+
+
+def test_bluevm_qemuhook_lock_file_label(host, monkeypatch):
+    # When bluevm-host made the lock file, its SELinux type is not that of
+    # the hook's own files: the hook may read and lock it, but not change it
+    host.alloc(5)
+    host.free()
+    local = host.local(qemuhook.LOCK_PATH)
+    before = os.stat(local)
+    _refuse_changes(monkeypatch, local)
+    for operation in ("prepare", "started", "release"):
+        assert host.run(operation) == 0
+    assert not host.errors()
+    assert host.pool() == (0, 0, 0)
+    assert os.stat(local) == before
+    # It is a real lock all the same
+    held = _OtherHolder(host)
+    assert host.run("prepare") == 1
+    assert host.errors()[-1].endswith("(lock-timeout)")
+    held.close()
 
 
 class _WatchingLog(fakes.ListLog):
@@ -3146,10 +3391,12 @@ def test_bluevm_qemuhook_ledger_dirs_refused(host, tmp_path, capsys):
 def test_bluevm_qemuhook_ledger_lock_owner(host, monkeypatch):
     # The lock file of another user: who owns it could keep it for ever
     monkeypatch.setattr(host.ledger, "ensure_dirs", lambda: None)
+    host.builder.write(qemuhook.LOCK_PATH, "", mode=0o644)
     host.ledger.trusted_uid = os.getuid() + 1
     with pytest.raises(HookError, match="hugepages.lock is no file of the root user"):
         host.prepare()
     assert not host.io.writes
+    assert _mode(host, qemuhook.LOCK_PATH) == 0o644
 
 
 # name: the content of a file that is no ledger of UUID
@@ -5199,12 +5446,71 @@ def test_bluevm_qemuhook_sim_kernel_set(big):
     kernel.set_persistent(SIZE, 0)
     # The files are the whole state, and all of them are as before
     assert fakes.tree_snapshot(big.env.root) == before
-    # Reserved pages stay like those in use
+    # Reserved pages stay like those in use, and are for nobody else
     big.set_pool(100, free=80, resv=30)
     kernel.set_persistent(SIZE, 0)
     assert _counters(big) == (50, 30, 30, 50)
     with pytest.raises(AssertionError, match="too few free pages"):
-        kernel.set_in_use(SIZE, 51)
+        kernel.set_in_use(SIZE, 21)
+    kernel.set_in_use(SIZE, 21, reserved=29)
+    assert _counters(big) == (50, 29, 29, 50)
+
+
+# What a kernel 7.2.11 answered in a test VM, as (operation, value, the
+# counters after it): "use" is (pages in use, pages reserved), None is ENOMEM
+RECORDED = {
+    "reserved": [
+        ("set", 10, (10, 10, 0, 0)),
+        ("use", (0, 6), (10, 10, 6, 0)),
+        ("set", 8, (8, 8, 6, 0)),
+        ("set", 4, (6, 6, 6, 2)),
+        ("set", 0, (6, 6, 6, 6)),
+        ("use", (3, 3), (6, 3, 3, 6)),
+        ("set", 5, (6, 3, 3, 1)),
+        ("use", (6, 0), (6, 0, 0, 1)),
+        ("use", (0, 0), (5, 5, 0, 0)),
+        ("set", 0, (0, 0, 0, 0)),
+        ("use", (0, 1), None),
+        ("set", 3, (3, 3, 0, 0)),
+        ("use", (0, 4), None),
+    ],
+    "overcommit": [
+        ("set", 2, (2, 2, 0, 0)),
+        ("overcommit", 4, (2, 2, 0, 0)),
+        ("use", (0, 5), (5, 5, 5, 3)),
+        ("use", (5, 0), (5, 0, 0, 3)),
+        ("set", 1, (5, 0, 0, 4)),
+        ("set", 3, (5, 0, 0, 2)),
+        ("use", (5, 3), None),
+        ("overcommit", 0, (5, 0, 0, 2)),
+        ("use", (0, 0), (3, 3, 0, 0)),
+        ("set", 0, (0, 0, 0, 0)),
+        ("overcommit", 8, (0, 0, 0, 0)),
+        ("use", (8, 0), (8, 0, 0, 8)),
+        ("set", 4, (8, 0, 0, 4)),
+        ("set", 12, (12, 4, 0, 0)),
+        ("set", 4, (8, 0, 0, 4)),
+        ("use", (0, 0), (4, 4, 0, 0)),
+    ],
+}
+
+
+@pytest.mark.parametrize("name", RECORDED)
+def test_bluevm_qemuhook_sim_kernel_recorded(big, name):
+    available = big.available()
+    for operation, value, expected in RECORDED[name]:
+        before = _counters(big)
+        if operation == "set":
+            big.io.set_persistent(SIZE, value)
+        elif operation == "overcommit":
+            big.builder.write(POOL + "nr_overcommit_hugepages", "%d\n" % value)
+        elif expected is None:
+            with pytest.raises(AssertionError, match="too few free pages"):
+                big.io.set_in_use(SIZE, *value)
+        else:
+            big.io.set_in_use(SIZE, *value)
+        assert _counters(big) == (expected or before), (operation, value)
+        assert big.available() == available - _counters(big)[0] * SIZE
 
 
 def test_bluevm_qemuhook_sim_kernel_knobs(big):
@@ -5224,6 +5530,10 @@ def test_bluevm_qemuhook_sim_kernel_knobs(big):
     assert kernel.compact()
     kernel.set_persistent(SIZE, 100)
     assert _counters(big)[0] == 35
+    # Surplus pages for a VM would be fresh ones as well
+    big.set_pool(35, overcommit=50)
+    with pytest.raises(AssertionError, match="too few free pages"):
+        kernel.set_in_use(SIZE, 36)
     kernel.raise_on_set = errno.EACCES
     with pytest.raises(PermissionError):
         kernel.set_persistent(SIZE, 0)
@@ -5234,6 +5544,15 @@ def test_bluevm_qemuhook_sim_kernel_knobs(big):
     kernel.set_persistent(SIZE, 2)
     # Refused writes are recorded too
     assert kernel.writes[-5:] == [("compact",)] + [("set", SIZE, n) for n in (100, 0, 1, 2)]
+
+
+def test_bluevm_qemuhook_sim_kernel_signal(big):
+    # Each signal is for one write, and only for one that makes pages
+    big.io.signal_after = [5, 7]
+    for count, pages in ((0, 0), (20, 5), (3, 3), (20, 10), (20, 20)):
+        big.io.set_persistent(SIZE, count)
+        assert _counters(big)[0] == pages
+    assert not big.io.signal_after
 
 
 def test_bluevm_qemuhook_sim_kernel_meminfo(host):
@@ -5247,8 +5566,10 @@ def test_bluevm_qemuhook_sim_kernel_meminfo(host):
     host.io.set_persistent(SIZE, 1 << 30)
     assert host.available() == 0
     assert host.pool()[0] == 28 * GIB // SIZE
+    # A restart ends the VMs, with the pages that they use or have reserved
+    host.io.set_in_use(SIZE, 24, reserved=76)
     host.builder.simulate_reboot(host.env.clock())
-    assert host.pool() == (0, 0, 0)
+    assert _counters(host) == (0, 0, 0, 0)
     assert host.available() == 28 * GIB
 
 
