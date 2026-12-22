@@ -1019,6 +1019,47 @@ def test_bluevm_hugepagecmd_memory(tmp_path, profile, gib, total, available, ref
         assert host.prepare(gib=gib)["added"] == gib * 512
 
 
+@pytest.mark.parametrize(
+    ("total", "wish", "advice"),
+    [
+        (28 * GIB, ("--profile", "default"), "Reserve less, for example with --profile balanced."),
+        (21 * GIB, ("--gib", "17"), "Reserve less, for example with --profile balanced."),
+        (
+            20 * GIB + GIB // 2,
+            ("--gib", "17"),
+            "Reserve less, for example with --profile balanced.",
+        ),
+        # The balanced profile itself is too much: the largest size that fits
+        (20 * GIB + GIB // 2 - 1, ("--gib", "17"), "Reserve at most 15 GiB on this computer."),
+        (20 * GIB, ("--profile", "balanced"), "Reserve at most 15 GiB on this computer."),
+        (6 * GIB, ("--gib", "3"), "Reserve at most 1 GiB on this computer."),
+        (
+            5 * GIB,
+            ("--gib", "1"),
+            "This computer has too little memory to reserve huge pages for a VM.",
+        ),
+        (
+            4 * GIB,
+            ("--gib", "1"),
+            "This computer has too little memory to reserve huge pages for a VM.",
+        ),
+    ],
+)
+def test_bluevm_hugepagecmd_alloc_too_small_advice(tmp_path, total, wish, advice):
+    """The advice names a size that the next try accepts"""
+    host = Host(tmp_path, total, total)
+    code, out, _err = host.read("alloc", *wish, "--dry-run")
+    assert code == hostcli.EXIT_REFUSED
+    assert "Refused (host-too-small): " in out
+    assert out.endswith("    How to fix: %s\n" % advice)
+    found = re.search(r"at most (\d+) GiB on", advice)
+    most = int(found.group(1)) if found else 16
+    if "too little" not in advice:
+        assert host.read("alloc", "--gib", str(most), "--dry-run")[0] == 0
+    if found:
+        assert host.read("alloc", "--gib", str(most + 1), "--dry-run")[0] == hostcli.EXIT_REFUSED
+
+
 def test_bluevm_hugepagecmd_alloc_memory_texts(tmp_path):
     host = Host(tmp_path, 28 * GIB, 20 * GIB)
     assert host.read(*DEFAULT, "--dry-run")[:2] == (

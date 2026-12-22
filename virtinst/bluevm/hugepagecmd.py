@@ -238,6 +238,9 @@ class _Fit:
         self.shortfall = numbers["shortfall"]
         self.refusal = numbers["refusal"]
         self.below_recommended = numbers["below_recommended"]
+        # What the size of the host allows at most, whatever is in use now
+        host_kib = meminfo["MemTotal"] - qemuhook.HOST_MIN_KIB - overhead_kib
+        self.most_gib = max(0, host_kib // _GIB_KIB)
         after = max(0, numbers["available_after_kib"])
         self._texts = {
             "need": _size_text(needed * page_kib),
@@ -863,7 +866,12 @@ def _manual_refusal(item):
 
 def _memory_refusal(fit):
     if fit.refusal == "host-too-small":
-        advice = _("Reserve less, for example with --profile balanced.")
+        if fit.most_gib >= PROFILE_VM_GIB["balanced"]:
+            advice = _("Reserve less, for example with --profile balanced.")
+        elif fit.most_gib:
+            advice = _("Reserve at most %d GiB on this computer.") % fit.most_gib
+        else:
+            advice = _("This computer has too little memory to reserve huge pages for a VM.")
     else:
         advice = _(
             "Close applications, reserve less, or run the command right after a restart of the "
