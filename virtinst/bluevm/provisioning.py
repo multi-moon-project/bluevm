@@ -1805,8 +1805,8 @@ def gpu_handoff_text(results, address, driver):
     return intro + _(
         "Before the VM can start, the card must be bound to vfio-pci when the computer boots, "
         "so that the host desktop never uses it. blueVM cannot do this step yet. The blueVM "
-        "guide explains it in 'Prepare the GPU for the VM'. You can create the VM now and "
-        "start it after that."
+        "guide explains it in 'Prepare the GPU for the VM'. The VM can be created without this "
+        "step, but it cannot start."
     )
 
 
@@ -3205,11 +3205,19 @@ class Confirmation:
     checkbox_required: bool = False
 
 
+def _with_advice(text, item):
+    """``text`` about a GateItem, and its advice on a line of its own"""
+    advice = hostcheck.advice_text(item)
+    return "%s\n%s" % (text, advice) if advice else text
+
+
 def start_confirmation(guest, host_keeps_text, gate):
     """
     The Start confirmation: what libvirt does with the GPU and the memory,
-    the gate's warnings and unchecked items, and how to recover.
-    ``host_keeps_text`` is the memory the host keeps, as text, or None.
+    how to recover, and then the gate's warnings and unchecked items with
+    their advice. The recovery comes first: a long list must not push it
+    out of sight. ``host_keeps_text`` is the memory the host keeps, as
+    text, or None.
     """
     names = {"name": guest.name, "uuid": guest.uuid}
     addresses = [hostdev_address(hostdev) for hostdev in _pci_hostdevs(guest)]
@@ -3229,12 +3237,6 @@ def start_confirmation(guest, host_keeps_text, gate):
         if host_keeps_text:
             text += " " + _("The host keeps about %(host)s.") % {"host": host_keeps_text}
         details.append(text)
-    for item in gate.warnings:
-        details.append("%s: %s" % (item.title, item.detail))
-    for item in gate.unknown:
-        details.append(
-            _("Not checked: %(title)s. %(detail)s") % {"title": item.title, "detail": item.detail}
-        )
     remote = guest.conn.is_remote()
     if remote:
         details.append(
@@ -3253,6 +3255,14 @@ def start_confirmation(guest, host_keeps_text, gate):
             % {"uri": _LOCAL_RECOVERY_URI, "uuid": guest.uuid}
         )
     details.append(_("If the start fails, the VM stays shut off and you can try again."))
+    for item in gate.warnings:
+        details.append(_with_advice("%s: %s" % (item.title, item.detail), item))
+    for item in gate.unknown:
+        text = _("Not checked: %(title)s. %(detail)s") % {
+            "title": item.title,
+            "detail": item.detail,
+        }
+        details.append(_with_advice(text, item))
     checkbox = None
     if gate.needs_ack:
         checkbox = _(

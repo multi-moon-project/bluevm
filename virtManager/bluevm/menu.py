@@ -15,7 +15,11 @@ from virtinst import log
 from ..connmanager import vmmConnectionManager
 
 
-def _host_check_cb(src_ignore, manager):
+def _selected_conn(manager, title):
+    """
+    The connection that is selected in the manager window. None, after a
+    message with ``title``, without one or while it is not active.
+    """
     conn = manager.current_conn()
     if conn is None:
         if vmmConnectionManager.get_instance().conns:
@@ -23,12 +27,46 @@ def _host_check_cb(src_ignore, manager):
         else:
             # The list is empty: there is nothing to select
             hint = _("Add a connection with File > Add Connection, then try again.")
-        manager.err.val_err(_("No connection is selected."), hint, title=_("Host Check"))
+        manager.err.val_err(_("No connection is selected."), hint, title=title)
+        return None
+    if not conn.is_active():
+        if conn.is_connecting():
+            hint = _("Wait until the main window shows it as connected, then try again.")
+        else:
+            hint = _("Double-click it in the main window to connect it, then try again.")
+        manager.err.val_err(_("The connection is not active."), hint, title=title)
+        return None
+    return conn
+
+
+def _host_check_cb(src_ignore, manager):
+    conn = _selected_conn(manager, _("Host Check"))
+    if conn is None:
         return
 
     from .window import vmmBlueVM
 
-    vmmBlueVM.show_instance(manager, conn)
+    vmmBlueVM.show_instance(manager, conn, page="hostcheck")
+
+
+def _new_vm_cb(src_ignore, manager):
+    conn = _selected_conn(manager, _("New Windows VM"))
+    if conn is None:
+        return
+
+    from .wizard import vmmBlueVMWizard
+
+    vmmBlueVMWizard.show_instance(manager, conn)
+
+
+def _continue_setup_cb(src_ignore, manager):
+    conn = _selected_conn(manager, _("Continue Setup"))
+    if conn is None:
+        return
+
+    from .window import vmmBlueVM
+
+    vmmBlueVM.show_instance(manager, conn, page="setup")
 
 
 def setup_menu(manager):
@@ -36,11 +74,15 @@ def setup_menu(manager):
     Insert the top-level "blueVM" menu before "Help" in the menubar of the
     manager window (vmmManager). vmmManager.__init__ calls this once.
     """
-    host_check = Gtk.MenuItem.new_with_mnemonic(_("_Host Check..."))
-    host_check.connect("activate", _host_check_cb, manager)
-
     menu = Gtk.Menu()
-    menu.add(host_check)
+    for label, callback in (
+        (_("_Host Check..."), _host_check_cb),
+        (_("_New Windows VM..."), _new_vm_cb),
+        (_("Continue _Setup..."), _continue_setup_cb),
+    ):
+        item = Gtk.MenuItem.new_with_mnemonic(label)
+        item.connect("activate", callback, manager)
+        menu.add(item)
 
     item = Gtk.MenuItem.new_with_mnemonic(_("_blueVM"))
     item.set_submenu(menu)

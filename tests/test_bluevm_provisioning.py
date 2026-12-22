@@ -4589,6 +4589,35 @@ def test_bluevm_provisioning_start_confirmation():
     assert "'virsh destroy %s' there" % PREDICTABLE_UUID in _all_text(confirmation)
 
 
+def test_bluevm_provisioning_start_confirmation_advice():
+    """
+    The warnings and the unchecked items come with their advice, after how
+    to recover: a long list must not push that out of sight
+    """
+    conn = wizard_conn()
+    guest, _record = _install_guest(conn)
+    gate = StartGate(
+        [
+            GateItem(
+                "start-hugepages", STATUS_WARNING, "Huge pages", "Too few.", "Reserve <them>."
+            ),
+            GateItem("start-hostdev:" + GPU, STATUS_INFO, "PCI device", "Not read.", "Look at it."),
+            GateItem("start-usb:1:2", STATUS_WARNING, "USB device", "Not known."),
+            GateItem("start-network:x", STATUS_ERROR, "Network", "It is off.", "Start it."),
+        ]
+    )
+    for other in (conn, wizard_conn(VARIANT_REMOTE)):
+        details = start_confirmation(parse_guest(other, guest.get_xml()), None, gate).details
+        assert details[-3:] == [
+            "Huge pages: Too few.\nHow to fix: Reserve <them>.",
+            "USB device: Not known.",
+            "Not checked: PCI device. Not read.\nHow to fix: Look at it.",
+        ]
+        (recovery,) = [index for index, text in enumerate(details) if "virsh" in text]
+        assert recovery == len(details) - 5
+        assert details[-4].startswith("If the start fails, the VM stays shut off")
+
+
 def test_bluevm_provisioning_confirmations():
     conn = wizard_conn()
     guest, record = _install_guest(conn)

@@ -87,7 +87,9 @@ from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable
     vmmstoragebrowse,
     uihostcheck,
     uimenu,
+    uisetup,
     uiwindow,
+    uiwizard,
 ) = gtkstub.import_ui_modules(
     "gi.repository.Atk",
     "gi.repository.Gdk",
@@ -104,7 +106,9 @@ from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable
     "virtManager.storagebrowse",
     "virtManager.bluevm.hostcheck",
     "virtManager.bluevm.menu",
+    "virtManager.bluevm.setup",
     "virtManager.bluevm.window",
+    "virtManager.bluevm.wizard",
 )
 
 # The stand-ins under the names that they had in this file, which the tests
@@ -164,8 +168,10 @@ def _result(status, title="Title", detail="Detail.", advice=None):
     return CheckResult("check", status, title, detail, advice)
 
 
-# The real Host Check page and blueVM window on the stand-in vmmGObjectUI
+# The real Host Check page, Setup tab and blueVM window on the stand-in
+# vmmGObjectUI
 _FakePage = _on_fake_base(uihostcheck.vmmBlueVMHostCheck)
+_FakeSetup = _on_fake_base(uisetup.vmmBlueVMSetup)
 _FakeWindow = _on_fake_base(uiwindow.vmmBlueVM)
 
 
@@ -180,8 +186,11 @@ def _fake_ui(monkeypatch):
     """
     monkeypatch.setattr(uihostcheck, "vmmGObjectUI", _FakeGObjectUI)
     monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk())
+    monkeypatch.setattr(uisetup, "vmmGObjectUI", _FakeGObjectUI)
+    monkeypatch.setattr(uisetup, "Gtk", _FakeGtk())
     monkeypatch.setattr(uiwindow, "vmmGObjectUI", _FakeGObjectUI)
     monkeypatch.setattr(uiwindow, "vmmBlueVMHostCheck", _FakePage)
+    monkeypatch.setattr(uiwindow, "vmmBlueVMSetup", _FakeSetup)
     monkeypatch.setattr(uiwindow, "vmmBlueVM", _FakeWindow)
     # show_instance() keeps the windows in the class
     monkeypatch.setattr(_FakeWindow, "_instances", None)
@@ -207,8 +216,8 @@ def _new_page(monkeypatch, conn, visible=True):
 
 def _new_window(monkeypatch, conn):
     """
-    The blueVM window of ``conn`` and its Host Check page, set up by their
-    real __init__() methods: hidden, like a new window
+    The blueVM window of ``conn`` and its pages, set up by their real
+    __init__() methods: hidden, like a new window
     """
     _fake_ui(monkeypatch)
     return _FakeWindow(conn)
@@ -2712,6 +2721,51 @@ def test_bluevm_ui_stand_in_listbox(tmp_path):
     assert builder.get_object("l2").get_selection_mode() == Gtk.SelectionMode.BROWSE
 
 
+def test_bluevm_ui_stand_in_focus():
+    """
+    The focus of a window (GTK 3.24.52 under Xvfb): an insensitive widget
+    does not get it, and a combo box only through grab_focus(), which passes
+    it on to its button
+    """
+    window = _FakeObject(Gtk.Window)
+    box = _FakeObject(Gtk.Box)
+    button = _FakeObject(Gtk.CheckButton)
+    combo = _FakeObject(Gtk.ComboBoxText)
+    window.add(box)
+    box.add(button)
+    box.add(combo)
+    assert _rec(window).focus is None
+    button.grab_focus()
+    assert _rec(window).focus is button
+    combo.grab_focus()
+    assert _rec(window).focus is combo
+    window.set_focus(button)
+    assert _rec(window).focus is button
+    with pytest.raises(AssertionError):
+        window.set_focus(combo)
+
+    # Insensitive itself, or in an insensitive container
+    combo.set_sensitive(False)
+    combo.grab_focus()
+    assert _rec(window).focus is button
+    combo.set_sensitive(True)
+    box.set_sensitive(False)
+    combo.grab_focus()
+    window.set_focus(button)
+    assert _rec(window).focus is button
+    window.set_focus(None)
+    assert _rec(window).focus is None
+    button.grab_focus()
+    window.set_focus(button)
+    assert _rec(window).focus is None
+    # A widget outside a window changes nothing
+    _FakeObject(Gtk.Entry).grab_focus()
+    # What the stand-ins do not model: a label takes the focus only while
+    # it is selectable
+    with pytest.raises(NotImplementedError):
+        _FakeObject(Gtk.Label).grab_focus()
+
+
 def test_bluevm_ui_stand_in_label(tmp_path):
     """
     get_text() of a label like GTK 3.24 (recorded under Xvfb): without
@@ -3392,12 +3446,14 @@ def test_bluevm_ui_stand_in_err(monkeypatch):
         (("Failed",), {"details": RuntimeError("boom")}),
         (("Failed", "Details"), {"title": "Title"}),
         (("Note",), {"details": "x", "dialog_type": Gtk.MessageType.WARNING}),
+        (("Failed",), {"details": "Long text", "text2": "Why"}),
     ):
         fake = _FakeErr()
         assert fake.show_err(*args, **kwargs) is False
         vmmerror.vmmErrorDialog.show_err(fake, *args, **kwargs)
-        _kind, summary, _text2, title, details, _chktext = shown.pop()
-        assert _rec(fake).calls == [("show_err", summary, details, title)], (args, kwargs)
+        _kind, summary, text2, title, details, _chktext = shown.pop()
+        call = ("show_err", summary, details, title) + ((text2,) if "text2" in kwargs else ())
+        assert _rec(fake).calls == [call], (args, kwargs)
     # The traceback of the exception being handled
     fake = _FakeErr()
     try:
@@ -3409,8 +3465,6 @@ def test_bluevm_ui_stand_in_err(monkeypatch):
     assert _rec(fake).calls == [("show_err", "Failed", details, "")]
     assert "RuntimeError: boom" in details
     # What the stand-in does not record
-    with pytest.raises(NotImplementedError):
-        fake.show_err("x", text2="y")
     with pytest.raises(NotImplementedError):
         fake.show_err("x", buttons=Gtk.ButtonsType.OK)
     with pytest.raises(NotImplementedError):
@@ -3682,7 +3736,7 @@ def test_bluevm_ui_stand_in_vmwindow(monkeypatch):
     import in a handler
     """
     path = os.path.join(utils.TOPDIR, "virtManager", "vmwindow.py")
-    for name in ("get_instance", "__init__", "show"):
+    for name in ("get_instance", "__init__", "activate_console_page", "show"):
         params, decorators = gtkstub.ast_parameters(path, "vmmVMWindow", name)
         fake = inspect.getattr_static(gtkstub.FakeVMWindow, name)
         assert _parameters(fake) == params, name
@@ -3700,11 +3754,13 @@ def test_bluevm_ui_stand_in_vmwindow(monkeypatch):
     win = vmmVMWindow.get_instance(None, vm)
     assert vmmVMWindow.get_instance(None, vm) is win
     assert vmmVMWindow.get_instance(None, other) is not win
+    win.activate_console_page()
     win.show()
     assert _rec(window_class).calls == [
         ("get_instance", None, vm),
         ("get_instance", None, vm),
         ("get_instance", None, other),
+        ("activate_console_page", vm),
         ("show", vm),
     ]
     with pytest.raises(TypeError):
@@ -4386,55 +4442,106 @@ def test_bluevm_ui_menu(monkeypatch):
     # The blueVM menu goes before Help, which stays the last menu
     assert _children(menubar) == menus[:-1] + [item, menus[-1]]
     assert _rec(item).args == ("_blueVM",)
-    # Shown, and so is the Host Check item of its submenu: show_all() of a
-    # menu item shows its submenu, show() would not
+    # Shown, and so are the items of its submenu: show_all() of a menu item
+    # shows its submenu, show() would not
     assert _hidden(menubar) == []
     (submenu,) = _last(item, "set_submenu")
-    (host_check,) = _children(submenu)
-    assert _visible(host_check)
-    assert _rec(host_check).args == ("_Host Check...",)
-    # The Host Check item gets the manager window
-    assert _rec(host_check).signals == {"activate": [(uimenu._host_check_cb, (manager,))]}
+    assert all(_visible(entry) for entry in _children(submenu))
+    # Each item gets the manager window
+    assert [(_rec(entry).args[0], _rec(entry).signals) for entry in _children(submenu)] == [
+        ("_Host Check...", {"activate": [(uimenu._host_check_cb, (manager,))]}),
+        ("_New Windows VM...", {"activate": [(uimenu._new_vm_cb, (manager,))]}),
+        ("Continue _Setup...", {"activate": [(uimenu._continue_setup_cb, (manager,))]}),
+    ]
 
 
-def test_bluevm_ui_menu_host_check(monkeypatch):
-    """The real _host_check_cb() of the Host Check item, with the real show_instance()"""
+_MENU_ITEMS = (
+    (uimenu._host_check_cb, "Host Check"),
+    (uimenu._new_vm_cb, "New Windows VM"),
+    (uimenu._continue_setup_cb, "Continue Setup"),
+)
+
+
+@pytest.mark.parametrize(("callback", "title"), _MENU_ITEMS)
+def test_bluevm_ui_menu_host_check(monkeypatch, callback, title):
+    """
+    The real _host_check_cb() and the handlers of the other two items need a
+    connection that is selected and active: else a message says what to do,
+    and no window opens
+    """
     env = _fake_ui(monkeypatch)
+    monkeypatch.setattr(
+        uiwizard.vmmBlueVMWizard, "show_instance", lambda *args: pytest.fail("The wizard opened")
+    )
+
+    def message(conn):
+        manager = _FakeManager(conn)
+        callback(None, manager)
+        assert not _FakeWindow._instances
+        ((method, text, hint, dialog_title),) = _rec(manager.err).calls
+        assert (method, dialog_title) == ("val_err", title)
+        return text, hint
 
     # No connection at all: nothing to select, add one first (HC-UI-3)
-    manager = _FakeManager(None)
-    uimenu._host_check_cb(None, manager)
-    assert _rec(manager.err).calls == [
-        (
-            "val_err",
-            "No connection is selected.",
-            "Add a connection with File > Add Connection, then try again.",
-            "Host Check",
-        )
-    ]
-
+    assert message(None) == (
+        "No connection is selected.",
+        "Add a connection with File > Add Connection, then try again.",
+    )
     # Connections, but none selected
     _rec(env.connmanager).conns = {"test:///x": None}
-    manager = _FakeManager(None)
-    uimenu._host_check_cb(None, manager)
-    assert _rec(manager.err).calls == [
-        (
-            "val_err",
-            "No connection is selected.",
-            "Select a connection in the main window, then try again.",
-            "Host Check",
-        )
-    ]
-    assert not _FakeWindow._instances
+    assert message(None) == (
+        "No connection is selected.",
+        "Select a connection in the main window, then try again.",
+    )
+    # The selected connection is not active, or not yet
+    assert message(_FakeConn("disconnected")) == (
+        "The connection is not active.",
+        "Double-click it in the main window to connect it, then try again.",
+    )
+    assert message(_FakeConn("connecting")) == (
+        "The connection is not active.",
+        "Wait until the main window shows it as connected, then try again.",
+    )
 
-    # The window of the selected connection opens
+
+@pytest.mark.parametrize(
+    ("callback", "page"), [(uimenu._host_check_cb, 0), (uimenu._continue_setup_cb, 1)]
+)
+def test_bluevm_ui_menu_window(monkeypatch, callback, page):
+    """
+    "Host Check..." and "Continue Setup..." open the window of the selected
+    connection on their page, through the real show_instance()
+    """
+    _fake_ui(monkeypatch)
     conn = _FakeConn("active")
     manager = _FakeManager(conn)
-    uimenu._host_check_cb(None, manager)
+    callback(None, manager)
     assert not _rec(manager.err).calls
     (win,) = _FakeWindow._instances.values()
     assert win.conn is conn
     assert win.is_visible()
+    pages = win.widget("bluevm-pages")
+    assert pages.get_current_page() == page
+    # The window is open on the other page: it changes to this one
+    pages.set_current_page(1 - page)
+    callback(None, manager)
+    assert _FakeWindow._instances == {conn.get_uri(): win}
+    assert pages.get_current_page() == page
+
+
+def test_bluevm_ui_menu_new_vm(monkeypatch):
+    """New Windows VM... opens the wizard of the selected connection"""
+    _fake_ui(monkeypatch)
+    opened = []
+    monkeypatch.setattr(
+        uiwizard.vmmBlueVMWizard, "show_instance", lambda *args: opened.append(args)
+    )
+    conn = _FakeConn("active")
+    manager = _FakeManager(conn)
+    uimenu._new_vm_cb(None, manager)
+    assert opened == [(manager, conn)]
+    assert not _rec(manager.err).calls
+    assert not _FakeWindow._instances
 
 
 #####################
@@ -4451,15 +4558,33 @@ def test_bluevm_ui_window_init(monkeypatch):
     # The window of the .ui file, hidden until show()
     assert win.topwin is win.widget("vmm-bluevm")
     assert not win.is_visible()
-    # The Host Check page of the connection, in the notebook of the window
-    page = win._hostcheck
-    assert page.conn is conn
-    assert page.topwin is win.topwin
-    assert _children(win.widget("hostcheck-align")) == [page.top_box]
+    # The Host Check page and the Setup tab of the connection, in the
+    # notebook of the window
+    pages = {"hostcheck": win._hostcheck, "setup": win._setup}
+    boxes = []
+    for name, page in pages.items():
+        assert page.conn is conn
+        assert page.topwin is win.topwin
+        box = win.widget(name + "-align")
+        assert _children(box) == [page.top_box]
+        boxes.append(box)
+    assert _children(win.widget("bluevm-pages")) == boxes
+    assert tuple(pages) == uiwindow._PAGES
+    assert [_ui_label("bluevm-window.ui", name + "-tab-label") for name in pages] == [
+        "_Host Check",
+        "_Setup",
+    ]
     # The title names the connection and follows its state
     assert _last(win.topwin, "set_title") == ("QEMU/KVM - blueVM",)
+    setup = win._setup
     assert _rec(conn).signals == {
-        "state-changed": [page._conn_state_changed_cb, win._conn_state_changed_cb]
+        "state-changed": [
+            win._hostcheck._conn_state_changed_cb,
+            setup._conn_state_changed_cb,
+            win._conn_state_changed_cb,
+        ],
+        "vm-added": [setup._vm_added_cb],
+        "vm-removed": [setup._vm_removed_cb],
     }
     _rec(conn).pretty_desc = "QEMU/KVM: example.org"
     conn.emit("state-changed")
@@ -4470,7 +4595,7 @@ def test_bluevm_ui_window_init(monkeypatch):
     assert win.conn is conn
     env.connmanager.emit("conn-removed", conn.get_uri())
     assert win.conn is None
-    assert _rec(conn).signals == {"state-changed": []}
+    assert _rec(conn).signals == {"state-changed": [], "vm-added": [], "vm-removed": []}
 
 
 def test_bluevm_ui_window_show(monkeypatch):
@@ -4483,22 +4608,93 @@ def test_bluevm_ui_window_show(monkeypatch):
     assert win.is_visible()
     # The .ui files show everything but the status icon while the checks
     # run: the window, its menu and the items of the File menu, its
-    # notebook, the page and its buttons
-    assert _hidden(win.topwin) == [page.widget("hostcheck-status-icon")]
+    # notebook, the page and its buttons. The Setup tab hides what depends
+    # on a VM until it has read the VMs.
+    hidden = _hidden(win.topwin)
+    assert hidden[0] is page.widget("hostcheck-status-icon")
+    names = {_rec(widget).ui_id for widget in hidden[1:]}
+    assert {"setup-empty", "setup-scroll", "setup-start"} < names
+    assert all(name.startswith("setup-") for name in names)
     # A shown blueVM window keeps virt-manager running when the manager
-    # window closes, and it checks the host
+    # window closes, checks the host and reads the VMs
     assert _rec(env.engine).windows == 2
     assert len(page._threads) == 1
+    assert len(win._setup._threads) == 1
     assert _status(page)[2] == _CHECKING
     # Shown again while it is shown: only brought to the front
     win.show()
     assert _count(win.topwin, "present") == 2
     assert _rec(env.engine).windows == 2
     assert len(page._threads) == 1
+    assert len(win._setup._threads) == 1
     assert not page._run_pending
 
     win.close()
     assert _rec(env.engine).windows == 1
+
+
+def test_bluevm_ui_window_pages(monkeypatch):
+    """
+    show() opens the page that the caller names and keeps the page without
+    a name. A page that comes to the front reads again what it shows: the
+    host may have changed since.
+    """
+    _fake_ui(monkeypatch)
+    win = _FakeWindow(_FakeConn("active"))
+    pages = win.widget("bluevm-pages")
+    selected = []
+    monkeypatch.setattr(win._setup, "select_vm", selected.append)
+
+    def started():
+        """The numbers of new workers of the two pages"""
+        found = [len(win._hostcheck._threads), len(win._setup._threads)]
+        del win._hostcheck._threads[:], win._setup._threads[:]
+        # The checks ended: a run while they run waits for them
+        win._hostcheck._worker_running = win._hostcheck._run_pending = False
+        return found
+
+    win.show(page="setup", vm_uuid="uuid-of-vm")
+    assert pages.get_current_page() == 1
+    assert selected == ["uuid-of-vm"]
+    assert started() == [1, 1]
+    win.show()
+    assert pages.get_current_page() == 1
+    assert selected == ["uuid-of-vm"]
+    assert started() == [0, 0]
+    # "Open Host Check" and the menu item, while the window is open. Run
+    # Again is off during the check: the keyboard starts at the tab
+    assert _rec(win.topwin).focus is None
+    win.show(page="hostcheck")
+    assert pages.get_current_page() == 0
+    assert started() == [1, 0]
+    assert _rec(win.topwin).focus is pages
+    # A click on the tab
+    pages.set_current_page(1)
+    assert started() == [0, 1]
+    pages.set_current_page(0)
+    assert started() == [0, 0]
+
+    # Hidden: nothing is read before the window shows
+    win.close()
+    pages.set_current_page(1)
+    assert started() == [0, 0]
+    win.show()
+    assert pages.get_current_page() == 1
+    assert started() == [1, 1]
+    with pytest.raises(ValueError):
+        win.show(page="bogus")
+
+
+def test_bluevm_ui_window_wizard(monkeypatch):
+    """New Windows VM... of the Setup tab opens the wizard of the connection"""
+    win = _new_window(monkeypatch, _FakeConn("active"))
+    opened = []
+    monkeypatch.setattr(
+        uiwizard.vmmBlueVMWizard, "show_instance", lambda *args: opened.append(args)
+    )
+    win.show(page="setup")
+    win._setup.widget("setup-new").clicked()
+    assert opened == [(win, win.conn)]
 
 
 def test_bluevm_ui_window_close(monkeypatch):
@@ -4525,8 +4721,8 @@ def test_bluevm_ui_window_close(monkeypatch):
 def test_bluevm_ui_window_instances(monkeypatch, caplog):
     """
     The real show_instance() and cleanup() of the window: one window per
-    connection, shown by every call, and cleaned up with its Host Check
-    page when its connection goes away
+    connection, shown by every call, and cleaned up with its pages when its
+    connection goes away
     """
     env = _fake_ui(monkeypatch)
     conn = _FakeConn("active")
@@ -4553,16 +4749,17 @@ def test_bluevm_ui_window_instances(monkeypatch, caplog):
     assert not _rec(manager.err).calls
 
     # The connection goes away: its window closes, and the window and its
-    # page let go of the connection and of their widgets
-    page = win._hostcheck
+    # pages let go of the connection and of their widgets
+    pages = [win._hostcheck, win._setup]
     topwin = win.topwin
     env.connmanager.emit("conn-removed", "test:///bluevm")
     assert _FakeWindow._instances == {"test:///bluevm-other": other_win}
     assert win.conn is None
     assert win._hostcheck is None
-    assert page.conn is None
-    assert page.top_box is None
-    assert _rec(conn).signals == {"state-changed": []}
+    assert win._setup is None
+    assert [page.conn for page in pages] == [None, None]
+    assert [page.top_box for page in pages] == [None, None]
+    assert _rec(conn).signals == {"state-changed": [], "vm-added": [], "vm-removed": []}
     assert not _visible(topwin)
     assert _count(topwin, "destroy") == 1
     assert _rec(env.engine).windows == 2
@@ -4646,6 +4843,17 @@ def _ui_objects(filename, cls):
     return [obj for obj in root.iter("object") if obj.get("class") == cls]
 
 
+def _ui_label(filename, name):
+    """The translatable label of the object ``name`` of a .ui file"""
+    (prop,) = [
+        obj.find("./property[@name='label']")
+        for obj in ET.parse(os.path.join(_UIDIR, filename)).getroot().iter("object")
+        if obj.get("id") == name
+    ]
+    assert prop.get("translatable") == "yes"
+    return prop.text
+
+
 def _ui_handlers(filename):
     """The handler names of the signals in a .ui file"""
     root = ET.parse(os.path.join(_UIDIR, filename)).getroot()
@@ -4683,11 +4891,11 @@ def test_bluevm_ui_window_menu():
 
 def test_bluevm_ui_signal_handlers(monkeypatch):
     """
-    The real __init__() of the window and of the page connects every handler
-    that its .ui file names, and no other
+    The real __init__() of the window and of its pages connects every
+    handler that its .ui file names, and no other
     """
     win = _new_window(monkeypatch, _FakeConn("active"))
-    for builder in (win.builder, win._hostcheck.builder):
+    for builder in (win.builder, win._hostcheck.builder, win._setup.builder):
         record = _rec(builder)
         handlers = _ui_handlers(record.filename)
         assert handlers
@@ -4701,8 +4909,7 @@ def test_bluevm_ui_files_registered():
     installed by ui/meson.build and translated through po/POTFILES.
     """
     names = [os.path.basename(path) for path in glob.glob(os.path.join(_UIDIR, "bluevm*.ui"))]
-    assert "bluevm-window.ui" in names
-    assert "bluevm-hostcheck.ui" in names
+    assert {"bluevm-window.ui", "bluevm-hostcheck.ui", "bluevm-setup.ui"} <= set(names)
 
     with open(os.path.join(_UIDIR, "meson.build"), encoding="utf-8") as f:
         meson = f.read()
@@ -4754,8 +4961,9 @@ def test_bluevm_ui_no_display_imports():
         names.append(
             "virtManager.bluevm" if module == "__init__" else "virtManager.bluevm." + module
         )
-    assert "virtManager.bluevm.window" in names
-    assert "virtManager.bluevm" in names
+    assert {"virtManager.bluevm", "virtManager.bluevm.setup", "virtManager.bluevm.window"} <= set(
+        names
+    )
     env = gtkstub.no_display_environ(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     assert "DISPLAY" not in env

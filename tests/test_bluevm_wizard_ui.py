@@ -1128,10 +1128,12 @@ def test_bluevm_wizard_ui_no_ready_gpu(make):
 
 
 def test_bluevm_wizard_ui_host_open(make):
-    """Open Host Check shows the blueVM window of the connection; the wizard stays open"""
+    """Open Host Check shows that page of the blueVM window; the wizard stays open"""
     ui = make().open()
     ui.click("host-open")
-    assert ui.opened == [{"parentobj": ui.win, "conn": ui.conn}]
+    assert ui.opened == [
+        {"parentobj": ui.win, "conn": ui.conn, "page": "hostcheck", "vm_uuid": None}
+    ]
     assert ui.is_open()
     assert ui.can_use("wizard-forward")
 
@@ -3034,7 +3036,10 @@ def test_bluevm_wizard_ui_create_keeps_the_app(make, monkeypatch):
 
 
 def test_bluevm_wizard_ui_create_opens_the_bluevm_window(make):
-    """Without on_created() the blueVM window opens after Create"""
+    """
+    Without on_created() the blueVM window opens after Create, on the Setup
+    tab with the new VM
+    """
     ui = make()
     ui.win.show()
     ui.work()
@@ -3042,7 +3047,9 @@ def test_bluevm_wizard_ui_create_opens_the_bluevm_window(make):
     ui.recorders["wizard.create_vm"].func = _created()
     _create(ui)
     gtkstub.run_job(ui.jobs)
-    assert ui.opened == [{"parentobj": ui.win, "conn": ui.conn}]
+    assert ui.opened == [
+        {"parentobj": ui.win, "conn": ui.conn, "page": "setup", "vm_uuid": "uuid-of-vm"}
+    ]
     assert not ui.is_open()
 
 

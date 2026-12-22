@@ -270,8 +270,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
     def show_instance(cls, parentobj, conn, on_created=None):
         """
         Show the wizard of ``conn`` (a vmmConnection). After Create the
-        window closes and ``on_created(uuid)`` runs. Without it, the blueVM
-        window opens.
+        window closes and ``on_created(uuid)`` runs. Without it, the Setup
+        tab of the blueVM window opens with the new VM.
         """
         try:
             # One window per connection, like vmmBlueVM
@@ -651,17 +651,17 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._set_focus("wizard-forward" if self._host_ok else "host-recheck")
 
     def _host_open_clicked_cb(self, src_ignore):
-        self._open_bluevm_window()
+        self._open_bluevm_window("hostcheck")
 
     def _host_recheck_clicked_cb(self, src_ignore):
         # The connection caches the host capabilities: fetch them again
         self.conn.invalidate_caps()
         self._start_host_checks()
 
-    def _open_bluevm_window(self):
+    def _open_bluevm_window(self, page, vm_uuid=None):
         from .window import vmmBlueVM
 
-        vmmBlueVM.show_instance(self, self.conn)
+        vmmBlueVM.show_instance(self, self.conn, page=page, vm_uuid=vm_uuid)
 
     ###########
     # Choices #
@@ -1374,9 +1374,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         finally:
             engine.decrement_window_counter()
 
-    def _show_created_vm(self, uuid_ignore):
-        # The Setup tab of the blueVM window will show the new VM
-        self._open_bluevm_window()
+    def _show_created_vm(self, uuid):
+        self._open_bluevm_window("setup", uuid)
 
     ################
     # UI listeners #

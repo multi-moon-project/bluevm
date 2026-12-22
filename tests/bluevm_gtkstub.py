@@ -620,14 +620,16 @@ class Record:
         # that its members share, newest first, like the GSList of GTK), the
         # rows of a Gtk.ComboBoxText ([(id, text)]), the spin buttons of an
         # adjustment, the current page of a notebook, the selected row of a
-        # list box (get_selected_row()) and whether a list box row is
-        # selected (is_selected())
+        # list box (get_selected_row()), whether a list box row is
+        # selected (is_selected()) and the widget that a window gave the
+        # focus last
         self.group = None
         self.rows = None
         self.spins = None
         self.current = None
         self.selected = None
         self.row_selected = False
+        self.focus = None
 
 
 class FakeObject:
@@ -665,10 +667,11 @@ class FakeObject:
     (_CLASS_HANDLERS), accessibles, get_property() and set_property(),
     entries, toggle, check and radio buttons, Gtk.ComboBoxText, spin
     buttons and adjustments, notebooks, list boxes and their rows, labels,
-    expanders, and the label widgets of frames and expanders. A set_*()
-    method of ``cls`` that returns nothing and has no behavior here sets
-    only its own property: the call is recorded and nothing else changes.
-    Any other method needs a behavior here, else calling it raises
+    expanders, the label widgets of frames and expanders, and the focus
+    that a window gives a button, an entry, a combo box or a notebook. A
+    set_*() method of ``cls`` that returns nothing and has no behavior here
+    sets only its own property: the call is recorded and nothing else
+    changes. Any other method needs a behavior here, else calling it raises
     NotImplementedError: the stand-in makes up no return values and no
     effects. What a table marks REFUSED raises NotImplementedError too,
     because GTK would change modelled state in a way that the stand-in
@@ -1845,6 +1848,48 @@ def _new_spin_with_range(cls, low, high, step):
     return obj
 
 
+# The focus
+
+
+def _is_sensitive(widget):
+    """gtk_widget_is_sensitive(): the widget and every container of it"""
+    while widget is not None:
+        if not widget._record.properties["sensitive"]:
+            return False
+        widget = widget._record.parent
+    return True
+
+
+def _widget_grab_focus(widget):
+    """
+    gtk_widget_grab_focus(): nothing for an insensitive widget, else its
+    window gives it the focus. A combo box passes it on to a button of its
+    own, which the stand-ins do not have: the window has the combo box.
+    """
+    if not issubclass(widget._record.cls, (Gtk.Button, Gtk.ComboBox, Gtk.Entry, Gtk.Notebook)):
+        raise NotImplementedError("No stand-in for the focus of a %s" % widget._record.cls.__name__)
+    if not _is_sensitive(widget):
+        return
+    toplevel = widget
+    while toplevel._record.parent is not None:
+        toplevel = toplevel._record.parent
+    toplevel._record.focus = widget
+
+
+def _window_set_focus(window, focus):
+    """
+    gtk_window_set_focus(): GTK refuses a widget that cannot have the focus
+    with a critical warning, such as a combo box, whose button has it (GTK
+    3.24.52 under Xvfb)
+    """
+    if focus is None:
+        window._record.focus = None
+        return
+    assert not issubclass(focus._record.cls, Gtk.ComboBox), "%r cannot have the focus" % focus
+    if _is_sensitive(focus):
+        window._record.focus = focus
+
+
 # Notebooks
 
 
@@ -2278,6 +2323,8 @@ _PROPERTIES = {
 # set_<property>() of _PROPERTIES: a function that gets the stand-in and
 # the arguments, or REFUSED
 _METHODS = {
+    (Gtk.Widget, "grab_focus"): _widget_grab_focus,
+    (Gtk.Window, "set_focus"): _window_set_focus,
     (Gtk.Widget, "set_parent"): REFUSED,
     (Gtk.Widget, "set_child_visible"): REFUSED,
     # Like the widget properties of _PROPERTIES that are REFUSED, these
@@ -3311,7 +3358,8 @@ class FakeErr(_RealNames):
     - ("show_err", summary, details, title), with the details that the
       dialog shows: like the real one, the summary and the traceback of the
       exception being handled when it gets none, and the summary before
-      details that do not contain it in an error dialog
+      details that do not contain it in an error dialog; then text2, when
+      there is one
     - ("show_info", text1, text2, title)
     - ("yes_no", text1, text2, title) and ("ok_cancel", text1, text2, title)
     - ("warn_chkbox", text1, text2, chktext, buttons) and ("err_chkbox",
@@ -3375,8 +3423,8 @@ class FakeErr(_RealNames):
 
     def show_err(self, *args, **kwargs):
         call = bind(self._real.show_err, self, *args, **kwargs).arguments
-        if call["buttons"] != Gtk.ButtonsType.CLOSE or call["text2"] is not None:
-            raise NotImplementedError("No stand-in for show_err() with other buttons or text2")
+        if call["buttons"] != Gtk.ButtonsType.CLOSE:
+            raise NotImplementedError("No stand-in for show_err() with other buttons")
         summary = call["summary"]
         details = call["details"]
         if details is None:
@@ -3387,7 +3435,8 @@ class FakeErr(_RealNames):
             details = str(details)
         if call["dialog_type"] == Gtk.MessageType.ERROR and summary not in details:
             details = summary + "\n\n" + details
-        self._record.calls.append(("show_err", summary, details, call["title"]))
+        shown = () if call["text2"] is None else (call["text2"],)
+        self._record.calls.append(("show_err", summary, details, call["title"]) + shown)
         return False
 
     def show_info(self, *args, **kwargs):
@@ -3629,9 +3678,10 @@ class FakeVMWindow:
     Stand-in for vmmVMWindow: virtManager.vmwindow aborts the process on
     import without a display, so install_vmwindow() puts a module with a
     subclass in sys.modules. get_instance() keeps one window per VM, like
-    the real one, and it and show() record their calls in ``calls`` of the
-    record of the class (rec(window_class)). Its signatures are checked
-    against the source of the real class (ast_parameters()).
+    the real one, and it, activate_console_page() and show() record their
+    calls in ``calls`` of the record of the class (rec(window_class)). Its
+    signatures are checked against the source of the real class
+    (ast_parameters()).
     """
 
     # install_vmwindow() gives each subclass a dict and a record of its own
@@ -3649,6 +3699,9 @@ class FakeVMWindow:
     def __init__(self, vm, parent=None):
         self.vm = vm
         self._parent = parent
+
+    def activate_console_page(self):
+        type(self)._record.calls.append(("activate_console_page", self.vm))
 
     def show(self):
         type(self)._record.calls.append(("show", self.vm))
