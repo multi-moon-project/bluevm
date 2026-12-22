@@ -2354,11 +2354,15 @@ def test_bluevm_hooks_check_guard_unbound(hosts):
         build.bind(RTX, "vfio-pci")
         build.bind(RTX_AUDIO, "snd_hda_intel")
 
+    def no_driver(build):
+        for bdf in (RTX, RTX_AUDIO):
+            build.rebind(bdf, None)
+
     found = _check_guard(hosts, audio_on_host, _pci(RTX), _pci(RTX_AUDIO))
     assert found == (ERROR, [REFUSES % (RTX_AUDIO, "snd_hda_intel")], [SLOT_ADVICE])
     # No driver at all, as fallback of an early binding that failed. The
     # advice is there once.
-    found = _check_guard(hosts, None, _pci(RTX), _pci(RTX_AUDIO))
+    found = _check_guard(hosts, no_driver, _pci(RTX), _pci(RTX_AUDIO))
     assert found == (
         ERROR,
         [REFUSES % (RTX, "none"), REFUSES % (RTX_AUDIO, "none")],
@@ -2602,7 +2606,7 @@ def test_bluevm_hooks_check_command(hosts):
     conn = _connect()
     _define(conn, _pci(RTX), _pci(RTX_AUDIO))
     ids = ["host-devices", "domain-guard:win11", "hook", "selinux-hooks"]
-    for prepare, status, wanted in ((_on_vfio, OK, None), (_on_host, ERROR, 5)):
+    for prepare, status, wanted in ((_on_host, ERROR, 5), (_on_vfio, OK, None)):
         env = hosts.reference(prepare, fresh=False, connect=lambda: conn)
         code, out, err = fakes.assert_read_only(env, ["check", "--json"])
         assert wanted in (None, code), out + err
@@ -2628,9 +2632,10 @@ def test_bluevm_hooks_production_connection(hosts):
 
 
 def test_bluevm_hooks_check_fedora(hosts):
-    # After install-hooks on Fedora 45 as it is, nothing is left to be done:
-    # a computer that is set up must not show warnings for ever
-    env = hosts.reference(**FEDORA)
+    # After setup-vfio and install-hooks on Fedora 45 as it is, nothing is
+    # left to be done: a computer that is set up must not show warnings for
+    # ever
+    env = hosts.reference(lambda build: build.remove(HOOKS), fresh=False, **FEDORA)
     _applied(env, *INSTALL)
     code, out, _err = fakes.run_cli(env, ["check", "--setup-only"])
     assert (code, out.splitlines()[-1]) == (hostcli.EXIT_OK, "No problems found.")

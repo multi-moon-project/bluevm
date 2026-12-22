@@ -4844,7 +4844,9 @@ def test_bluevm_vfio_reference_restart(tmp_path, fresh):
 
 def test_bluevm_vfio_reference_configured(tmp_path, monkeypatch):
     # reference_host(fresh=False) is what setup-vfio and a restart make of
-    # the fresh host
+    # the fresh host. The hook, which other commands install, stays out.
+    [configured] = [each for each in fakes.CONFIGURED_STATE if "vfio" in each.__name__]
+    monkeypatch.setattr(fakes, "CONFIGURED_STATE", [configured])
     monkeypatch.setattr(os, "fsync", lambda fd: None)
     trees = []
     for fresh in (True, False):
