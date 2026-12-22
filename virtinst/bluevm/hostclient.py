@@ -321,8 +321,9 @@ def _run(argv, privileged, spawn):
         ) from None
     except OSError as e:
         if isinstance(e, PermissionError) and e.filename is None:
-            # Not about the program file, so it came from an attempt to signal
-            # the helper: it runs as root, and it still runs
+            # Not about the program file: the client failed while it waited, and
+            # subprocess.run() could not end the helper, which runs as root.
+            # The helper ran to its end, but its answer is lost.
             raise
         if privileged and isinstance(e, FileNotFoundError):
             return HelperResult(_EXIT_NOT_AUTHORIZED, stderr=str(e), not_authorized=True)
@@ -367,8 +368,13 @@ def apply(subcommand, args, digest, spawn=None):
     Change the host through pkexec and return the HelperResult. ``digest``
     is that of the plan that the user has seen; if the plan is another one
     now, nothing changes, the exit status is 10 and the answer has the new
-    plan. There is no time limit, and nothing here ends the helper: a
-    PermissionError means that it still runs.
+    plan. There is no time limit, and nothing here ends the helper.
+
+    After ValueError or HelperUnavailable nothing has changed. After any
+    other error, such as a PermissionError, the outcome is unknown: the
+    client failed while it waited, and when the error arrives the helper
+    has ended and its answer is lost. The journal (read_history()) tells
+    what happened; "hugepages" is not in it, but has its own "status".
     """
     if digest is None:
         raise ValueError("A change needs the digest of its plan")

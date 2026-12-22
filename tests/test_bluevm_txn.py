@@ -2626,6 +2626,31 @@ def test_bluevm_txn_directory_deleted(hosts, ops, state, option):
 
 
 @pytest.mark.usefixtures("ops")
+@pytest.mark.parametrize("missing", [txn.STATE_DIR, txn.TRANSACTIONS])
+def test_bluevm_txn_no_store(hosts, missing):
+    # Where no transaction has a directory, this one has none either: its
+    # record is missing, not unreadable, and there is nothing to abandon
+    env = hosts()
+    _put_journal(env, [_entry(ORPHAN, "interrupted"), _entry(LOST)])
+    shutil.rmtree(_local(env, missing))
+    text = "Nothing to do: %s stopped before it changed anything" % ORPHAN
+    for option in ([], ["--abandon"]):
+        assert _refused_by(env, "record-missing", LOST, "rollback", LOST, "--dry-run", *option)
+        if missing != txn.STATE_DIR:
+            assert text in _run(env, "rollback", ORPHAN, "--dry-run", *option)
+
+
+def test_bluevm_txn_record_vanishes(hosts, monkeypatch):
+    # Its record goes away between the look into the directory and the
+    # reading: a damaged transaction, not one that never was
+    env = hosts()
+    _put_dir(env, TXID)
+    monkeypatch.setattr(env.writer, "list_dir", lambda _path: [txn.RECORD_NAME])
+    entry = txn.TxStore(env).load(TXID)
+    assert (entry["state"], entry["error"]) == ("invalid", _record_path(TXID) + " does not exist.")
+
+
+@pytest.mark.usefixtures("ops")
 @pytest.mark.parametrize("damaged", [False, True])
 def test_bluevm_txn_rollback_while_starting(hosts, damaged):
     # The directory is empty because another bluevm-host has only just made

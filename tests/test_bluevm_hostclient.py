@@ -438,6 +438,16 @@ def test_bluevm_hostclient_helper_installed(tmp_path):
     assert _installed_path(build, prefix="/opt/blue vm") == (wanted, False)
 
 
+@pytest.mark.parametrize("mode", [0o700, 0o555, 0o610, 0o601], ids=oct)
+def test_bluevm_hostclient_helper_modes(tmp_path, mode):
+    # Root can run a file with any execute bit. When only the user cannot,
+    # the failed start says so, not a text about a missing program.
+    build = _installation(tmp_path)
+    os.chmod(build.local(HELPER), mode)
+    for privileged in (True, False):
+        assert _installed_path(build, privileged=privileged) == (HELPER, False)
+
+
 def _linked_directory(target):
     """/usr/bin is a link to ``target``; "/usr/real" is where the program really is"""
 
@@ -797,6 +807,15 @@ def test_bluevm_hostclient_pkexec_details(opt_in):  # pylint: disable=unused-arg
         assert result.message == "Authentication was cancelled."
 
 
+def test_bluevm_hostclient_pkexec_stdout(opt_in):  # pylint: disable=unused-argument
+    # The status alone says that pkexec did not start bluevm-host, which
+    # never uses these two itself: what is on stdout is no answer of it
+    for code in (126, 127):
+        for result in _as_root(fakes.FakeSpawn(answers=[(code, _json_text(), "")] * 3)):
+            assert (result.exit_code, result.data) == (code, None)
+            assert (result.cancelled, result.not_authorized) == (code == 126, code == 127)
+
+
 def test_bluevm_hostclient_pkexec_missing(opt_in):  # pylint: disable=unused-argument
     # The shell would say 127 for it, and so does the client
     error = FileNotFoundError(2, "No such file or directory", "/usr/bin/pkexec")
@@ -839,7 +858,7 @@ def test_bluevm_hostclient_not_started(opt_in):  # pylint: disable=unused-argume
     )
 
 
-def test_bluevm_hostclient_still_running(opt_in):  # pylint: disable=unused-argument
+def test_bluevm_hostclient_lost_answer(opt_in):  # pylint: disable=unused-argument
     # Nobody but root can signal the helper once it runs. That error names no
     # file and reaches the GUI, which must not say that nothing was started.
     error = PermissionError(1, "Operation not permitted")
@@ -852,6 +871,46 @@ def test_bluevm_hostclient_still_running(opt_in):  # pylint: disable=unused-argu
         with pytest.raises(PermissionError) as caught:
             run()
         assert caught.value is error
+
+
+# It waits until somebody has tried to end it, and makes its change after that
+CHANGES_LATER = """
+import os, sys, time
+
+refused, changed = sys.argv[1:]
+for _attempt in range(1000):
+    if os.path.exists(refused):
+        time.sleep(0.2)
+        os.mkdir(changed)
+        break
+    time.sleep(0.01)
+"""
+
+
+@pytest.mark.usefixtures("opt_in")
+def test_bluevm_hostclient_lost_answer_child(monkeypatch, tmp_path):
+    # Where that error comes from: the client fails while it waits, and
+    # subprocess.run() cannot end a helper that runs as root, but waits for
+    # it all the same. When the error arrives the helper has made its change.
+    refused, changed = tmp_path / "refused", tmp_path / "changed"
+
+    def communicate(*_args, **_kwargs):
+        raise MemoryError
+
+    def kill(_pid, _signum):
+        refused.mkdir()
+        raise PermissionError(1, "Operation not permitted")
+
+    def spawn(_argv, **kwargs):
+        argv = [sys.executable, "-c", CHANGES_LATER, str(refused), str(changed)]
+        return hostclient.default_spawn(argv, **kwargs)
+
+    monkeypatch.setattr(hostclient, "tripwire_armed", lambda: False)
+    monkeypatch.setattr(subprocess.Popen, "communicate", communicate)
+    monkeypatch.setattr(os, "kill", kill)
+    with pytest.raises(PermissionError):
+        hostclient.apply("remove-vfio", [], DIGEST, spawn=spawn)
+    assert changed.exists()
 
 
 def test_bluevm_hostclient_timeout():
@@ -1163,6 +1222,26 @@ def test_bluevm_hostclient_flow(tmp_path, opt_in):  # pylint: disable=unused-arg
     assert (result.exit_code, result.message) == (hostcli.EXIT_OK, None)
     assert history() == [(txid, "rolled-back")]
     assert fakes.host_tree(env.root) == before
+
+
+@pytest.mark.usefixtures("opt_in")
+@pytest.mark.parametrize("words", CHANGES, ids=" ".join)
+def test_bluevm_hostclient_dry_run_as_user(tmp_path, words):
+    # The user sees the plan that root makes, and gives the password once.
+    # Only a rollback needs root for its plan too, because nobody else can
+    # read the record (P4-10, section 3.9).
+    spawn = fakes.FakeSpawn(_reference(tmp_path))
+    user, root = [
+        hostclient.preview(words[0], words[1:], spawn=spawn, privileged=privileged)
+        for privileged in (False, True)
+    ]
+    assert root.exit_code != hostcli.EXIT_NEEDS_ROOT
+    if words[0] == "rollback":
+        assert (user.exit_code, user.data["plan"]) == (hostcli.EXIT_NEEDS_ROOT, None)
+        assert user.message.startswith("Needs root")
+    else:
+        assert user.exit_code == root.exit_code
+        assert user.data["plan"]["digest"] == root.data["plan"]["digest"]
 
 
 def _intel_without_iommu(builder):
