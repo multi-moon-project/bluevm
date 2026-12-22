@@ -192,6 +192,7 @@ virtinst/bluevm/setupcheck.py
 virtinst/bluevm/topology.py
 virtinst/bluevm/txn.py
 virtinst/bluevm/txncmd.py
+virtinst/bluevm/vfio.py
 virtinst/bluevm/wizard.py
 virtManager/bluevm/hostcheck.py
 virtManager/bluevm/menu.py

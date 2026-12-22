@@ -1610,12 +1610,9 @@ class SysfsBuilder:
 
     def _boot_state(self, now):
         """The files a boot writes: cmdline, running kernel, /run, btime"""
-        kver = self.default_kernel()
-        self.cmdline(
-            "BOOT_IMAGE=(hd0,gpt2)/vmlinuz-%s root=UUID=%s ro rootflags=subvol=root rhgb quiet"
-            % (kver, self.ROOT_UUID)
-        )
-        self.write("/proc/sys/kernel/osrelease", kver + "\n", mode=0o444)
+        text, kver = _next_boot(self)
+        self.cmdline(text)
+        self.running_kernel(kver)
         self.remove("/run")
         self.mkdir("/run", 0o755)
         self.mkdir("/run/bluevm", 0o755)
@@ -3217,3 +3214,607 @@ def _bluetooth_adapter(self, hci, device_hostpath):
 
 SysfsBuilder.input_device = _input_device
 SysfsBuilder.bluetooth_adapter = _bluetooth_adapter
+
+
+#################################################
+# Slice S5: dracut, lsinitrd, the early binding #
+#################################################
+
+VFIO_DATADIR = os.path.join(utils.DATADIR, "bluevm", "vfio")
+MODPROBE_CONF = "/etc/modprobe.d/bluevm-vfio.conf"
+DRACUT_CONF = "/etc/dracut.conf.d/bluevm-vfio.conf"
+# In the order in which modprobe takes the first of two files with one name
+MODPROBE_DIRS = (
+    "/etc/modprobe.d",
+    "/run/modprobe.d",
+    "/usr/local/lib/modprobe.d",
+    "/usr/lib/modprobe.d",
+)
+
+
+def vfio_golden(name):
+    """The bytes of a golden file: "modprobe.conf" or "dracut.conf" of the reference host"""
+    with open(os.path.join(VFIO_DATADIR, name), "rb") as f:
+        return f.read()
+
+
+def _modprobe_config(builder):
+    """{host path: text} of the modprobe configuration files that count, in their order"""
+    found = {}
+    for directory in MODPROBE_DIRS:
+        local = os.path.join(builder.root, directory[1:])
+        for name in sorted(os.listdir(local)) if os.path.isdir(local) else []:
+            if name.endswith(".conf") and os.path.exists(os.path.join(local, name)):
+                found.setdefault(name, directory + "/" + name)
+    return {found[name]: _root_text(builder, found[name]) for name in sorted(found)}
+
+
+class FakeImage:
+    """
+    A fake initramfs image: JSON with the kernel version, the text of the
+    configuration files and the paths of the modules. The images that
+    SysfsBuilder.kernel() and rescue() write hold no configuration. An image
+    that a killed cp cut off starts with CUT: lsinitrd still finds its
+    files, but exits 2.
+    """
+
+    CUT = b"cut off: "
+    PLAIN = (b"fake initramfs", b"fake rescue")
+    HOST_MODULES = ("gpu/drm/amd/amdgpu/amdgpu.ko.xz", "gpu/drm/nouveau/nouveau.ko.xz")
+    VFIO_MODULES = ("vfio/pci/vfio-pci-core.ko.xz", "vfio/pci/vfio-pci.ko.xz", "vfio/vfio.ko.xz")
+    FORCED = "/etc/cmdline.d/20-force_drivers.conf"
+
+    def __init__(self, kver="", files=None, modules=HOST_MODULES, whole=True):
+        self.kver = kver
+        self.files = dict(files or {})
+        self.modules = list(modules)
+        self.whole = whole
+
+    def to_bytes(self):
+        data = {"files": self.files, "kver": self.kver, "modules": self.modules}
+        text = json.dumps(data, sort_keys=True, indent=1) + "\n"
+        return (b"" if self.whole else self.CUT) + text.encode("ascii")
+
+    @classmethod
+    def parse(cls, data):
+        """The FakeImage in the bytes ``data``, or None for a damaged image"""
+        if data in cls.PLAIN:
+            return cls()
+        whole = not data.startswith(cls.CUT)
+        try:
+            found = json.loads(data[0 if whole else len(cls.CUT) :].decode("ascii"))
+            return cls(found["kver"], found["files"], found["modules"], whole)
+        except (ValueError, KeyError, TypeError):
+            return None
+
+    @classmethod
+    def read(cls, env, image):
+        """The FakeImage at a host path; None for one that is damaged or missing"""
+        try:
+            with open(os.path.join(env.root, image.lstrip("/")), "rb") as f:
+                return cls.parse(f.read())
+        except FileNotFoundError:
+            return None
+
+    def has_module(self, name):
+        return any(os.path.basename(path).split(".")[0] == name for path in self.modules)
+
+    def listing(self):
+        """What lsinitrd prints about it"""
+        top = "usr/lib/modules/%s/kernel/drivers/" % self.kver
+        sizes = [(path[1:], len(text)) for path, text in self.files.items()]
+        sizes += [(top + path, 40960) for path in self.modules]
+        return "".join(
+            "-rw-r--r--   1 root     root     %8d Sep  9 00:00 %s\n" % (size, path)
+            for path, size in sorted(sizes)
+        )
+
+
+class FakeDracut:
+    """
+    dracut --force <image> <kver>, version 111 of Fedora 45: the image is a
+    FakeImage of the modprobe and dracut configuration in the fake root. An
+    image that exists is written as <image>.tmp first and then renamed; a
+    missing one is written under its own name. Every file gets the time of
+    env.clock().
+
+    script() gives what the coming calls do, one item per call, None for a
+    good run. "before" fails before anything is written, "full" because
+    /boot is full, "rename" leaves only the .tmp, "sync" fails without a
+    word after the image was replaced. "item" and "module" exit 0 without
+    the modprobe file or the module vfio-pci in the image; "noise" writes a
+    line that means nothing. "timeout" is killed before it writes to /boot,
+    "timeout-copy" while it does, and "killed" is that with SIGKILL.
+    """
+
+    MODES = (
+        "before",
+        "full",
+        "rename",
+        "sync",
+        "item",
+        "module",
+        "noise",
+        "timeout",
+        "timeout-copy",
+        "killed",
+    )
+    WORKDIR = "/var/tmp/dracut.dwO9tQp"
+
+    def __init__(self, env):
+        self.env = env
+        self.state = _FakeState(env, "dracut", {"modes": []})
+
+    def script(self, *modes):
+        unknown = [mode for mode in modes if mode is not None and mode not in self.MODES]
+        assert not unknown, "FakeDracut.script(): unknown modes %s" % unknown
+        self.state.save({"modes": list(modes)})
+
+    def _next_mode(self):
+        modes = self.state.load()["modes"]
+        if not modes:
+            return None
+        self.state.save({"modes": modes[1:]})
+        return modes[0]
+
+    def _local(self, hostpath):
+        return os.path.join(self.env.root, hostpath.lstrip("/"))
+
+    def _write(self, hostpath, data):
+        """Like cp: an existing file keeps its mode, a new one gets 0600"""
+        local = self._local(hostpath)
+        exists = os.path.exists(local)
+        with open(local, "wb") as f:
+            f.write(data)
+        if not exists:
+            os.chmod(local, 0o600)
+        now = self.env.clock().timestamp()
+        os.utime(local, (now, now))
+
+    def _settings(self, name):
+        """The words of every ``name``+="..." line of the dracut configuration"""
+        words = []
+        directory = self._local("/etc/dracut.conf.d")
+        for conf in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
+            text = _root_text(self.env, "/etc/dracut.conf.d/" + conf)
+            for line in text.splitlines():
+                key, _sep, value = line.partition("+=")
+                if key == name:
+                    words += value.strip().strip('"').split()
+        return words
+
+    def build(self, kver, mode=None):
+        """(FakeImage, stderr) of the image that dracut makes for ``kver`` now"""
+        files = _modprobe_config(self.env)
+        forced = self._settings("force_drivers")
+        errors = ""
+        command = "dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D %s/initramfs" % (
+            self.WORKDIR
+        )
+        for item in self._settings("install_items"):
+            text = None if mode == "item" else _root_text(self.env, item)
+            if text is None:
+                files.pop(item, None)
+                errors += "dracut-install: ERROR: installing '%s'\n" % item
+                errors += "%s -a -f %s\n" % (command, item)
+            else:
+                files[item] = text
+        if forced:
+            names = ["rd.driver.pre=%s\n" % name.replace("-", "_") for name in forced]
+            files[FakeImage.FORCED] = "".join(names)
+        modules = list(FakeImage.HOST_MODULES)
+        softdep = any(re.search(r"(?m)^softdep .*vfio-pci", text) for text in files.values())
+        if mode == "module":
+            errors += "dracut-install: ERROR: installing 'vfio_pci'\n%s -m vfio_pci\n" % command
+        elif "vfio-pci" in forced or softdep:
+            modules += FakeImage.VFIO_MODULES
+        return FakeImage(kver, files, modules), errors
+
+    def __call__(self, argv, input_bytes):
+        if len(argv) != 4 or argv[1] != "--force":
+            return command_result(argv, 1, "", "Unknown fake dracut call: %s\n" % argv[1:])
+        image, kver = argv[2:]
+        mode = self._next_mode()
+        if not os.path.isdir(self._local("/usr/lib/modules/" + kver)):
+            text = (
+                "realpath: /lib/modules/%s: No such file or directory\n"
+                "dracut[F]: Cannot find module directory \n"
+                "dracut[F]: and --no-kernel was not specified\n" % kver
+            )
+            return command_result(argv, 1, "", text)
+        if mode == "before":
+            return command_result(argv, 1, "", "dracut[F]: No such file or directory\n")
+        if mode == "timeout":
+            raise hostrun.CommandTimeout(command_result(argv, -signal.SIGTERM))
+        found, errors = self.build(kver, mode)
+        exists = os.path.exists(self._local(image))
+        target = image + ".tmp" if exists else image
+        if mode in ("timeout-copy", "killed"):
+            found.whole = False
+            self._write(target, found.to_bytes())
+            if mode == "timeout-copy":
+                raise hostrun.CommandTimeout(command_result(argv, -signal.SIGTERM))
+            os.makedirs(self._local(self.WORKDIR), exist_ok=True)
+            os.chmod(self._local("/var/tmp"), 0o1777)
+            return command_result(argv, -signal.SIGKILL)
+        if mode == "full":
+            self._write(target, b"")
+            os.unlink(self._local(target))
+            text = "cp: error writing '%s': No space left on device\n" % target
+            return command_result(argv, 1, "", text + "dracut[F]: Creation of %s failed\n" % target)
+        self._write(target, found.to_bytes())
+        if mode == "rename" and exists:
+            os.unlink(self._local(image))
+            text = "mv: cannot move '%s' to '%s': Input/output error\n" % (target, image)
+            return command_result(argv, 1, "", text + "dracut[F]: Move of %s failed\n" % image)
+        if exists:
+            os.replace(self._local(target), self._local(image))
+        if mode == "sync":
+            return command_result(argv, 1)
+        if mode == "noise":
+            errors += "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n"
+        return command_result(argv, 0, "", errors)
+
+
+class FakeLsinitrd:
+    """
+    lsinitrd -f <path> <image> and lsinitrd <image>. A file that is not in
+    the image gives no output and exit 0. A normal user, who cannot read the
+    0600 images, and a damaged image get exit 2 with -f, 6 for the listing;
+    a missing image gives 1.
+    """
+
+    def __init__(self, env):
+        self.env = env
+
+    def __call__(self, argv, input_bytes):
+        args = argv[1:]
+        path = args[1] if len(args) == 3 and args[0] == "-f" else None
+        if path is None and (len(args) != 1 or args[0].startswith("-")):
+            return command_result(argv, 1, "", "Unknown fake lsinitrd call: %s\n" % args)
+        image = args[-1]
+        if not os.path.exists(os.path.join(self.env.root, image.lstrip("/"))):
+            usage = "Usage: lsinitrd [options] [<initramfs file> [<filename> [<filename> [...] ]]]"
+            return command_result(argv, 1, "", "%s does not exist\n\n%s\n" % (image, usage))
+        head = "Image: %s: 166M\n%s\n" % (image, "=" * 72)
+        if self.env.euid != 0:
+            denied = "/usr/bin/lsinitrd: line %d: " + image + ": Permission denied\n"
+            text = denied % 395 + "cpio: premature end of archive\n"
+            if path is not None:
+                return command_result(argv, 2, "", text)
+            return command_result(argv, 6, head + "dracut modules:\n", text)
+        found = FakeImage.read(self.env, image)
+        whole = found is not None and found.whole
+        errors = "" if whole else "cpio: premature end of file\n"
+        if path is not None:
+            text = found.files.get(path, "") if found is not None else ""
+            return command_result(argv, 0 if whole else 2, text, errors)
+        text = head + "Version: dracut-111-4.fc45\n\ndracut modules:\nbash\n" + "=" * 72 + "\n"
+        text += found.listing() if found is not None else ""
+        text += "=" * 72 + "\n\ndracut cmdline:\n"
+        return command_result(argv, 0 if whole else 6, text, errors)
+
+
+SIMULATORS["dracut"] = FakeDracut
+SIMULATORS["lsinitrd"] = FakeLsinitrd
+
+_SAMPLE_KVER = SysfsBuilder.KERNELS[-1]
+_SAMPLE_IMAGE = {
+    "exists": True,
+    "ftype": "file",
+    "sha256": "1" * 64,
+    "size": 173700000,
+    "mode": 0o600,
+    "uid": 0,
+    "gid": 0,
+    "context": "system_u:object_r:boot_t:s0",
+}
+STEP_SAMPLES["initramfs"] = {
+    "kind": "initramfs",
+    "status": "applied",
+    "derived": True,
+    "purpose": "configure",
+    "config_created": True,
+    "before_sha256": None,
+    "after_sha256": "2" * 64,
+    "others": [{"kver": SysfsBuilder.KERNELS[0], "sha256": "3" * 64}],
+    "leftovers": [
+        {
+            "path": "/boot/initramfs-%s.img.tmp" % _SAMPLE_KVER,
+            "size": 1048576,
+            "mtime": 1766300000,
+        }
+    ],
+    "kernels": [
+        {
+            "kver": _SAMPLE_KVER,
+            "image": "/boot/initramfs-%s.img" % _SAMPLE_KVER,
+            "status": "applied",
+            "before": _SAMPLE_IMAGE,
+            "after": dict(_SAMPLE_IMAGE, sha256="4" * 64),
+            "backup": "initramfs/%s.img" % _SAMPLE_KVER,
+            "pruned": False,
+            "building": False,
+            "regenerate": False,
+            "output": None,
+        }
+    ],
+}
+
+
+def _leftover(self, kver, age_s, now, data=b"half an image"):
+    """
+    SysfsBuilder.leftover(): the temp image that an interrupted dracut run
+    for ``kver`` left ``age_s`` seconds before ``now``
+    """
+    path = "/boot/initramfs-%s.img.tmp" % kver
+    self.write(path, data, mode=0o600)
+    mtime = now.timestamp() - age_s
+    os.utime(self.local(path), (mtime, mtime))
+    return path
+
+
+def _running_kernel(self, kver):
+    """SysfsBuilder.running_kernel(): what "uname -r" prints"""
+    self.write("/proc/sys/kernel/osrelease", kver + "\n", mode=0o444)
+
+
+def _booted_entry(builder):
+    """
+    The boot entry of the next start: the default one, or entry 0 when the
+    default names none, as in GRUB. {} on a host without boot entries.
+    """
+    grubby = FakeGrubby(builder)
+    entries = grubby.entries()
+    index = max(grubby.default_index(entries), 0)
+    return dict(entries[index]) if entries else {}
+
+
+def _next_boot(builder):
+    """
+    For SysfsBuilder._boot_state(): (text of /proc/cmdline, version of the
+    running kernel) after the next start
+    """
+    entry = _booted_entry(builder)
+    if not entry:
+        kver = builder.default_kernel()
+        return "BOOT_IMAGE=(hd0,gpt2)/vmlinuz-%s %s" % (kver, builder.BOOT_ARGS), kver
+    args = [arg for arg in entry["options"].split() if not arg.startswith("$")]
+    kver = entry["kver"]
+    if kver.startswith("0-rescue-"):
+        # The rescue kernel is a copy of the kernel that was installed first
+        times = {
+            name[len("vmlinuz-") :]: os.lstat(builder.local("/boot/" + name)).st_mtime
+            for name in os.listdir(builder.local("/boot"))
+            if name.startswith("vmlinuz-") and not name.startswith("vmlinuz-0-rescue-")
+        }
+        kver = min(times, key=lambda each: (times[each], each), default=builder.KERNELS[0])
+    return " ".join(["BOOT_IMAGE=(hd0,gpt2)" + entry["linux"], *args]), kver
+
+
+SysfsBuilder.leftover = _leftover
+SysfsBuilder.running_kernel = _running_kernel
+
+
+def _last_ids(files, args):
+    """The devices that vfio-pci takes: the module uses only the last ids= that it gets"""
+    values = []
+    for text in files.values():
+        for line in text.splitlines():
+            words = line.split()
+            if words[:1] == ["options"] and words[1].replace("-", "_") == "vfio_pci":
+                values += [word[len("ids=") :] for word in words[2:] if word.startswith("ids=")]
+    for arg in args:
+        name, _sep, value = arg.partition("=")
+        if name.replace("-", "_") == "vfio_pci.ids":
+            values.append(value)
+    return set(values[-1].split(",")) if values else set()
+
+
+def _loads_first(files):
+    """True when the configuration ``files`` load vfio-pci before a host driver"""
+    return any(re.search(r"(?m)^softdep .* pre: vfio-pci", text) for text in files.values())
+
+
+# Class and vendor -> (driver, module) of the host. The USB controllers have
+# a driver that is built into the kernel, so no configuration comes first.
+_NATIVE_DRIVERS = {
+    (0x0300, 0x10DE): ("nouveau", "nouveau"),
+    (0x0300, 0x1002): ("amdgpu", "amdgpu"),
+    (0x0403, 0x10DE): ("snd_hda_intel", "snd_hda_intel"),
+    (0x0403, 0x1002): ("snd_hda_intel", "snd_hda_intel"),
+    (0x0C80, 0x10DE): ("nvidia-gpu", "i2c_nvidia_gpu"),
+}
+
+
+def _find_devices(self):
+    """SysfsBuilder.find_devices(): learn the PCI devices of a tree that another builder made"""
+    for bdf in os.listdir(self.local("/sys/bus/pci/devices")):
+        target = os.readlink(self.local("/sys/bus/pci/devices/" + bdf))
+        self.devpaths[bdf] = os.path.normpath(os.path.join("/sys/bus/pci/devices", target))
+
+
+def _unbind(builder, bdf):
+    """Take ``bdf`` from its driver, whose DRM nodes and unused directories go"""
+    devpath = builder.devpaths[bdf]
+    if not os.path.lexists(builder.local(devpath + "/driver")):
+        return
+    driver = os.path.basename(os.readlink(builder.local(devpath + "/driver")))
+    directory = "/sys/bus/pci/drivers/" + driver
+    builder.remove(devpath + "/driver")
+    builder.remove(directory + "/" + bdf)
+    if not set(os.listdir(builder.local(directory))) - {"module"}:
+        if os.path.lexists(builder.local(directory + "/module")):
+            module = os.path.basename(os.readlink(builder.local(directory + "/module")))
+            builder.remove("/sys/module/" + module)
+        builder.remove(directory)
+    drm = builder.local(devpath + "/drm")
+    for node in os.listdir(drm) if os.path.isdir(drm) else []:
+        for name in os.listdir(builder.local("/sys/class/drm")):
+            if name == node or name.startswith(node + "-"):
+                builder.remove("/sys/class/drm/" + name)
+        builder.remove("/dev/dri/" + node)
+    builder.remove(devpath + "/drm")
+
+
+def _rebind(self, bdf, driver, module=None):
+    """
+    SysfsBuilder.rebind(): give the function ``bdf`` to another driver, or
+    to none. nouveau brings DRM nodes and a connector without a monitor.
+    """
+    self.find_devices()
+    devpath = self.devpaths[bdf]
+    link = self.local(devpath + "/driver")
+    if os.path.lexists(link) and os.path.basename(os.readlink(link)) == driver:
+        return
+    _unbind(self, bdf)
+    if driver is None:
+        return
+    self.bind(bdf, driver, module)
+    if driver == "nouveau":
+        used = os.listdir(self.local("/sys/class/drm"))
+        number = next(each for each in range(16) if "card%d" % each not in used)
+        for node in ("card%d" % number, "renderD1%02d" % (28 + number)):
+            self.mkdir(devpath + "/drm/" + node)
+            self.symlink("/sys/class/drm/" + node, devpath + "/drm/" + node)
+            self.write("/dev/dri/" + node, "", mode=0o660)
+        self.drm_connector("card%d" % number, "DP-1", "disconnected", bdf)
+
+
+SysfsBuilder.find_devices = _find_devices
+SysfsBuilder.rebind = _rebind
+
+
+def _reboot_drivers(builder, _now):
+    """
+    REBOOT_RULES: which driver gets each PCI function at the next start.
+    vfio-pci takes the devices of the last ids= that it gets, first in the
+    initramfs image, when the image loads it before the others, and again
+    when the installed system loads the sound driver: so at a start with an
+    image that knows nothing of it, the display function goes to the DRM
+    driver of that image, and the others go to vfio-pci. Without IOMMU
+    groups, or with vfio_pci in module_blacklist=, it takes nothing.
+    """
+    entry = _booted_entry(builder)
+    if not entry:
+        return
+    args = entry["options"].split()
+    initrd = (entry["initrd"].split() or [""])[0]
+    image = FakeImage.read(builder, "/boot" + initrd) or FakeImage()
+    blacklists = [arg.partition("=")[2] for arg in args if arg.startswith("module_blacklist=")]
+    usable = os.path.isdir(builder.local("/sys/kernel/iommu_groups")) and os.listdir(
+        builder.local("/sys/kernel/iommu_groups")
+    )
+    if blacklists and "vfio_pci" in blacklists[-1].split(","):
+        usable = False
+    forced = "rd.driver.pre=vfio_pci" in image.files.get(FakeImage.FORCED, "").splitlines()
+    early, late = set(), set()
+    if usable:
+        if image.has_module("vfio-pci") and (forced or _loads_first(image.files)):
+            early = _last_ids(image.files, args)
+        files = _modprobe_config(builder)
+        if _loads_first(files):
+            late = _last_ids(files, args)
+    # Once loaded, the module keeps the ids of its first load
+    late = early or late
+    for bdf, (vendor, device, pci_class, _group) in builder.pci_inventory().items():
+        native = _NATIVE_DRIVERS.get((pci_class >> 8, vendor))
+        ids = "%04x:%04x" % (vendor, device)
+        in_image = native is not None and image.has_module(native[1])
+        if ids in early or (ids in late and not in_image):
+            if pci_class >> 8 not in (0x0C03, 0x0604):
+                builder.rebind(bdf, "vfio-pci", "vfio_pci")
+        elif native is not None:
+            builder.rebind(bdf, *native)
+
+
+REBOOT_RULES.append(_reboot_drivers)
+
+
+def _configured_vfio(builder):
+    """
+    CONFIGURED_STATE: the host after setup-vfio and a restart: both files,
+    every image but that of the rescue entry with the configuration, and
+    the GPU on vfio-pci
+    """
+    builder.write(MODPROBE_CONF, vfio_golden("modprobe.conf"))
+    builder.write(DRACUT_CONF, vfio_golden("dracut.conf"))
+    for entry in FakeGrubby(builder).entries():
+        if not entry["kver"].startswith("0-rescue-"):
+            path = "/boot/initramfs-%s.img" % entry["kver"]
+            mtime = os.lstat(builder.local(path)).st_mtime
+            image, _errors = FakeDracut(builder).build(entry["kver"])
+            builder.write(path, image.to_bytes(), mode=0o600)
+            os.utime(builder.local(path), (mtime, mtime))
+    for bdf in (builder.RTX, builder.RTX_AUDIO):
+        builder.rebind(bdf, "vfio-pci", "vfio_pci")
+
+
+CONFIGURED_STATE.append(_configured_vfio)
+
+
+class _TreeCopies(FaultPlan):
+    """
+    Copies the fake root at each of ``points`` of a run, as a crash there
+    would. A tree that an earlier point left too, down to the fake time, is
+    not copied again.
+    """
+
+    def __init__(self, points):
+        super().__init__(record=True)
+        self.wanted = {point.key(): point for point in points}
+        self.known = set()
+        self.copies = []
+
+    def hit(self, point, path, env):
+        found = self.wanted.pop((point, path, self._counts.get((point, path), 0) + 1), None)
+        if found is not None:
+            time = [env.clock.next.isoformat(), env.boottime(), env.monotonic(), env.rand_hex.count]
+            tree = json.dumps([tree_snapshot(env.root), time], sort_keys=True).encode("ascii")
+            digest = hashlib.sha256(tree).digest()
+            if digest not in self.known:
+                self.known.add(digest)
+                frozen = freeze(env)
+                root = os.path.join(tempfile.mkdtemp(dir=os.path.dirname(frozen)), "root")
+                os.rename(frozen, root)
+                self.copies.append((found, root))
+        super().hit(point, path, env)
+
+
+def run_points(make, argv, wanted=hostcli.EXIT_OK):
+    """The CrashPoints of a run of ``argv`` that ends with the exit status ``wanted``"""
+    return _recorded_points(make, argv, wanted)
+
+
+def crash_copies(make, argv, points):
+    """
+    (CrashPoint, fake root) for every different tree that a crash at one of
+    ``points`` in a run of ``argv`` leaves, each root in a directory of its
+    own. One run gives all the trees: the fakes make every run the same, so
+    the tree at a point is what a crash there leaves.
+    """
+    env = make()
+    env.faults = plan = _TreeCopies(points)
+    for failure in {point.failure for point in points} - {None}:
+        plan.at(*failure.arguments())
+    run_cli(env, argv)
+    assert not plan.wanted, "the run did not pass %s" % list(plan.wanted.values())
+    shutil.rmtree(env.root)
+    return plan.copies
+
+
+class SinglePassMatrix(CrashMatrix):
+    """A CrashMatrix that does not run the command once more for each crash"""
+
+    def check_all(self, run, points):
+        """check() for all of ``points``; returns the number of different trees"""
+        make, argv = self._run(run)
+        copies = crash_copies(make, argv, points)
+        for point, root in copies:
+            crash = _Crash(self, root, point)
+            if run == "rollback":
+                crash.check_rollback()
+            else:
+                getattr(crash, "check_" + point.window.replace("-", "_"))()
+            shutil.rmtree(os.path.dirname(root))
+        return len(copies)

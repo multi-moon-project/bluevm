@@ -572,6 +572,23 @@ class HostWriter:
             )
         return self._copy(hostpath, dest_hostpath, 0o600, False, None, trusted=False)
 
+    def sync(self, hostpath):
+        """
+        Put the file ``hostpath``, which a program of the host wrote, and
+        its name on the disk. What the other methods write is there when
+        they return.
+        """
+        path = self._authorize(hostpath, "write")
+        parent, name = os.path.split(path)
+        with self._directory(parent, fire=path) as directory:
+            with self._reading(directory, name, path) as fd:
+                self._point("fsync", path)
+                with _os_errors(path):
+                    os.fsync(fd)
+            self._point("fsync-dir", path)
+            with _os_errors(path):
+                os.fsync(directory)
+
     def _replace(self, path, chunks, mode, label, owner):
         """Write ``chunks`` to a temp file, then rename it to ``path`` (section 5.2)"""
         owner = owner or (self.env.trusted_uid, self.env.trusted_gid)

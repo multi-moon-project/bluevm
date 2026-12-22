@@ -111,6 +111,7 @@ EMERGENCY_EXITS = ("remove-hooks", "remove-vfio")
 STEP_KINDS = {
     "dir": "virtinst.bluevm.txn:DirStep",
     "file": "virtinst.bluevm.txn:FileStep",
+    "initramfs": "virtinst.bluevm.vfio:InitramfsStep",
 }
 # Steps of these kinds change kernel arguments or initramfs images: a
 # package manager and a shutdown must wait for them (section 5.1)
@@ -387,6 +388,10 @@ class Step:
 
     def change(self):
         raise NotImplementedError
+
+    def is_started(self):
+        """True when an undo needs this step, because it may have changed the host"""
+        return self.status != "pending" and not self.untouched
 
     def snapshot(self, env, txdir):
         """
@@ -1859,7 +1864,7 @@ class Transaction:
 
     def started(self):
         """The steps that may have changed the host"""
-        return [step for step in self.steps if step.status != "pending" and not step.untouched]
+        return [step for step in self.steps if step.is_started()]
 
     def _collect(self):
         self.record["steps"] = [step.to_json() for step in self.steps]

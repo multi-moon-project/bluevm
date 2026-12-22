@@ -19,6 +19,7 @@ virtinst_bluevm_sources = files(
   'topology.py',
   'txn.py',
   'txncmd.py',
+  'vfio.py',
   'wizard.py',
 )
 

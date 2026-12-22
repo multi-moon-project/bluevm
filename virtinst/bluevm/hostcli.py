@@ -55,7 +55,9 @@ SUBCOMMANDS = {
     "check": ("virtinst.bluevm.hostcli", "check_operation"),
     "history": ("virtinst.bluevm.txncmd", "history_operation"),
     "hugepages": ("virtinst.bluevm.hugepagecmd", "hugepages_operation"),
+    "remove-vfio": ("virtinst.bluevm.vfio", "remove_vfio_operation"),
     "rollback": ("virtinst.bluevm.txncmd", "rollback_operation"),
+    "setup-vfio": ("virtinst.bluevm.vfio", "setup_vfio_operation"),
 }
 
 # The setup checks of "check" (coordinator-owned registry, one line per
@@ -67,6 +69,7 @@ CHECK_PROVIDERS = [
     ("virtinst.bluevm.setupcheck", "check_container"),
     ("virtinst.bluevm.setupcheck", "check_boot_backend"),
     ("virtinst.bluevm.setupcheck", "check_iommu_params"),
+    ("virtinst.bluevm.vfio", "check_gpu_binding"),
     ("virtinst.bluevm.hugepagecmd", "check_hugetlbfs"),
     ("virtinst.bluevm.hugepagecmd", "check_hugepages_capacity"),
     ("virtinst.bluevm.setupcheck", "check_selinux"),

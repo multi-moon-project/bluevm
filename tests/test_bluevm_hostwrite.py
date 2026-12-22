@@ -1037,6 +1037,47 @@ def test_bluevm_hostwrite_copies(tmp_path, path):
     assert _mode(build, BACKUP) == 0o600
 
 
+def test_bluevm_hostwrite_sync(tmp_path, monkeypatch):
+    # A file that another program wrote, and its name, reach the disk
+    env, build = _env(tmp_path)
+    build.write(IMAGE, OLD, 0o600)
+    before = fakes.tree_snapshot(env.root)
+    env.faults.record = True
+    synced, broken = [], []
+
+    def fsync(fd):
+        synced.append(os.path.basename(os.readlink("/proc/self/fd/%d" % fd)))
+        if synced[-1] in broken:
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    env.writer.sync(IMAGE)
+    names = [os.path.basename(IMAGE), "boot"]
+    assert synced == names
+    assert [(item["point"], item["path"]) for item in env.faults.passed] == [
+        (point, IMAGE) for point in ("open-parent", "fsync", "fsync-dir")
+    ]
+    for name in names:
+        broken[:] = [name]
+        with _refused("io", IMAGE) as caught:
+            env.writer.sync(IMAGE)
+        assert caught.value.errno == errno.EIO
+    monkeypatch.undo()
+    assert fakes.tree_snapshot(env.root) == before
+    # The rules are those of a write
+    for path in ("/etc/passwd", "/boot/initramfs-1.img.tmp", "/boot"):
+        with _refused("not-allowed", path):
+            env.writer.sync(path)
+    with _refused("missing", VFIO):
+        env.writer.sync(VFIO)
+    build.symlink(VFIO, IMAGE)
+    with _refused("unsafe-path", VFIO):
+        env.writer.sync(VFIO)
+    env.active_step = None
+    with pytest.raises(hostrun.HostChangeOutsideStep):
+        env.writer.sync(IMAGE)
+
+
 ##########
 # Remove #
 ##########

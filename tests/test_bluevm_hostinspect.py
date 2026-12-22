@@ -960,7 +960,8 @@ def test_bluevm_hostinspect_pci_devices(tmp_path, caplog):
     assert _warnings(caplog) == []
 
 
-def test_bluevm_hostinspect_pci_devices_no_driver(tmp_path):
+def test_bluevm_hostinspect_pci_devices_no_driver(tmp_path, monkeypatch):
+    monkeypatch.setattr(fakes, "CONFIGURED_STATE", [])
     env, _builder = _host(tmp_path, fresh=False)
     info = hostinspect.pci_devices(env.hostfs)[RTX_AUDIO]
     # "no driver", not "unknown"
@@ -1096,7 +1097,8 @@ def test_bluevm_hostinspect_function_state(tmp_path):
         hostinspect.function_state(env.hostfs, "../../etc")
 
 
-def test_bluevm_hostinspect_function_state_unbound(tmp_path):
+def test_bluevm_hostinspect_function_state_unbound(tmp_path, monkeypatch):
+    monkeypatch.setattr(fakes, "CONFIGURED_STATE", [])
     env, _builder = _host(tmp_path, fresh=False)
     state = hostinspect.function_state(env.hostfs, RTX)
     assert (state.driver, state.module, state.drm_nodes, state.dev_nodes) == (None, None, [], [])

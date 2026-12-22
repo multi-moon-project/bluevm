@@ -60,11 +60,11 @@ OTHER_DIGEST = "sha256:" + "0" * 64
 
 
 def _env(tmp_path, prepare=None, **kwargs):
-    """make_env() over reference_host(), connected to bluevm-ref.xml"""
+    """make_env() over the configured reference_host(), connected to bluevm-ref.xml"""
     kwargs.setdefault("connect", fakes.reference_connect())
     env = fakes.make_env(tmp_path, **kwargs)
     builder = fakes.SysfsBuilder(env.root, env)
-    builder.reference_host()
+    builder.reference_host(fresh=False)
     if prepare is not None:
         prepare(builder)
     return env
@@ -611,7 +611,7 @@ def test_bluevm_hostcli_no_streams(tmp_path):
     cases = [(["check", "--setup-only"], 0), (["check"], 5), (["check", "--json"], 5)]
     for index, (argv, code) in enumerate(cases):
         env = fakes.make_env(tmp_path / str(index), stdout=None, stderr=None)
-        fakes.SysfsBuilder(env.root, env).reference_host()
+        fakes.SysfsBuilder(env.root, env).reference_host(fresh=False)
         assert hostcli.main(argv, env=env) == code, argv
 
 
@@ -632,7 +632,7 @@ def check_demo_warning(_env, _conn):
 if sys.argv[3] == "warning":
     hostcli.CHECK_PROVIDERS.append(("__main__", "check_demo_warning"))
 env = fakes.make_env(sys.argv[2], stdout=sys.stdout, stderr=sys.stderr)
-fakes.SysfsBuilder(env.root, env).reference_host()
+fakes.SysfsBuilder(env.root, env).reference_host(fresh=False)
 sys.exit(hostcli.main(sys.argv[4:], env=env))
 """
 

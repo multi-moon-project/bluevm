@@ -55,11 +55,11 @@ def fakes_op_fixture(monkeypatch):
     _SCENARIO.clear()
 
 
-def _reference_env(tmp_path, **kwargs):
+def _reference_env(tmp_path, fresh=True, **kwargs):
     """make_env() over reference_host(): (env, builder)"""
     env = fakes.make_env(tmp_path, **kwargs)
     builder = fakes.SysfsBuilder(env.root, env)
-    builder.reference_host()
+    builder.reference_host(fresh=fresh)
     return env, builder
 
 
@@ -459,6 +459,47 @@ def test_bluevm_fakes_grubby_needs_root(tmp_path):
             assert run("--update-kernel=ALL", "--args=x=1") == (0, "", "")
             assert run("--update-kernel=" + kernel, "--args=x=2") == (0, "", "")
             assert fakes.tree_snapshot(env.root) != before
+
+
+def test_bluevm_fakes_lsinitrd_needs_root(tmp_path):
+    # The images are 0600: without root the real lsinitrd fails with
+    # another status than for a missing image, and it never fails for a
+    # file that the image does not have (T-NF-02)
+    conf = fakes.MODPROBE_CONF
+    kver = fakes.SysfsBuilder.KERNELS[0]
+    image = "/boot/initramfs-%s.img" % kver
+    for euid in (0, 1000):
+        env, builder = _reference_env(tmp_path / str(euid), euid=euid)
+        lsinitrd = hostrun.resolve_tool(env, "lsinitrd")
+
+        def run(*args, env=env, lsinitrd=lsinitrd):
+            result = env.runner.run([lsinitrd, *args], check=False)
+            return result.returncode, result.stdout, result.stderr
+
+        missing = run("/boot/initramfs-x.img")
+        assert missing[:2] == (1, "")
+        assert missing[2].startswith("/boot/initramfs-x.img does not exist\n")
+        for data in (
+            fakes.FakeImage(kver, {conf: "text\n"}).to_bytes(),
+            # Cut off, but the file is still there, and nothing at all
+            fakes.FakeImage(kver, {conf: "text\n"}, whole=False).to_bytes(),
+            b"damaged",
+        ):
+            builder.write(image, data, mode=0o600)
+            found, listing = run("-f", conf, image), run(image)
+            if euid:
+                assert found[:2] == (2, "")
+                assert listing[0] == 6
+                assert "nouveau" not in listing[1]
+                assert "%s: Permission denied\n" % image in found[2]
+                assert "%s: Permission denied\n" % image in listing[2]
+                continue
+            whole = not found[2]
+            assert (found[0], listing[0]) == ((0, 0) if whole else (2, 6))
+            assert found[1] == ("" if data == b"damaged" else "text\n")
+            assert ("nouveau.ko.xz" in listing[1]) == (data != b"damaged")
+            assert run("-f", "/etc/absent", image)[:2] == (found[0], "")
+        assert run("--unknown")[0] == 1
 
 
 def test_bluevm_fakes_simple_fakes():
@@ -1258,7 +1299,8 @@ def test_bluevm_fakes_isolation_suite_removed_before(tmp_path, monkeypatch):
     # test began. An unprivileged "check" inside isolated() still runs in
     # test-suite mode and writes no log at all.
     inner = tmp_path / "inner"
-    env, _builder = _reference_env(inner, euid=1000, connect=fakes.reference_connect())
+    connect = fakes.reference_connect()
+    env, _builder = _reference_env(inner, fresh=False, euid=1000, connect=connect)
     monkeypatch.delenv("VIRTINST_TEST_SUITE")
     with fakes.isolated(inner):
         # Checked before the run, so a broken isolated() writes nothing
@@ -1280,7 +1322,8 @@ def test_bluevm_fakes_isolation_cache_log(tmp_path, monkeypatch):
     assert cache == fakes.cache_home(tmp_path)
     assert os.path.dirname(cache) == os.path.dirname(os.fspath(tmp_path))
     assert logdir == os.path.join(cache, "virt-manager")
-    env, _builder = _reference_env(tmp_path, euid=1000, connect=fakes.reference_connect())
+    connect = fakes.reference_connect()
+    env, _builder = _reference_env(tmp_path, fresh=False, euid=1000, connect=connect)
     before = fakes.tree_snapshot(tmp_path)
     monkeypatch.delenv("VIRTINST_TEST_SUITE")
     assert hostcli.main(["check"], env=env) == hostcli.EXIT_OK
