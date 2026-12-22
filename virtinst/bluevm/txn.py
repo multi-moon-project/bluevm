@@ -355,8 +355,9 @@ class Step:
     verify_applied(), drift() and verify_undone() return problem texts,
     empty when all is well. undo() must cope with a change that was made
     halfway and with one that is already undone. What the user should know
-    although it is no problem, such as a failed reload that the undo can do
-    without, goes into ``messages``: the result stays a success.
+    although it is no problem, such as what the self-test of the hook could
+    not find out about the host, goes into ``messages``: the result stays a
+    success.
     """
 
     kind = None

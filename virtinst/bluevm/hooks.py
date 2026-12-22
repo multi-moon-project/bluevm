@@ -29,6 +29,7 @@ from . import hostrun
 from . import qemuhook
 from . import txn
 from ..logger import log
+from .detect import VENDOR_NVIDIA
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
 from .hostrun import HOOK_PATH, printable
 from .hostwrite import TEMP_PREFIX, HostWriteError
@@ -69,9 +70,13 @@ MIN_LIBVIRT = (6, 5, 0)
 # The bluevm-host command that installs or updates the hook
 _ACTION_INSTALL = "install-hooks"
 _VFIO_DRIVER = "vfio-pci"
+# The drivers of a PCI function that the host does not use
+_UNUSED = (None, "pci-stub")
 _PCI_DEVICES = "/sys/bus/pci/devices"
+# Two base classes of PCI functions, and a base class with its subclass
 _CLASS_DISPLAY = 0x03
 _CLASS_BRIDGE = 0x06
+_CLASS_USB = 0x0C03
 
 
 ######################################
@@ -163,9 +168,14 @@ class HookState:
 
 
 def _runs(env, path):
-    """True when libvirt runs ``path``: a regular file, maybe behind a link, with any x bit"""
+    """
+    True when libvirt runs ``path``: a regular file, maybe behind a link,
+    with any x bit. None when only root can tell.
+    """
     try:
         st = env.hostfs.lstat(env.hostfs.resolve(path))
+    except PermissionError:
+        return None
     except (OSError, ValueError):
         return False
     return stat.S_ISREG(st.st_mode) and bool(st.st_mode & 0o111)
@@ -276,6 +286,13 @@ class HookStep(txn.FileStep):
         if errors and text not in self.messages:
             self.messages.append(text)
         return []
+
+    def preview_undo(self, env):
+        changes = super().preview_undo(env)
+        for change in changes:
+            # As in the plan of install-hooks: for the reader it is a file
+            change.kind = txn.FileStep.kind
+        return changes
 
     def undo_notes(self, env):
         if self.before is None:
@@ -490,8 +507,8 @@ class ServiceReloadStep(txn.Step):
 ###############
 
 
-def _needs_root():
-    return _("Needs root to check: %(what)s.") % {"what": HOOKS_DIR}
+def _needs_root(what=HOOKS_DIR):
+    return _("Needs root to check: %(what)s.") % {"what": what}
 
 
 def _root_details(found, lines):
@@ -507,7 +524,7 @@ def _reload_change(details=()):
     names = " ".join(UNITS)
     return txn.Change(
         "service-reload",
-        "service-reload",
+        "service",
         "reload",
         names,
         {"units": list(UNITS)},
@@ -546,6 +563,19 @@ def _remove_by_hand(found):
 
 def _copies_command(found):
     return "sudo rm -f " + " ".join(shlex.quote(path) for path in found.copies)
+
+
+def _removal_by_hand(env):
+    """For hostcli.Operation: the text and the command, None without a hook of blueVM"""
+    try:
+        found = hook_state(env)
+    except Exception as e:
+        # It may be what stopped remove-hooks. rm does not need to know.
+        log.info("The state of the hook is not known: %s", e)
+    else:
+        if found.state is not None and not found.ours:
+            return None
+    return _("To remove the hook by hand, run this command:"), txn.MANUAL_REMOVAL["remove-hooks"]
 
 
 def _common_notes(found):
@@ -854,6 +884,7 @@ def remove_hooks_operation():
         inspect=lambda env, _args: inspect_remove(env, names),
         plan=plan_remove,
         examples=((), ("--dry-run",)),
+        by_hand=_removal_by_hand,
     )
 
 
@@ -1003,8 +1034,14 @@ def plan_remove(facts, _args):
     steps += [txn.FileStep(path, remove=True) for path in found.strays]
     steps += [txn.DirStep(path, remove=True) for path in dirs]
     satisfied = found.readable and not steps
-    notes = []
-    if not satisfied:
+    warnings = [
+        _page_warning(entry, facts.vm_names.get(entry["uuid"]) or entry["uuid"])
+        for entry in facts.entries
+    ]
+    if satisfied:
+        # "Nothing to do." shows only the notes
+        notes, warnings = warnings, []
+    else:
         notes = [
             _("libvirt stops using the hook at once, without a reload. Running VMs keep running."),
             _(
@@ -1017,10 +1054,7 @@ def plan_remove(facts, _args):
         changes,
         steps,
         notes + _common_notes(found),
-        [
-            _page_warning(entry, facts.vm_names.get(entry["uuid"]) or entry["uuid"])
-            for entry in facts.entries
-        ],
+        warnings,
         complete_view=found.readable,
         backup_bytes=sum(found.strays.values()) + found.size,
         satisfied=satisfied,
@@ -1035,7 +1069,7 @@ def plan_remove(facts, _args):
 def _libvirt_timeout(error):
     """The result of "check" for a libvirt that gives no answer (section 4.4)"""
     return CheckResult(
-        "libvirt",
+        hostcli.CHECK_LIBVIRT,
         STATUS_ERROR,
         _("libvirt connection"),
         printable(error),
@@ -1045,7 +1079,7 @@ def _libvirt_timeout(error):
 
 def _pci_kind(function):
     """A short name for what a PCI function is"""
-    names = {0x0104: "RAID", 0x0106: "SATA", 0x0107: "SAS", 0x0108: "NVMe", 0x0C03: "USB"}
+    names = {0x0104: "RAID", 0x0106: "SATA", 0x0107: "SAS", 0x0108: "NVMe", _CLASS_USB: "USB"}
     return names.get((function["pci_class"] or 0) >> 8) or _("PCI device")
 
 
@@ -1119,6 +1153,15 @@ def _volume_path(conn, pool, volume):
         return None
 
 
+def _slot(bdf):
+    """The slot of a PCI function: "0000:01:00" of 0000:01:00.0"""
+    return bdf.rpartition(".")[0]
+
+
+def _take_out(names):
+    return _("Take the device out of the VM: '%(edit)s'") % names
+
+
 class _Findings:
     """The lines of one result, with the worst status and the advice of all"""
 
@@ -1163,11 +1206,19 @@ class _DomainGuard:
             self._functions[bdf] = self.env.pool_io.pci_function(bdf)
         return self._functions[bdf]
 
-    def in_display_slot(self, bdf):
-        """True for the functions of a graphics card, its audio included"""
-        slot = bdf.rpartition(".")[0]
-        functions = [self.function("%s.%d" % (slot, number)) for number in range(8)]
-        return any(_is_class(function, _CLASS_DISPLAY) for function in functions)
+    def _cards(self, domain):
+        """
+        The graphics cards that the VM takes: {slot: True for one of NVIDIA,
+        the only ones that setup-vfio binds and gpu-binding tells about}.
+        Only the VM's own devices count: a CPU with graphics can have a USB
+        controller in the slot of its display.
+        """
+        cards = {}
+        for bdf, _origin, _managed in domain.pci_hostdevs:
+            if _is_class(self.function(bdf), _CLASS_DISPLAY):
+                vendor = self.env.hostfs.read_text("%s/%s/vendor" % (_PCI_DEVICES, bdf))
+                cards[_slot(bdf)] = vendor == "0x%04x" % VENDOR_NVIDIA
+        return cards
 
     def result(self, name, xml):
         """The CheckResult of the VM ``name``"""
@@ -1180,9 +1231,11 @@ class _DomainGuard:
             found.add(STATUS_ERROR, e.message())
         else:
             self._volumes(found, names, domain)
+            self._root_only(found, domain)
             refused = self._guard(found, names, domain)
-            self._start(found, names, domain, refused)
-            self._managed(found, names, domain)
+            cards = self._cards(domain)
+            self._start(found, names, domain, refused, cards)
+            self._managed(found, names, domain, cards)
         return CheckResult(
             CHECK_DOMAIN_GUARD_PREFIX + name,
             found.status,
@@ -1216,6 +1269,25 @@ class _DomainGuard:
                 # An image, or a link in a directory pool that leads to a disk
                 domain.image_sources.append((path, "disk volume"))
 
+    def _root_only(self, found, domain):
+        """
+        Add the disks and images that only root can look up, and take them
+        out of ``domain``: the guard would call an image there missing, and
+        a disk unknown to the host
+        """
+        if self.env.privileged:
+            return
+        for sources in (domain.block_sources, domain.image_sources):
+            for source in list(sources):
+                try:
+                    self.env.hostfs.resolve(source[0])
+                except PermissionError:
+                    found.add(STATUS_INFO, _needs_root(printable(source[0])))
+                    sources.remove(source)
+                except (OSError, ValueError):
+                    # The guard knows what that means
+                    pass
+
     def _guard(self, found, names, domain):
         """Add what the hook would refuse; the PCI functions among it"""
         functions = {bdf: self.function(bdf) for bdf, _origin, _managed in domain.pci_hostdevs}
@@ -1224,35 +1296,36 @@ class _DomainGuard:
         for error in qemuhook.guard_domain(domain, self.inventory, functions, sources):
             advice = None
             if error.code != "gpu-in-use-by-host":
-                advice = _("Take the device out of the VM: '%(edit)s'") % names
+                advice = _take_out(names)
             found.add(STATUS_ERROR, error.message(), advice)
             # A graphics card has "bdf", any other function "PCI device 0000:01:00.0"
             source = error.fields.get("source", "")
             refused.add(error.fields.get("bdf") or source.removeprefix("PCI device "))
         return refused
 
-    def _start(self, found, names, domain, refused):
+    def _start(self, found, names, domain, refused, cards):
         """Add the PCI devices that keep libvirt from starting the VM"""
         for bdf, origin, managed in domain.pci_hostdevs:
             function = self.function(bdf)
             values = dict(names, bdf=bdf, driver=printable(function["driver"] or _("none")))
             if bdf in refused:
                 continue
-            if origin == "disk nvme":
+            if not function["exists"]:
+                text = _("libvirt cannot start %(name)s: the PCI device %(bdf)s is not there")
+                found.add(STATUS_ERROR, text % values)
+            elif origin == "disk nvme":
                 text = _(
                     "%(name)s uses the NVMe controller %(bdf)s as a disk: libvirt takes this "
                     "controller from the host at every start, also with managed='no'"
                 )
                 found.add(STATUS_WARNING, text % values)
-            elif not function["exists"]:
-                text = _("libvirt cannot start %(name)s: the PCI device %(bdf)s is not there")
-                found.add(STATUS_ERROR, text % values)
             elif not managed and not self._is_ready(bdf, function):
                 text = _(
                     "libvirt refuses to start %(name)s until %(bdf)s is on vfio-pci (driver: "
                     "%(driver)s)"
                 )
-                found.add(STATUS_ERROR, text % values, self._bind_advice(values, bdf))
+                advice = self._bind_advice(names, function, cards.get(_slot(bdf)))
+                found.add(STATUS_ERROR, text % values, advice)
 
     def _is_ready(self, bdf, function):
         """True when libvirt gives the function to a VM as it is"""
@@ -1260,25 +1333,42 @@ class _DomainGuard:
         directory = "%s/%s/vfio-dev" % (_PCI_DEVICES, bdf)
         return function["driver"] == _VFIO_DRIVER or self.env.hostfs.isdir(directory)
 
-    def _bind_advice(self, values, bdf):
-        if self.in_display_slot(bdf):
+    @staticmethod
+    def _bind_advice(names, function, nvidia):
+        """``nvidia`` is the answer of _cards(), None for a function of no graphics card"""
+        if nvidia:
             return _(
                 "See the gpu-binding result of the graphics card. Do not detach the card by hand "
                 "('virsh nodedev-detach') while the host runs; that is the runtime detach blueVM "
                 "avoids. Follow the advice above and restart."
             )
+        if nvidia is False:
+            # Not managed='yes', which would only bring the warning of _managed()
+            text = _(
+                "blueVM binds only NVIDIA cards to vfio-pci at boot. Take this card out of the VM: "
+                "'%(edit)s'. Do not detach it by hand ('virsh nodedev-detach') while the host "
+                "runs; that is the runtime detach blueVM avoids."
+            )
+            return text % names
+        if function["driver"] not in _UNUSED:
+            # As the wizard, which starts no VM that takes a device from a
+            # host driver, whatever "managed" says
+            return _take_out(names)
         text = _(
-            "Set managed='yes' on this device, so that libvirt takes it from its host driver when "
-            "the VM starts, or take it out of the VM: '%(edit)s'"
+            "Set managed='yes' on this device, so that libvirt binds it to vfio-pci when the VM "
+            "starts, or take it out of the VM: '%(edit)s'"
         )
-        return text % values
+        return text % names
 
-    def _managed(self, found, names, domain):
+    def _managed(self, found, names, domain, cards):
         """Add the graphics cards that libvirt may take from their host driver"""
         slots = {}
         for bdf, origin, managed in domain.pci_hostdevs:
-            if managed and origin != "disk nvme" and self.in_display_slot(bdf):
-                slots.setdefault(bdf.rpartition(".")[0], []).append(bdf)
+            # Nothing binds the USB controller of a USB-C port at boot, so
+            # managed='no' would keep the VM from starting
+            usb = (self.function(bdf)["pci_class"] or 0) >> 8 == _CLASS_USB
+            if managed and origin != "disk nvme" and _slot(bdf) in cards and not usb:
+                slots.setdefault(_slot(bdf), []).append(bdf)
         for functions in slots.values():
             text = _(
                 "%(name)s passes %(bdf)s with managed='yes', so when the VM starts while early "
@@ -1317,51 +1407,67 @@ def _install_advice():
 
 
 def _version_lines(found, packaged):
-    """The format and the content of the installed and of the packaged hook"""
+    """The format and the content of the installed and of a usable packaged hook"""
     text = _("format %(format)s, sha256 %(sha256)s")
     installed = _("none")
     if found.exists:
         number = found.hook_format if found.hook_format is not None else _("unknown")
         installed = text % {"format": number, "sha256": found.state.sha256}
-    packaged = text % {"format": qemuhook.HOOK_FORMAT, "sha256": packaged.sha256}
-    return [_("Installed: %s") % installed, _("Packaged: %s") % packaged]
+    lines = [_("Installed: %s") % installed]
+    if packaged.problem is None:
+        values = {"format": qemuhook.HOOK_FORMAT, "sha256": packaged.sha256}
+        lines.append(_("Packaged: %s") % (text % values))
+    return lines
 
 
 def _file_problem(env, found, packaged):
     """(status, detail, advice, action) for the file at HOOK_PATH, or None"""
     names = {"path": HOOK_PATH, "state": txn.state_text(found.state.to_json())}
     if found.exists and not found.ours:
-        text = _("%(path)s is not the hook of blueVM; libvirt runs it when any VM starts or stops.")
+        if _runs(env, HOOK_PATH):
+            text = _(
+                "%(path)s is not the hook of blueVM; libvirt runs it when any VM starts or stops."
+            )
+        else:
+            text = _("%(path)s is not the hook of blueVM, so the hook is not installed.")
         advice = _("If nobody needs it, remove it with '%(command)s'.") % {
             "command": _remove_by_hand(found)
         }
         return STATUS_ERROR, text % names, advice + " " + _install_advice(), None
-    if packaged.problem is not None:
-        text = _("The hook of this blueVM cannot be used: %(path)s: %(problem)s")
-        values = {"path": packaged.path, "problem": packaged.problem}
-        return STATUS_WARNING, text % values, _("Install blueVM again."), None
-    if not found.exists:
-        status = STATUS_WARNING
-        text = _("The hook of blueVM is not installed.")
-    elif not found.executable:
+    status = STATUS_WARNING
+    if found.exists and not found.executable:
         status = STATUS_ERROR
         text = _("libvirt does not run the hook of blueVM, because it is not executable: %(state)s")
-    elif found.state.uid != env.trusted_uid or found.state.mode & 0o022:
+    elif found.exists and (found.state.uid != env.trusted_uid or found.state.mode & 0o022):
         status = STATUS_ERROR
         text = _("Not only root can change %(path)s, and libvirt runs it as root: %(state)s")
-    elif found.state.sha256 != packaged.sha256:
-        status = STATUS_WARNING
-        text = _("The installed hook is not that of this version of blueVM.")
     elif found.label_ok is False:
-        status = STATUS_WARNING
         text = _("%(path)s does not have the SELinux label of the policy.")
+    elif packaged.problem is not None:
+        # There is nothing to compare the installed hook with
+        return None
+    elif not found.exists:
+        text = _("The hook of blueVM is not installed.")
+    elif found.state.sha256 != packaged.sha256:
+        text = _("The installed hook is not that of this version of blueVM.")
     elif not _is_current(env, found, packaged):
-        status = STATUS_WARNING
         text = _("The owner or the mode of %(path)s is not that of the package: %(state)s")
     else:
         return None
-    lines = [text % names] + _version_lines(found, packaged)
-    return status, "\n".join(lines), _install_advice(), _ACTION_INSTALL
+    detail = "\n".join([text % names] + _version_lines(found, packaged))
+    if packaged.problem is not None:
+        # Until then install-hooks refuses
+        return status, detail, _("Install blueVM again.") + " " + _install_advice(), None
+    return status, detail, _install_advice(), _ACTION_INSTALL
+
+
+def _package_problem(packaged):
+    """(status, detail, advice) for a hook that install-hooks refuses, or None"""
+    if packaged.problem is None:
+        return None
+    text = _("The hook of this blueVM cannot be used: %(path)s: %(problem)s")
+    values = {"path": packaged.path, "problem": packaged.problem}
+    return STATUS_WARNING, text % values, _("Install blueVM again.")
 
 
 def _run_dir_problem(env):
@@ -1396,10 +1502,11 @@ def check_hook(env, _conn):
         refusal = _unsafe_refusal(found)
         add(STATUS_ERROR, refusal.message, refusal.advice)
     else:
-        problem = _file_problem(env, found, packaged_hook(env))
-        if problem is not None:
-            add(*problem)
-        elif found.label_ok is None:
+        packaged = packaged_hook(env)
+        for problem in (_file_problem(env, found, packaged), _package_problem(packaged)):
+            if problem is not None:
+                add(*problem)
+        if not results and found.label_ok is None:
             add(STATUS_INFO, _("The SELinux label of %(path)s is not known.") % {"path": HOOK_PATH})
     if found.strays:
         header = _("libvirt runs these leftover files at every start and stop of a VM:")
@@ -1435,14 +1542,6 @@ def check_hook(env, _conn):
 # selinux-hooks
 
 
-def _is_installed(env):
-    """Whether something is at HOOK_PATH; None when only root can tell"""
-    try:
-        return env.writer.state(HOOK_PATH).exists
-    except (HostWriteError, PermissionError):
-        return None
-
-
 def _denied_finding(state, access, installed):
     """The finding when a domain that is not permissive may not run the hook"""
     enforcing = state == "enforcing"
@@ -1476,7 +1575,8 @@ def _denied_finding(state, access, installed):
 def _selinux_finding(state, access, installed):
     """
     (status, detail lines, advice, whether an INFO is a complete answer).
-    ``installed`` is None when only root can tell.
+    ``installed`` is whether libvirt runs something at HOOK_PATH, None when
+    only root can tell.
     """
     if access is None and state == "disabled":
         text = _("SELinux is disabled, so it does not keep libvirt from running hooks.")
@@ -1511,7 +1611,9 @@ def _selinux_finding(state, access, installed):
 def check_selinux_hooks(env, _conn):
     """Whether SELinux lets libvirt run the hook; no advice ever weakens SELinux"""
     status, lines, advice, note = _selinux_finding(
-        hostinspect.selinux_state(env.hostfs), hostinspect.hook_exec_access(env), _is_installed(env)
+        hostinspect.selinux_state(env.hostfs),
+        hostinspect.hook_exec_access(env),
+        _runs(env, HOOK_PATH),
     )
     title = _("SELinux and libvirt hooks")
     return [CheckResult(CHECK_SELINUX_HOOKS, status, title, "\n".join(lines), advice, note=note)]

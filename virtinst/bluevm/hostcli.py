@@ -46,6 +46,12 @@ EXIT_BUSY = 11
 # pkexec uses 126 and 127 for "dialog dismissed" and "not authorized", so
 # bluevm-host never does
 
+# A command that ended like this did not do its job, and Operation.by_hand()
+# may tell how to do it
+_NOT_DONE = (EXIT_FAILED_RESTORED, EXIT_RESTORE_INCOMPLETE, EXIT_BUSY)
+# The refusals of the engine for the records of other runs
+_RECORD_REFUSALS = ("open-transaction", "record-invalid")
+
 JSON_FORMAT = 1
 
 # The subcommands (coordinator-owned registry, one line per slice; section
@@ -84,6 +90,9 @@ CHECK_PROVIDERS = [
     ("virtinst.bluevm.setupcheck", "check_libvirt_service"),
     ("virtinst.bluevm.setupcheck", "check_tools"),
 ]
+
+# The result for a libvirt that cannot be reached or gives no answer
+CHECK_LIBVIRT = "libvirt"
 
 _BDF_RE = re.compile(r"([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 _TXID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-z][a-z-]{2,30}-[0-9a-f]{4}")
@@ -158,6 +167,9 @@ class Operation:
     are argument lists that the help shows, and that the tests run.
     ``apply`` replaces the transaction engine: "hugepages" has one, because
     its changes are no transactions, and so do tests.
+    ``by_hand(env)`` belongs to a command that has to be a way out also when
+    it fails: the translated text and the command that do its job without
+    bluevm-host, or None when there is nothing to do. It never raises.
     """
 
     def __init__(
@@ -171,6 +183,7 @@ class Operation:
         json_output=False,
         examples=((),),
         apply=None,
+        by_hand=None,
     ):
         if (run is None) == (plan is None) or (plan is None) != (inspect is None):
             raise ValueError("An operation has run(), or inspect() and plan()")
@@ -183,6 +196,7 @@ class Operation:
         self.json_output = json_output or plan is not None
         self.examples = [list(example) for example in examples]
         self.apply = apply
+        self.by_hand = by_hand
 
     @property
     def changing(self):
@@ -388,7 +402,7 @@ def _libvirt_error(error):
             "then sudo systemctl enable --now virtqemud.socket"
         )
     return hostcheck.CheckResult(
-        "libvirt", hostcheck.STATUS_ERROR, _("libvirt connection"), detail, advice
+        CHECK_LIBVIRT, hostcheck.STATUS_ERROR, _("libvirt connection"), detail, advice
     )
 
 
@@ -408,10 +422,15 @@ def run_providers(env, conn):
     for module, function in CHECK_PROVIDERS:
         try:
             provider = getattr(importlib.import_module(module), function)
-            results.extend(provider(env, conn))
+            found = list(provider(env, conn))
         except Exception as e:
             log.debug("Check provider %s.%s failed", module, function, exc_info=True)
-            results.append(_provider_failed(function, e))
+            found = [_provider_failed(function, e)]
+        results.extend(found)
+        if any(result.check_id == CHECK_LIBVIRT for result in found):
+            # libvirt gave this provider no answer in time, and it gets no
+            # other question in this run
+            conn = None
     return results
 
 
@@ -593,6 +612,30 @@ def _apply_transaction(env, op, argv, plan, replan):
     return txn.apply(env, txn.TxStore(env), op.name, argv, plan, replan=replan)
 
 
+def _by_hand(env, op):
+    """The text and the command of ``op`` for the user, or []"""
+    return list(op.by_hand(env) or ()) if op.by_hand is not None else []
+
+
+def _advise_by_hand(env, op, plan):
+    """Add _by_hand() to the last refusal of ``plan`` for the record of another run"""
+    blocked = [refusal for refusal in plan.refusals if refusal.code in _RECORD_REFUSALS]
+    way = _by_hand(env, op) if blocked else []
+    if way:
+        blocked[-1].advice = " ".join([blocked[-1].advice] + way)
+
+
+def _finish_by_hand(env, op, result):
+    """Add _by_hand() to the manual steps of ``result`` when the command did not do its job"""
+    way = _by_hand(env, op) if result.exit_code in _NOT_DONE else []
+    if way:
+        text, command = way
+        if not result.manual_steps:
+            result.messages.append(text)
+        # Last: the other steps may bring back what it removes
+        result.manual_steps.append(command)
+
+
 def run_operation(env, args, op, out, argv):
     """The common flow of a command that changes the host (section 3.4)"""
     obj = json_base(env, op.name, args)
@@ -614,6 +657,7 @@ def run_operation(env, args, op, out, argv):
         txn = _engine()
         found = txn.plan_refusals(env, txn.TxStore(env), op.name, plan)
         plan.refusals = [*plan.refusals, *found]
+        _advise_by_hand(env, op, plan)
     obj["plan"] = plan_json(plan)
     if not plan.refusals and (not plan.changes or plan.satisfied):
         out.line(_("Nothing to do."))
@@ -656,9 +700,11 @@ def run_operation(env, args, op, out, argv):
 
     apply = op.apply or _apply_transaction
     result = apply(env, op, argv, plan, replan)
+    _finish_by_hand(env, op, result)
     fresh = getattr(result, "plan", None)
     if fresh is not None:
         # Made under the lock: refused there, or not the confirmed one
+        _advise_by_hand(env, op, fresh)
         obj["plan"] = plan_json(fresh)
         for line in plan_lines(fresh):
             out.line(line)
@@ -729,7 +775,7 @@ def main(argv=None, env=None):
                 message += " " + _("Details are in %s.") % env.log_path
             else:
                 message += " " + _("Run it again with --debug for details.")
-            return _failed(env, op, args, out, message)
+            return _failed(env, op, args, out, " ".join([message] + _by_hand(env, op)))
 
 
 def _failed(env, op, args, out, message):

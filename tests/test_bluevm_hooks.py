@@ -17,6 +17,8 @@ The VMs of domain-guard live on test-driver connections of their own.
 # pylint: disable=use-implicit-booleaness-not-comparison
 
 import ast
+import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -31,6 +33,8 @@ from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from virtinst.bluevm import hooks, hostcli, hostrun, provisioning, qemuhook, setupcheck, txn
+from virtinst.bluevm.detect import PCIAddress
+from virtinst.bluevm.hostcheck import CheckResult
 from virtinst.bluevm.profile import BLUEVM_XMLNS
 from virtinst.connection import VirtinstConnection
 
@@ -48,6 +52,7 @@ OLD_UNIT = "libvirtd.service"
 RELOAD = ["/usr/bin/systemctl", "try-reload-or-restart", UNIT]
 SELF_TEST = [HOOK, "--self-test"]
 
+IGPU = fakes.SysfsBuilder.IGPU
 RTX = fakes.SysfsBuilder.RTX
 RTX_AUDIO = fakes.SysfsBuilder.RTX_AUDIO
 NVME = fakes.SysfsBuilder.NVME
@@ -526,7 +531,7 @@ INSTALL_DIGEST = [
     ["file:" + HOOK, "file", "ensure", HOOK, {"sha256": SHA256, "mode": 0o755}],
     [
         "service-reload",
-        "service-reload",
+        "service",
         "reload",
         "%s %s" % (UNIT, OLD_UNIT),
         {"units": [UNIT, OLD_UNIT]},
@@ -691,6 +696,18 @@ def test_bluevm_hooks_self_test_inventory(hosts):
 ############
 
 
+def _fail_read(monkeypatch, env, hostpath):
+    """The disk cannot read the file ``hostpath``"""
+    read = env.hostfs.read_bytes
+
+    def read_bytes(path, *args, **kwargs):
+        if path == hostpath:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), path)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(env.hostfs, "read_bytes", read_bytes)
+
+
 def _refusals(env, command):
     """[(code, message, advice)] of a command that is refused, with --yes too, and writes nothing"""
     for argv in ((command, "--dry-run"), (command, "--yes")):
@@ -764,8 +781,12 @@ FOREIGN_FILES = {
     "empty": (_hook_file(b""), "-f"),
     "mentions": (_hook_file(b"#!/bin/sh\n# see # bluevm-hook-format: 1\n"), "-f"),
     "link": (_foreign_link, "-f"),
+    "plain": (_hook_file(FOREIGN, 0o644), "-f"),
+    "dangling": (lambda build: build.symlink(HOOK, "/nowhere"), "-f"),
     "directory": (lambda build: build.mkdir(HOOK), "-r"),
 }
+# Those that libvirt does not run
+NOT_RUN = ("plain", "dangling", "directory")
 
 
 @pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
@@ -1045,7 +1066,8 @@ def test_bluevm_hooks_reload_units(hosts, active, old, reloads):
     assert _reloads(env) == reloads
     assert connect.asked == [*QUESTION, "reload"] * len(reloads)
     assert (NOT_RUNNING in result["messages"]) == (not reloads)
-    assert _record(env, txid)["steps"][-1]["reloaded"] == reloads
+    step = _record(env, txid)["steps"][-1]
+    assert (step["reloaded"], step.get("untouched", False)) == (reloads, not reloads)
     out = _run(env, "history", txid)
     assert ("Reloaded: " + ", ".join(reloads) if reloads else "No unit was reloaded") in out
 
@@ -1340,6 +1362,11 @@ def test_bluevm_hooks_remove(hosts):
     assert (code, out) == (0, "Nothing to do.\n")
     # The rollback brings it back, and says when libvirt does not know it
     preview = _json(env, "rollback", txid, "--dry-run")["plan"]
+    assert [(change["kind"], change["target"]) for change in preview["changes"]] == [
+        ("dir", HOOKS),
+        ("dir", QEMU_D),
+        ("file", HOOK),
+    ]
     [note] = [note for note in preview["notes"] if "try-reload-or-restart" in note]
     assert "'sudo systemctl try-reload-or-restart %s'" % UNIT in note
     assert "only while no VM is starting" in note
@@ -1435,12 +1462,14 @@ def test_bluevm_hooks_remove_directories_of_others(hosts):
     assert _dir_details(_plan(env, "remove-hooks")) == {HOOKS: NOT_OWN, QEMU_D: NOT_OWN}
 
 
-@pytest.mark.parametrize("missing", ["virtqemud", "systemctl", "package", "trust"])
+@pytest.mark.parametrize("missing", ["virtqemud", "systemctl", "package", "good package", "trust"])
 def test_bluevm_hooks_remove_needs_nothing(hosts, missing):
     # The way out works also when nothing else does
     def prepare(build):
         _installed(build)
         if missing == "package":
+            build.remove(SOURCE)
+        elif missing == "good package":
             build.write(SOURCE, b"")
         elif missing == "trust":
             build.mkdir(fakes.CODE_DIR, 0o777)
@@ -1500,22 +1529,126 @@ def test_bluevm_hooks_remove_beside_others(hosts, operation, change_id, text):
 
 @pytest.mark.parametrize("operation", ["install-hooks", "remove-hooks"])
 @pytest.mark.parametrize("text", [None, "{"])
-def test_bluevm_hooks_remove_beside_its_own(hosts, operation, text):
+def test_bluevm_hooks_remove_beside_its_own(hosts, monkeypatch, operation, text):
     # An unfinished change of the same files: its rollback is the way out, or
     # the command that --abandon names
     env = hosts(_installed)
     txid = "20261220T101500Z-%s-0001" % operation
     _put_record(env, txid, "file:" + HOOK, text=text)
+    code = "open-transaction" if text is None else "record-invalid"
+    _message, advice = _refusal(env, "remove-hooks", code)
+    assert advice.endswith(" " + BY_HAND_LINE)
+    assert RM_HOOK not in _refusal(env, "install-hooks", code)[1]
+    # The same when the record appears after the preview
+    with monkeypatch.context() as patch:
+        patch.setattr(txn, "plan_refusals", lambda *_args: [])
+        plan = _json(env, *REMOVE, wanted=hostcli.EXIT_REFUSED)["plan"]
+    assert [item["advice"] for item in plan["refusals"]] == [advice]
     if text is None:
-        _message, advice = _refusal(env, "remove-hooks", "open-transaction")
         assert "'sudo bluevm-host rollback %s'" % txid in advice
         return
-    _message, advice = _refusal(env, "remove-hooks", "record-invalid")
     assert "'sudo bluevm-host rollback %s --abandon'" % txid in advice
     out = _run(env, "rollback", txid, "--abandon", "--yes")
     assert "sudo rm -f %s" % HOOK in out
     assert "systemctl" not in out
     _applied(env, *REMOVE)
+
+
+# When remove-hooks fails, the hook stays, and so does whatever is wrong with
+# it. The user must not be left without the command that removes it.
+
+BY_HAND = "To remove the hook by hand, run this command:"
+RM_HOOK = "sudo rm -f " + HOOK
+BY_HAND_LINE = BY_HAND + " " + RM_HOOK
+
+
+@pytest.mark.parametrize("broken", ["link", "mode", "restorecon"])
+def test_bluevm_hooks_remove_error(hosts, broken):
+    # Before anything is changed: no place for the record that only root can
+    # change, or a tool is missing
+    def host(prepare):
+        def broken_host(build):
+            prepare(build)
+            if broken == "link":
+                build.mkdir("/srv/bluevm")
+                build.symlink(STATE, "/srv/bluevm")
+            elif broken == "mode":
+                build.mkdir(STATE, 0o777)
+            else:
+                build.remove("/usr/bin/restorecon")
+
+        return hosts(broken_host)
+
+    env = host(_installed)
+    code, _out, err = fakes.run_cli(env, REMOVE)
+    assert (code, _names(env, QEMU_D)) == (hostcli.EXIT_ERROR, ["bluevm"])
+    assert err.startswith("Unexpected error: ")
+    assert err.endswith(" %s\n" % BY_HAND_LINE)
+    message = _json(env, *REMOVE, wanted=hostcli.EXIT_ERROR)["error"]["message"]
+    assert message.endswith(" " + BY_HAND_LINE)
+    # Also when nobody can trust the directories, but not for a file of
+    # somebody else, nor when the hook is gone
+    _code, out, err = fakes.run_cli(host(UNSAFE["link-qemu.d"]), REMOVE)
+    assert RM_HOOK in out + err
+    for prepare in (FOREIGN_FILES["script"][0], lambda build: build.mkdir(QEMU_D)):
+        _code, out, err = fakes.run_cli(host(prepare), REMOVE)
+        assert BY_HAND not in out + err
+
+
+def test_bluevm_hooks_remove_unreadable(hosts, monkeypatch):
+    # A hook that the disk cannot read any more: rm does not need to
+    env = hosts(_installed)
+    _fail_read(monkeypatch, env, HOOK)
+    code, _out, err = fakes.run_cli(env, REMOVE)
+    assert code == hostcli.EXIT_ERROR
+    assert err.endswith(" %s\n" % BY_HAND_LINE)
+
+
+def test_bluevm_hooks_remove_busy(hosts):
+    env = _made_by_bluevm(hosts)
+    with open(_local(env, txn.SETUP_LOCK), "rb") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        result = _json(env, *REMOVE, wanted=hostcli.EXIT_BUSY)["result"]
+    assert "still working" in result["messages"][0]
+    assert (result["messages"][1:], result["manual_steps"]) == ([BY_HAND], [RM_HOOK])
+
+
+def test_bluevm_hooks_remove_full_disk(hosts, monkeypatch):
+    # The record stays open. Its rollback brings the hook back, so the command
+    # that removes it comes last.
+    env = _made_by_bluevm(hosts)
+    write = getattr(txn.TxStore, "_write_record")
+    full = []
+
+    def write_record(store, record):
+        if full or not os.path.exists(_local(env, HOOK)):
+            full.append(True)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        write(store, record)
+
+    monkeypatch.setattr(txn.TxStore, "_write_record", write_record)
+    result = _json(env, *REMOVE, wanted=hostcli.EXIT_RESTORE_INCOMPLETE)["result"]
+    assert result["messages"][-1] == "Finish with these commands:"
+    rollback = "sudo bluevm-host rollback " + result["txid"]
+    assert result["manual_steps"] == [rollback, RM_HOOK]
+    assert _names(env, QEMU_D) == ["bluevm"]
+
+
+def test_bluevm_hooks_remove_fails_anywhere(hosts):
+    # Whatever fails, once: the hook is gone, or the output says how to
+    # remove it, on a line of its own that can be copied
+    make = _copies(_made_by_bluevm(hosts))
+    codes = set()
+    for point in fakes.crash_points(make, REMOVE):
+        env = make()
+        env.faults = fakes.FaultPlan().at(*point.arguments())
+        code, out, err = fakes.run_cli(env, REMOVE)
+        if _names(env, QEMU_D) == ["bluevm"]:
+            codes.add(code)
+            by_hand = [BY_HAND, "  " + RM_HOOK]
+            assert (out.splitlines()[-2:] == by_hand) == (code != hostcli.EXIT_ERROR), point
+            assert RM_HOOK in out + err, point
+    assert codes == {hostcli.EXIT_ERROR, hostcli.EXIT_FAILED_RESTORED}
 
 
 # Ledgers
@@ -1587,9 +1720,13 @@ def test_bluevm_hooks_remove_ledgers(hosts):
     _applied(env, *REMOVE)
     # The second look at the host, under the setup lock, asks nothing
     assert connect.asked == ["connect", *UUIDS] * 2
-    # The ledgers stay, for "hugepages free"
+    # The ledgers stay, for "hugepages free". Until then the user is told
+    # each time, also when the hook is already gone.
     names = ["%s.json" % uuid for uuid in UUIDS]
     assert _names(env, qemuhook.LEDGER_DIR) == names
+    assert _run(env, *REMOVE).splitlines() == ["Nothing to do.", *warnings]
+    plan = _plan(env, "remove-hooks")
+    assert (plan["notes"], plan["warnings"]) == (warnings, [])
 
 
 def test_bluevm_hooks_remove_ledgers_without_pages(hosts):
@@ -1925,9 +2062,12 @@ def test_bluevm_hooks_check_hook_foreign(hosts, name):
     prepare, option = FOREIGN_FILES[name]
     [(status, text, advice, action, _note)] = _hook_results(hosts(prepare))
     assert (status, action) == (ERROR, None)
-    assert text == (
-        "%s is not the hook of blueVM; libvirt runs it when any VM starts or stops." % HOOK
-    )
+    if name in NOT_RUN:
+        assert text == "%s is not the hook of blueVM, so the hook is not installed." % HOOK
+    else:
+        assert text == (
+            "%s is not the hook of blueVM; libvirt runs it when any VM starts or stops." % HOOK
+        )
     assert "'sudo rm %s %s'" % (option, HOOK) in advice
 
 
@@ -1939,15 +2079,35 @@ def test_bluevm_hooks_check_hook_unsafe(hosts, name):
     assert "must be directories, no links" in advice
 
 
-def test_bluevm_hooks_check_hook_package(hosts):
-    # Nothing can be compared with a package that is broken itself
+@pytest.mark.parametrize(
+    ("mode", "label", "wrong"),
+    [
+        (0o755, "fail", None),
+        (0o755, "mislabel", (WARNING, "%s does not have the SELinux label" % HOOK)),
+        (0o777, "fail", (ERROR, "Not only root can change %s, and" % HOOK)),
+        (0o644, "fail", (ERROR, "libvirt does not run the hook of blueVM, because")),
+    ],
+)
+def test_bluevm_hooks_check_hook_package(hosts, mode, label, wrong):
+    # Nothing can be compared with a package that is broken itself, but what
+    # is wrong with the installed hook alone is no smaller problem then
     def prepare(build):
-        _installed(build)
+        build.write(HOOK, OLD_HOOK, mode)
         build.write(SOURCE, b"")
 
-    [(status, text, advice, action, _note)] = _hook_results(hosts(prepare))
+    env = hosts(prepare)
+    getattr(fakes.FakeRestorecon, label)(env, HOOK)
+    *installed, (status, text, advice, action, _note) = _hook_results(env)
     assert (status, advice, action) == (WARNING, "Install blueVM again.", None)
     assert text.startswith("The hook of this blueVM cannot be used: ")
+    assert len(installed) == (wrong is not None)
+    for status, text, advice, action, _note in installed:
+        # No button for install-hooks, which refuses until then
+        assert (status, action) == (wrong[0], None)
+        assert advice == "Install blueVM again. " + INSTALL_ADVICE
+        assert text.startswith(wrong[1])
+        lines = hooks.check_hook(env, None)[0].detail.splitlines()[1:]
+        assert lines == ["Installed: format 1, sha256 " + hashlib.sha256(OLD_HOOK).hexdigest()]
 
 
 def test_bluevm_hooks_check_hook_unprivileged(hosts):
@@ -1965,7 +2125,9 @@ def test_bluevm_hooks_check_hook_strays(hosts):
     assert result.advice == (
         "Run 'sudo bluevm-host remove-hooks', then 'sudo bluevm-host install-hooks'."
     )
-    # A file without the x bit is only litter
+    # Any x bit will do for libvirt; a file without one is only litter
+    for mode in (0o610, 0o601):
+        assert _hook_results(hosts(_files(STRAY, mode=mode)))[0][0] == ERROR
     assert _hook_results(hosts(_files(STRAY, mode=0o644)))[0][0] == OK
 
 
@@ -1999,6 +2161,14 @@ def test_bluevm_hooks_check_hook_others(hosts):
     _applied(env, *REMOVE)
     _applied(env, *INSTALL)
     assert {path: _read(env, path) for path in paths} == before
+
+
+def test_bluevm_hooks_check_hook_unreadable(hosts, monkeypatch):
+    # Nobody may be told to delete a file as a copy that nobody could read
+    env = hosts(_files(LEFTOVERS[0]))
+    _fail_read(monkeypatch, env, LEFTOVERS[0])
+    assert hooks.hook_state(env).copies == []
+    assert [status for status, *_rest in _hook_results(env)] == [OK, INFO]
 
 
 def test_bluevm_hooks_check_hook_copies(hosts):
@@ -2175,11 +2345,31 @@ def test_bluevm_hooks_check_selinux_permissive(hosts):
         assert result.detail.splitlines() == [REFUSES_TEXT, DENIED_TEXT]
 
 
-def test_bluevm_hooks_check_selinux_unsafe(hosts):
-    # Directories that nobody can trust tell nothing about the hook
-    env = hosts(UNSAFE["link-hooks"], **SILENT)
+def _selinux_result(env):
     result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
-    assert result.detail.splitlines() == [SILENT_TEXT, WAY_OUT_TEXT]
+    return result.status, result.detail.splitlines(), result.advice
+
+
+@pytest.mark.parametrize("name", UNSAFE)
+def test_bluevm_hooks_check_selinux_unsafe(hosts, name):
+    # libvirt runs what it finds, also in directories that bluevm-host does
+    # not trust, and root can always see that
+    missing = name == "file"
+    found = _selinux_result(hosts(UNSAFE[name], **DENIED))
+    if missing:
+        assert found == (WARNING, [REFUSES_TEXT, DENIED_TEXT], None)
+    else:
+        assert found == (ERROR, [BLOCKED_TEXT, DENIED_TEXT], REMOVE_ADVICE)
+    found = _selinux_result(hosts(UNSAFE[name], **SILENT))
+    assert found == (INFO, [SILENT_TEXT] + ([] if missing else [WAY_OUT_TEXT]), None)
+
+
+@pytest.mark.parametrize("name", FOREIGN_FILES)
+def test_bluevm_hooks_check_selinux_not_run(hosts, name):
+    # A file that libvirt does not run makes no VM start fail
+    found = _selinux_result(hosts(FOREIGN_FILES[name][0], **DENIED))
+    assert (found[0] == WARNING) == (name in NOT_RUN)
+    assert found[1] == [REFUSES_TEXT if name in NOT_RUN else BLOCKED_TEXT, DENIED_TEXT]
 
 
 ################
@@ -2188,8 +2378,9 @@ def test_bluevm_hooks_check_selinux_unsafe(hosts):
 
 MARKER = "<metadata><bluevm:vm xmlns:bluevm='%s' version='1'/></metadata>" % BLUEVM_XMLNS
 KEYBOARD_KEYS = "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe"
-# A second NVMe drive, which the host does not use
+# A second NVMe drive and network card, which the host does not use
 SPARE_NVME = "0000:06:00.0"
+OTHER_NIC = "0000:08:00.0"
 
 PASSES = "Passes the hook's guard"
 TAKE_OUT = "Take the device out of the VM: 'sudo virsh edit win11'"
@@ -2200,15 +2391,19 @@ def _connect(name="testdriver/empty.xml"):
     return libvirt.open("test://" + os.path.join(utils.DATADIR, name))
 
 
-def _define(conn, *devices, name="win11", metadata=MARKER, extra=""):
+def _domain_xml(*devices, name="win11", metadata=MARKER, extra=""):
+    return (
+        "<domain type='test'><name>%s</name>%s<memory unit='GiB'>8</memory>%s<os><type>hvm</type>"
+        "</os><devices>%s</devices></domain>" % (name, metadata, extra, "".join(devices))
+    )
+
+
+def _define(conn, *devices, name="win11", **kwargs):
     """Define the VM ``name``, in place of an earlier one of this name"""
     for dom in conn.listAllDomains():
         if dom.name() == name:
             dom.undefine()
-    conn.defineXML(
-        "<domain type='test'><name>%s</name>%s<memory unit='GiB'>8</memory>%s<os><type>hvm</type>"
-        "</os><devices>%s</devices></domain>" % (name, metadata, extra, "".join(devices))
-    )
+    conn.defineXML(_domain_xml(*devices, name=name, **kwargs))
 
 
 def _pci_address(bdf):
@@ -2341,9 +2536,14 @@ SLOT_ADVICE = (
     "nodedev-detach') while the host runs; that is the runtime detach blueVM avoids. Follow the "
     "advice above and restart."
 )
+MAKER_ADVICE = (
+    "blueVM binds only NVIDIA cards to vfio-pci at boot. Take this card out of the VM: '%(edit)s'. "
+    "Do not detach it by hand ('virsh nodedev-detach') while the host runs; that is the runtime "
+    "detach blueVM avoids."
+)
 OTHER_ADVICE = (
-    "Set managed='yes' on this device, so that libvirt takes it from its host driver when the VM "
-    "starts, or take it out of the VM: 'sudo virsh edit win11'"
+    "Set managed='yes' on this device, so that libvirt binds it to vfio-pci when the VM starts, or "
+    "take it out of the VM: 'sudo virsh edit win11'"
 )
 
 
@@ -2368,11 +2568,65 @@ def test_bluevm_hooks_check_guard_unbound(hosts):
         [REFUSES % (RTX, "none"), REFUSES % (RTX_AUDIO, "none")],
         [SLOT_ADVICE],
     )
-    # Anything else than a graphics card: libvirt may take it when it starts
-    for device in (_pci(NIC), _interface(NIC)):
-        found = _check_guard(hosts, None, device)
-        assert found == (ERROR, [REFUSES % (NIC, "r8169")], [OTHER_ADVICE])
-        assert _check_guard(hosts, None, device.replace("'no'", "'yes'")) == (OK, [PASSES], [])
+
+
+@pytest.mark.parametrize("driver", ["r8169", "pci-stub", None])
+def test_bluevm_hooks_check_guard_unbound_others(hosts, driver):
+    # Anything else than a graphics card. With managed='yes' libvirt takes it
+    # from any driver, but the wizard starts no VM that takes a device from a
+    # host driver, so the advice is that only where the wizard agrees.
+    def prepare(build):
+        build.pci(OTHER_NIC, 0xFFFE, 0x0008, 0x020000, driver=driver, group=21)
+
+    advice = TAKE_OUT if driver == "r8169" else OTHER_ADVICE
+    for device in (_pci(OTHER_NIC), _interface(OTHER_NIC)):
+        found = _check_guard(hosts, prepare, device)
+        assert found == (ERROR, [REFUSES % (OTHER_NIC, driver or "none")], [advice])
+        assert _check_guard(hosts, prepare, device.replace("'no'", "'yes'")) == (OK, [PASSES], [])
+    address = PCIAddress.from_string(OTHER_NIC)
+    classify = getattr(provisioning, "_classify_function")
+    item = classify(address, True, 0x020000, driver or "", set(), ())
+    assert (item.status == OK) == (advice == OTHER_ADVICE)
+
+
+def test_bluevm_hooks_check_guard_cpu_slot(hosts):
+    # The USB controllers of a CPU with graphics can be functions in the slot
+    # of the host's display. They are no part of a graphics card of the VM:
+    # nothing binds them to vfio-pci at boot [F: 9.11], only libvirt can.
+    controller = IGPU.replace(".0", ".3")
+
+    def prepare(build):
+        _on_vfio(build)
+        build.pci(controller, 0x1022, 0x15B6, 0x0C0330, driver="xhci_hcd", group=28)
+
+    card = (_pci(RTX), _pci(RTX_AUDIO))
+    assert _check_guard(hosts, prepare, *card, _pci(controller, "yes")) == (OK, [PASSES], [])
+    found = _check_guard(hosts, prepare, *card, _pci(controller))
+    assert found == (ERROR, [REFUSES % (controller, "xhci_hcd")], [TAKE_OUT])
+    # Nor is the sound of a card whose display function the VM does not take
+    found = _check_guard(hosts, _on_host, _pci(RTX_AUDIO))
+    assert found == (ERROR, [REFUSES % (RTX_AUDIO, "snd_hda_intel")], [TAKE_OUT])
+
+
+@pytest.mark.parametrize("driver", ["vfio-pci", "pci-stub", None])
+def test_bluevm_hooks_check_guard_other_maker(hosts, driver):
+    # Only NVIDIA cards have a gpu-binding result, and setup-vfio binds no
+    # other. With managed='yes' libvirt could take such a card from the
+    # desktop as well, so that is no way out either.
+    card, sound = "0000:0c:00.0", "0000:0c:00.1"
+
+    def prepare(build):
+        build.pci(card, 0x1002, 0x73BF, 0x030000, driver=driver, group=21)
+        build.pci(sound, 0x1002, 0xAB28, 0x040300, driver=driver, group=21)
+
+    found = _check_guard(hosts, prepare, _pci(card), _pci(sound))
+    if driver == "vfio-pci":
+        assert found == (OK, [PASSES], [])
+    else:
+        lines = [REFUSES % (bdf, driver or "none") for bdf in (card, sound)]
+        assert found == (ERROR, lines, [MAKER_ADVICE % {"edit": "sudo virsh edit win11"}])
+    found = _check_guard(hosts, prepare, _pci(card, "yes"), _pci(sound, "yes"))
+    assert found == (WARNING, [_managed_text(card, sound)], [MANAGED_ADVICE])
 
 
 def test_bluevm_hooks_check_guard_vfio_variant(hosts):
@@ -2385,9 +2639,10 @@ def test_bluevm_hooks_check_guard_vfio_variant(hosts):
 
 
 def test_bluevm_hooks_check_guard_missing(hosts):
-    status, lines, advice = _check_guard(hosts, None, _pci("0000:09:00.0", "yes"))
+    # The addresses can change when a card is added, also those of the disks
     text = "libvirt cannot start win11: the PCI device 0000:09:00.0 is not there"
-    assert (status, lines, advice) == (ERROR, [text], [])
+    for device in (_pci("0000:09:00.0", "yes"), _nvme("0000:09:00.0")):
+        assert _check_guard(hosts, None, device) == (ERROR, [text], [])
 
 
 def test_bluevm_hooks_check_guard_in_use(hosts):
@@ -2442,6 +2697,25 @@ def test_bluevm_hooks_check_guard_managed(hosts):
     assert lines[1] == _managed_text(RTX, RTX_AUDIO)
 
 
+def test_bluevm_hooks_check_guard_usb_c(hosts):
+    # The USB controller of a card with a USB-C port. Its driver is built
+    # into Fedora's kernel, so only libvirt can bind it to vfio-pci [F: 9.11]:
+    # nobody may be told to set managed='no' for it.
+    port = RTX.replace(".0", ".2")
+
+    def prepare(build):
+        _on_vfio(build)
+        build.pci(port, 0x10DE, 0x1AD8, 0x0C0330, driver="xhci_hcd", group=14)
+
+    found = _check_guard(hosts, prepare, _pci(RTX), _pci(RTX_AUDIO), _pci(port, "yes"))
+    assert found == (OK, [PASSES], [])
+    found = _check_guard(hosts, prepare, _pci(RTX, "yes"), _pci(RTX_AUDIO), _pci(port, "yes"))
+    assert found == (WARNING, [_managed_text(RTX)], [MANAGED_ADVICE])
+    # With managed='no' the gpu-binding result tells about the whole card
+    found = _check_guard(hosts, prepare, _pci(RTX), _pci(RTX_AUDIO), _pci(port))
+    assert found == (ERROR, [REFUSES % (port, "xhci_hcd")], [SLOT_ADVICE])
+
+
 def test_bluevm_hooks_check_guard_two_cards(hosts):
     # One line for each card
     def prepare(build):
@@ -2479,6 +2753,60 @@ def test_bluevm_hooks_check_guard_names(hosts):
     ]
     # Without libvirt there is nothing to say; "check" tells that itself
     assert hooks.check_domain_guard(env, None) == []
+
+
+def test_bluevm_hooks_check_guard_next_start(hosts):
+    # What counts is the next start: the saved XML of a VM that runs now, and
+    # no VM that is gone once it stops
+    conn = _connect()
+    _define(conn)
+    [dom] = conn.listAllDomains()
+    dom.create()
+    conn.defineXML(dom.XMLDesc().replace("</devices>", _pci(NVME, "yes") + "</devices>"))
+    assert "<hostdev" not in dom.XMLDesc()
+    conn.createXML(_domain_xml(name="gone"))
+    status, _lines, advice = _guard_result(hosts.reference(fresh=False), conn)
+    assert (status, advice) == (ERROR, [TAKE_OUT])
+
+
+@pytest.mark.parametrize("disk", [("file", "file='%s'>"), ("block", "dev='%s'>")])
+def test_bluevm_hooks_check_guard_root_only(hosts, disk):
+    # An image below a directory of root may be a link to a disk of the host,
+    # so an ordinary user gets no OK for it, but no error either
+    path = "/etc/libvirt/images/win11.img"
+
+    def prepare(build):
+        build.symlink(path, "/dev/nvme0n1p4")
+
+    conn = _connect()
+    _define(conn, _disk(disk[0], disk[1] % path))
+    env = hosts.reference(prepare, fresh=False)
+    status, lines, advice = _guard_result(env, conn)
+    assert (status, len(lines), advice) == (ERROR, 1, [TAKE_OUT])
+    assert "/boot/efi" in lines[0]
+    env = hosts.reference(prepare, fresh=False, euid=1000)
+    assert _guard_result(env, conn) == (INFO, ["Needs root to check: %s." % path], [])
+    # The rest of the VM is still checked
+    _define(conn, _disk(disk[0], disk[1] % path), _pci(NVME, "yes"))
+    status, lines, advice = _guard_result(env, conn)
+    assert (status, len(lines), advice) == (ERROR, 2, [TAKE_OUT])
+
+
+def test_bluevm_hooks_check_guard_not_even_root(hosts, monkeypatch):
+    # A network share can keep root out as well. Then the hook, which is root
+    # too, does not find the image either.
+    conn = _connect()
+    _define(conn, _disk("file", "file='/mnt/share/win11.img'>"))
+    env = hosts.reference(fresh=False)
+    resolve = env.hostfs.resolve
+
+    def denied(path, *args, **kwargs):
+        if path.startswith("/mnt/"):
+            raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(env.hostfs, "resolve", denied)
+    assert _guard_result(env, conn) == (OK, [PASSES], [])
 
 
 def test_bluevm_hooks_check_guard_vm_gone(hosts):
@@ -2527,14 +2855,20 @@ def test_bluevm_hooks_check_guard_volumes(hosts, volumes):
 
 
 def test_bluevm_hooks_check_guard_volume_link(hosts, volumes):
-    # A link in a directory pool that leads to the disk of the host
+    # A link in a directory pool that leads to the disk of the host, through
+    # a directory of root: only root can tell
+    link, target = "/var/lib/libvirt/images/link.raw", "/etc/libvirt/images/win11.img"
+
     def prepare(build):
-        build.symlink("/var/lib/libvirt/images/link.raw", "/dev/nvme0n1p4")
+        build.symlink(link, target)
+        build.symlink(target, "/dev/nvme0n1p4")
 
     _define(volumes, _volume("images", "link.raw"))
     status, lines, _advice = _guard_result(hosts.reference(prepare, fresh=False), volumes)
     assert status == ERROR
     assert "link.raw" in lines[0]
+    env = hosts.reference(prepare, fresh=False, euid=1000)
+    assert _guard_result(env, volumes) == (INFO, ["Needs root to check: %s." % link], [])
 
 
 def test_bluevm_hooks_check_guard_volume_unknown(hosts, volumes):
@@ -2601,6 +2935,27 @@ def test_bluevm_hooks_check_guard_late_list(hosts):
     assert (late.check_id, late.status, late.detail, late.advice) == LIBVIRT_LATE
 
 
+def check_connection(_env, conn):
+    """A provider that comes after domain-guard and says whether it could ask libvirt"""
+    return [CheckResult("connection", INFO, "Connection", "none" if conn is None else "open")]
+
+
+def test_bluevm_hooks_check_guard_late_run(hosts, monkeypatch):
+    # After a timeout no other check of this run asks libvirt (section 2):
+    # it would wait another minute for the same error
+    providers = [("virtinst.bluevm.hooks", "check_domain_guard"), (__name__, "check_connection")]
+    monkeypatch.setattr(hostcli, "CHECK_PROVIDERS", providers)
+    conn = _connect()
+    _define(conn)
+    for late, wanted in (
+        (0, [("domain-guard:win11", PASSES), ("connection", "open")]),
+        (1, [("libvirt", LIBVIRT_LATE[2]), ("connection", "none")]),
+    ):
+        env = hosts.reference(fresh=False, call_with_deadline=_Late(late))
+        results = hostcli.run_providers(env, conn)
+        assert [(result.check_id, result.detail) for result in results] == wanted
+
+
 def test_bluevm_hooks_check_command(hosts):
     # All four checks in the command itself, in the order of the design
     conn = _connect()
@@ -2655,7 +3010,7 @@ def test_bluevm_hooks_texts():
     assert len(texts) > 80
     for word in ("setsebool", "setenforce", "semanage", "audit2allow", "amd_iommu", "Secure Boot"):
         assert not [text for text in texts if word in text]
-    assert [text for text in texts if "detach" in text] == [SLOT_ADVICE]
+    assert [text for text in texts if "detach" in text] == [SLOT_ADVICE, MAKER_ADVICE]
     permissive = [text for text in texts if "permissive" in text]
     assert sorted(text.partition("because ")[2].partition(".")[0] for text in permissive) == [
         "SELinux is permissive now",
