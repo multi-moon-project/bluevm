@@ -78,7 +78,7 @@ _STATUS_ORDER = (
 # The labels of a page that can show one of its problems already
 _LIVE_LABELS = {
     wizard.PAGE_RESOURCES: ("mem-warnings", "cpu-warnings"),
-    wizard.PAGE_MEDIA: ("disk-erase-note",),
+    wizard.PAGE_MEDIA: ("disk-warnings", "disk-erase-note"),
     wizard.PAGE_GPU: ("gpu-readiness",),
 }
 
@@ -205,12 +205,10 @@ def _build_gpu_row(gpu, group):
     box.pack_start(button, False, False, 0)
     box.pack_start(functions, False, False, 0)
 
+    # GtkListBox moves the focus to its rows: one that cannot take it loses it
     row = Gtk.ListBoxRow()
     row.set_name("gpu:%s" % str(gpu.address))
-    row.set_activatable(False)
     row.set_selectable(False)
-    # Tab goes to the button in the row
-    row.set_can_focus(False)
     accessible = row.get_accessible()
     accessible.set_name(_gpu_text(gpu))
     accessible.set_description("\n".join(lines))
@@ -253,12 +251,18 @@ class vmmBlueVMConfirm(vmmErrorDialog):
         if conf.checkbox:
             check = Gtk.CheckButton.new_with_label(conf.checkbox)
             box.pack_start(check, False, False, 0)
+            box.connect("map", self._focus_cancel_cb)
         box.show_all()
 
         response = self._simple_dialog(
             Gtk.MessageType.WARNING, Gtk.ButtonsType.OK_CANCEL, conf.text, None, None, widget=box
         )
         return [response, check is not None and check.get_active()]
+
+    @staticmethod
+    def _focus_cancel_cb(box):
+        # GTK would give the checkbox the first focus, and Enter would tick it
+        box.get_toplevel().get_widget_for_response(Gtk.ResponseType.CANCEL).grab_focus()
 
 
 class vmmBlueVMWizard(vmmGObjectUI):
@@ -344,8 +348,10 @@ class vmmBlueVMWizard(vmmGObjectUI):
                 "on_bluevm_wizard_disk_size_changed": self._media_changed_cb,
                 "on_bluevm_wizard_disk_path_changed": self._disk_path_changed_cb,
                 "on_bluevm_wizard_disk_browse_clicked": self._browse_disk_cb,
+                "on_bluevm_wizard_gpu_activated": self._gpu_activated_cb,
                 "on_bluevm_wizard_display_changed": self._gpu_changed_cb,
                 "on_bluevm_wizard_fix_access_clicked": self._fix_access_clicked_cb,
+                "on_bluevm_wizard_scroll": self._scroll_cb,
             }
         )
         self.conn.connect("state-changed", self._conn_state_changed_cb)
@@ -665,8 +671,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         """
         Show new HostFacts. The host page gives the suggested VM ``name``:
         then the choices that the user did not change follow the new
-        suggestions. Later every choice stays as it is, and a storage pool
-        that is gone leaves none chosen.
+        suggestions. Later every choice stays as it is, and a storage pool or
+        a GPU that is gone leaves none chosen.
         """
         choices = self._read_choices() if self._suggested is not None else None
         self._facts = facts
@@ -766,6 +772,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self.widget("disk-growth-ack").set_active(choices.disk_growth_ack)
         self.widget("disk-shared-ack").set_active(choices.disk_shared_ack)
 
+        # Stands for no GPU: the user never sees this button
+        self.widget("gpu-none").set_active(True)
         for gpu, button in self._gpu_buttons:
             if gpu.address == choices.gpu_address:
                 button.set_active(True)
@@ -859,13 +867,21 @@ class vmmBlueVMWizard(vmmGObjectUI):
             return _(
                 "Choose Custom and at most %(max)d GiB of memory, then click Forward again."
             ) % {"max": max_gib}
-        if problem.field == "cpu_strategy" and self._facts.topology is None:
+        if (problem.field == "cpu_strategy" and self._facts.topology is None) or (
+            problem.field == "gpu_address" and not self._facts.ready_gpus
+        ):
+            # This page has nothing to choose
             return _("Go back to the first page and click Check Again.")
         return _page_hint(self._page())
 
     def _back_clicked_cb(self, src_ignore):
         self._stop_worker()
         self._set_page(wizard.PAGES[wizard.PAGES.index(self._page()) - 1])
+
+    def _scroll_cb(self, src, event_ignore):
+        """The wheel scrolls the page, also over a field: it never changes a choice"""
+        src.stop_emission_by_name("scroll-event")
+        return False
 
     #################
     # Resource page #
@@ -907,15 +923,26 @@ class vmmBlueVMWizard(vmmGObjectUI):
         choices = self._read_choices()
         is_custom = choices.memory_profile == wizard.MEMORY_CUSTOM
         self.widget("mem-custom-gib").set_sensitive(is_custom)
-        for make_plan, make_text, name, warnings in (
-            (wizard.memory_plan, wizard.memory_text, "mem-host-keeps", "mem-warnings"),
-            (wizard.cpu_plan, wizard.cpu_text, "cpu-summary", "cpu-warnings"),
+        # What check_page() adds to the warnings of the plan, in its words
+        unknown = []
+        if self._facts.host_memory_kib is None:
+            unknown.append(
+                _(
+                    "blueVM could not read how much memory the host has, so it cannot check what "
+                    "is left for the host."
+                )
+            )
+        for make_plan, make_text, name, warnings, others in (
+            (wizard.memory_plan, wizard.memory_text, "mem-host-keeps", "mem-warnings", unknown),
+            (wizard.cpu_plan, wizard.cpu_text, "cpu-summary", "cpu-warnings", []),
         ):
             text = ""
             try:
                 plan = make_plan(choices, self._facts)
                 text = make_text(plan)
-                lines = [_status_line(hostcheck.STATUS_WARNING, line) for line in plan.warnings]
+                lines = [
+                    _status_line(hostcheck.STATUS_WARNING, line) for line in plan.warnings + others
+                ]
             except ValueError as e:
                 lines = [_status_line(hostcheck.STATUS_ERROR, str(e))]
             self._set_text(name, text)
@@ -983,6 +1010,49 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._set_text("disk-pool-free", text)
         size = self.widget("disk-size").get_value_as_int()
         self._show_tick("disk-growth-ack", pool is not None and size > wizard.disk_room_gib(pool))
+        warnings = self._disk_warnings(pool, size) if pool else []
+        self._set_text(
+            "disk-warnings",
+            "\n".join(_status_line(hostcheck.STATUS_WARNING, line) for line in warnings),
+        )
+
+    def _disk_warnings(self, pool, gib):
+        """
+        What check_page() warns about for a new disk of ``gib`` GiB in
+        ``pool``, in its words. That check asks libvirt, so it runs only on
+        Forward, and a warning does not keep the user on the page.
+        """
+        warnings = []
+        if self.widget("disk-growth-ack").get_active():
+            warnings.append(
+                _(
+                    "The pool '%(pool)s' has %(free)s free, as libvirt last measured it. A disk "
+                    "of %(size)d GiB can grow until less than %(reserve)d GiB is left for the "
+                    "host, and then the host system and the VM stop working properly."
+                )
+                % {
+                    "pool": pool.name,
+                    "free": wizard.format_size(pool.available),
+                    "size": gib,
+                    "reserve": wizard.HOST_DISK_RESERVE_GIB,
+                }
+            )
+        if gib < wizard.MIN_DISK_GIB:
+            warnings.append(
+                _(
+                    "Windows 11 needs a disk of at least %(min)d GiB. Windows Setup may refuse a "
+                    "disk of %(size)d GiB."
+                )
+                % {"min": wizard.MIN_DISK_GIB, "size": gib}
+            )
+        if pool.is_default:
+            warnings.append(
+                _(
+                    "This pool is usually on the same file system as the host system. As Windows "
+                    "fills its disk, the host has less space."
+                )
+            )
+        return warnings
 
     def _show_disk_users(self, texts):
         """The note on the chosen disk image, with ``texts`` about the other VMs that use it"""
@@ -1055,11 +1125,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         for row in gpulist.get_children():
             row.destroy()
         self._gpu_buttons = []
-        first = None
         for gpu in self._facts.ready_gpus:
-            row, button = _build_gpu_row(gpu, first)
-            if first is None:
-                first = button
+            row, button = _build_gpu_row(gpu, self.widget("gpu-none"))
             button.connect("toggled", self._gpu_changed_cb)
             self._gpu_buttons.append((gpu, button))
             gpulist.add(row)
@@ -1075,17 +1142,19 @@ class vmmBlueVMWizard(vmmGObjectUI):
 
     def _update_gpu(self):
         self.widget("display-lg-box").set_sensitive(self.widget("display-lg").get_active())
-        text = ""
-        if self._gpu_buttons:
-            warnings = [
-                _status_line(hostcheck.STATUS_WARNING, problem.message)
-                for problem in self._check_now(wizard.PAGE_GPU)
-                if problem.severity == wizard.SEVERITY_WARNING
-            ]
-            text = "\n".join(warnings) or _(
-                "Every function of this GPU is bound to vfio-pci: the VM can take it."
-            )
-        self._set_text("gpu-readiness", text)
+        lines = [
+            _status_line(_problem_result(problem).status, problem.message)
+            for problem in self._check_now(wizard.PAGE_GPU)
+        ]
+        self._set_text(
+            "gpu-readiness",
+            "\n".join(lines)
+            or _("Every function of this GPU is bound to vfio-pci: the VM can take it."),
+        )
+
+    def _gpu_activated_cb(self, src_ignore, row):
+        """A click on a row, or Space on it, chooses its GPU"""
+        self._gpu_buttons[row.get_index()][1].set_active(True)
 
     def _gpu_changed_cb(self, src_ignore):
         if self._filling:

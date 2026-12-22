@@ -29,6 +29,7 @@ file, without a skip.
 # An empty list is compared with [] on purpose: "not x" also passes for None.
 # pylint: disable=use-implicit-booleaness-not-comparison
 
+import ast
 import dataclasses
 import logging
 import os
@@ -173,11 +174,13 @@ _WIDGETS = {
     "disk-size": Gtk.SpinButton,
     "disk-pool-free": Gtk.Label,
     "disk-growth-ack": Gtk.CheckButton,
+    "disk-warnings": Gtk.Label,
     "disk-path": Gtk.Entry,
     "disk-browse": Gtk.Button,
     "disk-erase-note": Gtk.Label,
     "disk-shared-ack": Gtk.CheckButton,
     "gpu-list": Gtk.ListBox,
+    "gpu-none": Gtk.RadioButton,
     "gpu-not-offered": Gtk.Label,
     "gpu-readiness": Gtk.Label,
     "display-lg": Gtk.RadioButton,
@@ -230,7 +233,8 @@ class _Host:
     facts: {HostFacts field: value} on top of what gather_host_facts() reads
     preview: {CreatePreview field: value} on top of a synthetic preview, or
     None for the real build_preview()
-    closed: {path: [folders that QEMU may not search]}
+    user: the user that QEMU runs as
+    closed: {path: [folders that this user may not search]}
     unfixable: {folder: the error when blueVM opens it}
     """
 
@@ -242,6 +246,7 @@ class _Host:
         self.results = [_result(check_id) for check_id in wizard.CREATE_BLOCKING_CHECKS]
         self.facts = {}
         self.preview = {}
+        self.user = "qemu"
         self.closed = {}
         self.unfixable = {}
         # The (folders, user) that blueVM opened
@@ -282,12 +287,12 @@ class _Host:
             return _REAL["wizard.build_preview"](
                 conn, choices, facts, results, hostfs=self.tree.hostfs
             )
-        access = [AccessProblem(path, "qemu", list(dirs)) for path, dirs in self.closed.items()]
+        access = [AccessProblem(path, self.user, list(dirs)) for path, dirs in self.closed.items()]
         return _preview(choices, **dict({"access_problems": access}, **self.preview))
 
     def _find_access_problems(self, conn, paths, checker):
         def check(_conn, path):
-            return types.SimpleNamespace(user="qemu", fixlist=self.closed.get(path, []))
+            return types.SimpleNamespace(user=self.user, fixlist=self.closed.get(path, []))
 
         assert checker is None, "The real checker"
         return _REAL["wizard.find_access_problems"](conn, paths, checker=check)
@@ -312,10 +317,42 @@ class _Dialogs:
     what happens while a dialog is open.
     """
 
-    def __init__(self):
+    def __init__(self, monkeypatch):
         self.shown = []
         self.answers = []
         self.meanwhile = None
+        # What run() stands in for: the dialog, its Cancel button and the
+        # widget that has the focus. The stand-ins refuse the signal because
+        # they never emit it; run() does.
+        self._dialog = gtkstub.FakeObject(Gtk.MessageDialog)
+        self._cancel = gtkstub.FakeObject(Gtk.Button)
+        self._focus = None
+        monkeypatch.setitem(gtkstub._UNMODELLED_SIGNALS, (Gtk.Box, "map"), False)
+        for cls, name, method in (
+            (Gtk.Widget, "get_toplevel", lambda _widget: self._dialog),
+            (Gtk.Dialog, "get_widget_for_response", self._widget_for_response),
+            (Gtk.Widget, "grab_focus", self._grab_focus),
+        ):
+            monkeypatch.setitem(gtkstub._METHODS, (cls, name), method)
+
+    def _widget_for_response(self, _dialog, response):
+        assert response == Gtk.ResponseType.CANCEL
+        return self._cancel
+
+    def _grab_focus(self, widget):
+        self._focus = widget
+
+    def _enter(self, box, checks):
+        """
+        What Enter does in a dialog with ``box`` that just opened. In GTK 3
+        a dialog shows its widgets and then, unless one has the focus,
+        gives it to the first that takes it and is no label.
+        """
+        self._focus = None
+        gtkstub.emit(box, "map")
+        if self._focus is None:
+            self._focus = (checks + [self._cancel])[0]
+        return "cancel" if self._focus is self._cancel else "tick"
 
     def run(self, dialog, *args, **kwargs):
         """In place of vmmErrorDialog._simple_dialog()"""
@@ -335,6 +372,7 @@ class _Dialogs:
                 label=label,
                 details=label.get_text(),
                 checkbox=_rec(checks[0]).args[0] if checks else None,
+                enter=self._enter(call["widget"], checks),
             )
         )
         if not self.answers:
@@ -362,7 +400,7 @@ class _Session:
         # The uuids for on_created(), and the blueVM windows that were opened
         self.created = []
         self.opened = []
-        self.dialogs = _Dialogs()
+        self.dialogs = _Dialogs(monkeypatch)
         self.engine = gtkstub.FakeEngine(windows=1)
         self.connmanager = gtkstub.FakeConnManager({})
 
@@ -456,6 +494,15 @@ class _Session:
     def choose(self, name, item_id):
         assert self.can_use(name), "The user cannot open %s" % name
         assert self.widget(name).set_active_id(item_id), "%s has no %s" % (name, item_id)
+
+    def activate(self, name, index):
+        """Click on a row of a list, or go to it with the arrow keys and press Space"""
+        listbox = self.widget(name)
+        row = _children(listbox)[index]
+        assert _can_use(row), "The user cannot reach the row"
+        # GTK makes a row that takes the focus and that can be activated
+        assert not {"set_can_focus", "set_activatable"} & set(_rec(row).last)
+        gtkstub.emit(listbox, "row-activated", row)
 
     def press(self, key):
         event = types.SimpleNamespace(keyval=Gdk.keyval_from_name(key))
@@ -749,7 +796,8 @@ def test_bluevm_wizard_ui_mnemonics():
 
     fields = (Gtk.Button, Gtk.Entry, Gtk.ComboBox)
     reached = {target for _page, _letter, target in letters}
-    assert reached == {
+    # Nobody sees gpu-none
+    assert reached | {"gpu-none"} == {
         name
         for name, element in objects.items()
         if issubclass(gtkstub.ui_class(element.get("class")), fields)
@@ -765,6 +813,81 @@ def test_bluevm_wizard_ui_mnemonics():
             if letter_page in (page, None) and target not in hidden
         ]
         assert sorted(used) == sorted(set(used)), page
+
+
+def _ui_labels(filename, *classes):
+    """The labels in a .ui file as the user reads them, only of ``classes`` if there are any"""
+    root = ET.parse(os.path.join(gtkstub.UIDIR, filename)).getroot()
+    return {
+        _ui_text(element, "label").replace("_", "").rstrip(".:")
+        for element in root.iter("object")
+        if _ui_text(element, "label")
+        and (not classes or gtkstub.ui_class(element.get("class")) in classes)
+    }
+
+
+def _source_texts(module):
+    """The texts for the user in the source of ``module``: what _() and ngettext() get"""
+    with open(module.__file__, encoding="utf-8") as source:
+        tree = ast.parse(source.read())
+    return [
+        arg.value
+        for call in ast.walk(tree)
+        if isinstance(call, ast.Call) and getattr(call.func, "id", None) in ("_", "ngettext")
+        for arg in call.args
+        if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+    ]
+
+
+def test_bluevm_wizard_ui_named_widgets():
+    """
+    What a message tells the user to click, tick, choose or open has that
+    name in the wizard, in the error dialog and in the main window
+    """
+    texts = _source_texts(uiwizard) + _source_texts(wizard)
+    texts = "\n".join(texts + sorted(_ui_labels("bluevm-wizard.ui")))
+    words = r"[A-Z]\w+(?: [A-Z]\w+)*"
+
+    clicked = set(re.findall(r"[Cc]lick (%s)" % words, texts))
+    assert clicked >= {"Check Again", "Create", "Fix Permissions", "Forward", "Try Again"}
+    assert clicked <= _ui_labels("bluevm-wizard.ui", Gtk.Button)
+    ticked = set(re.findall(r"[Tt]ick '(.+?)'(?=[ .])", texts))
+    assert len(ticked) >= 2
+    assert ticked <= _ui_labels("bluevm-wizard.ui", Gtk.CheckButton)
+    assert "Choose Custom and at most" in texts
+    assert "Custom" in _ui_labels("bluevm-wizard.ui", Gtk.RadioButton)
+    assert "Open Details for the reason." in texts
+    assert "Details" in _source_texts(vmmerror)
+
+    paths = set(re.findall(r"choose (%s(?: > %s)+)" % (words, words), texts))
+    assert paths >= {"File > Add Connection", "Edit > Connection Details > Storage"}
+    menus = _ui_labels("manager.ui") | _ui_labels("host.ui")
+    assert {name for menu_path in paths for name in menu_path.split(" > ")} <= menus
+
+
+def test_bluevm_wizard_ui_wheel(make, monkeypatch):
+    """
+    The mouse wheel over a field changes no choice: the field leaves the
+    event to the page, which scrolls
+    """
+    ui = make()
+    stopped = []
+    monkeypatch.setitem(
+        gtkstub._METHODS,
+        (Gtk.Widget, "stop_emission_by_name"),
+        lambda widget, signal: stopped.append((_rec(widget).ui_id, signal)),
+    )
+    # GTK changes the value of these when they get the event
+    fields = [
+        name
+        for name, element in _ui_objects().items()
+        if issubclass(gtkstub.ui_class(element.get("class")), (Gtk.ComboBox, Gtk.SpinButton))
+    ]
+    assert len(fields) == 6
+    for name in fields:
+        handled = gtkstub.emit(ui.widget(name), "scroll-event", None)
+        assert not handled, name
+    assert stopped == [(name, "scroll-event") for name in fields]
 
 
 def test_bluevm_wizard_ui_notes(make):
@@ -1531,6 +1654,8 @@ def test_bluevm_wizard_ui_cancel_before_the_facts(make):
     [
         (APU, {}),
         (RYZEN, {}),
+        # The recommended CPU split is not the first of the list
+        ("amd-8c16t-zen2-apu.xml", {}),
         (APU, {"pools": []}),
         (APU, {"pools": [_pool("small", 5), _pool("other", 500)]}),
         (APU, {"gpus": []}),
@@ -1604,6 +1729,8 @@ def test_bluevm_wizard_ui_choices_round_trip(make):
     assert same == ["volume_name"]
     ui.win._set_choices(changed)
     assert ui.choices() == changed
+    ui.win._set_choices(dataclasses.replace(changed, gpu_address=None))
+    assert ui.choices().gpu_address is None
     ui.win._set_choices(ui.win._suggested)
     assert ui.choices() == ui.win._suggested
 
@@ -1748,10 +1875,13 @@ def test_bluevm_wizard_ui_unknown_memory(make):
     ui.click("mem-custom")
     assert ui.widget("mem-custom-gib").get_range() == (4, 256)
     assert "The host keeps" not in ui.text("mem-host-keeps")
+    (warning,) = _messages(ui.problems(), SEVERITY_WARNING)
+    assert "blueVM could not read how much memory the host has" in warning
+    assert ui.text("mem-warnings") == "Warning: " + warning
     ui.forward()
+    assert ui.page == PAGE_MEDIA
     ui.click("wizard-back")
-    ((name, _description),) = ui.rows("resources-problems")
-    assert name.startswith("Warning: blueVM could not read how much memory the host has")
+    assert ui.rows("resources-problems") == []
 
 
 def test_bluevm_wizard_ui_cpu(make):
@@ -2019,7 +2149,45 @@ def test_bluevm_wizard_ui_growth_tick(make):
     assert (checked.pool_name, checked.disk_growth_ack) == ("small", True)
     ui.click("wizard-back")
     assert ui.choices().disk_growth_ack
-    assert "until less than 20 GiB is left for the host" in str(ui.rows("media-problems"))
+
+
+@pytest.mark.parametrize(
+    ("pool", "gib", "texts"),
+    [
+        ("default", 80, ["This pool is usually on the same file system as the host system."]),
+        ("default", 50, ["Windows 11 needs a disk of at least 64 GiB.", "This pool is usually"]),
+        ("default", 90, ["until less than 20 GiB is left for the host", "This pool is usually"]),
+        ("small", 40, ["until less than 20 GiB is left for the host", "Windows Setup may refuse"]),
+        ("isos", 64, []),
+    ],
+)
+def test_bluevm_wizard_ui_disk_warnings(make, pool, gib, texts):
+    """
+    A warning does not keep the user on the page. So the page shows what
+    the model warns about for a new disk before Forward, and not twice
+    after Back.
+    """
+    ui = make().goto(PAGE_MEDIA)
+    ui.write("iso-windows", WINDOWS_ISO)
+    ui.write("iso-virtio", VIRTIO_WIN_ISO)
+    ui.choose("disk-pool", ui.win._facts.pool(pool).uuid)
+    ui.turn("disk-size", gib)
+    if ui.sees("disk-growth-ack"):
+        ui.click("disk-growth-ack")
+    warnings = _messages(ui.problems(), SEVERITY_WARNING)
+    assert len(warnings) == len(texts)
+    for part, warning in zip(texts, warnings, strict=True):
+        assert part in warning
+    shown = "\n".join("Warning: " + warning for warning in warnings) or None
+    assert ui.text("disk-warnings") == shown
+    ui.forward()
+    assert ui.page == PAGE_GPU
+    ui.click("wizard-back")
+    assert ui.text("disk-warnings") == shown
+    assert ui.rows("media-problems") == []
+    # They are about a new disk only
+    ui.click("disk-existing")
+    assert not ui.sees("disk-warnings")
 
 
 def test_bluevm_wizard_ui_existing_disk(make):
@@ -2160,15 +2328,18 @@ def test_bluevm_wizard_ui_gpus(make):
     assert _rec(button).args[1] == title
     assert _state(button, "active")
     assert functions.get_text() == "\n".join(lines)
-    assert _last(row, "set_can_focus") == (False,)
     assert ui.text("gpu-not-offered") == (
         "Not offered: %s at 0000:04:00.0. %s" % (other.name, other.not_ready_reason)
     )
     assert ui.choices().gpu_address == GPU
 
 
-def test_bluevm_wizard_ui_gpu_choice(make):
-    """The user chooses one of several GPUs, and the page tells what that one needs"""
+@pytest.mark.parametrize("on_row", [False, True])
+def test_bluevm_wizard_ui_gpu_choice(make, on_row):
+    """
+    The user chooses one of several GPUs, with its button or anywhere on its
+    row, and the page tells what that one needs
+    """
     ui = make()
     second = _gpu((GPU_2, GPU_2_AUDIO), "vfio-pci", name="Second <GPU>")
     third = _gpu((GPU, GPU_AUDIO), None)
@@ -2185,7 +2356,13 @@ def test_bluevm_wizard_ui_gpu_choice(make):
     assert _rec(button).args[1] == "Second <GPU> at 0000:04:00.0"
     assert ui.choices().gpu_address == GPU
     assert ui.text("gpu-readiness").startswith("Warning: ")
-    button.clicked()
+    if on_row:
+        ui.activate("gpu-list", 1)
+        # The row of the chosen GPU does not take the choice back
+        ui.activate("gpu-list", 1)
+    else:
+        button.clicked()
+    assert _state(button, "active")
     assert not _state(first_button, "active")
     assert ui.choices().gpu_address == GPU_2
     assert ui.text("gpu-readiness") == GPU_READY
@@ -2216,27 +2393,82 @@ def test_bluevm_wizard_ui_gpu_readiness(make):
     assert not ui.choices().looking_glass
 
 
+@pytest.mark.parametrize(
+    ("others", "is_back", "hint"),
+    [
+        ([_gpu(name="First")], False, GPU_HINT),
+        # Nothing to choose on this page
+        ([], True, "Go back to the first page and click Check Again."),
+    ],
+)
+def test_bluevm_wizard_ui_gpu_gone(make, others, is_back, hint):
+    """
+    The chosen GPU is not ready any more when the summary is made. The
+    window does not choose another one, also not after Check Again: the
+    user does, and Create works again.
+    """
+    ui = make()
+    ui.host.preview = None
+    chosen = _gpu((GPU_2, GPU_2_AUDIO), name="Second")
+    ui.host.facts["gpus"] = others + [chosen]
+    ui.goto(PAGE_GPU)
+    ui.activate("gpu-list", len(others))
+    assert ui.choices().gpu_address == GPU_2
+    gone = _gpu((GPU_2, GPU_2_AUDIO), reason="It is gone.", name="Second")
+    ui.host.facts["gpus"] = others + [gone]
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    assert not ui.can_use("wizard-create")
+    message = "Second at 0000:04:00.0 is not ready for passthrough: It is gone."
+    assert message in str(ui.rows("summary-problems"))
+
+    ui.click("wizard-back")
+    assert ui.choices().gpu_address is None
+    assert not ui.sees("gpu-none")
+    assert ui.text("gpu-not-offered") == "Not offered: Second at 0000:04:00.0. It is gone."
+    message = "Choose the NVIDIA GPU for the VM."
+    assert ui.text("gpu-readiness") == "Error: " + message
+    ui.forward()
+    assert ui.page == PAGE_GPU
+    assert ui.errors() == [("val_err", message, hint, "Input Error")]
+    assert len(ui.rows("gpu-list")) == len(others)
+
+    if is_back:
+        ui.host.facts["gpus"] = [chosen]
+    while ui.page != PAGE_HOST:
+        ui.click("wizard-back")
+    ui.click("host-recheck")
+    ui.work()
+    ui.goto(PAGE_GPU)
+    assert ui.choices().gpu_address is None
+    ui.activate("gpu-list", 0)
+    assert ui.choices().gpu_address == (others or [chosen])[0].address
+    assert ui.text("gpu-readiness") == GPU_READY
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    assert ui.can_use("wizard-create")
+
+
 def test_bluevm_wizard_ui_gpu_error(make):
     """
     An error of the GPU page keeps the user there, without a thread, and
-    shows until the next change
+    shows until the next change, which checks the page again
     """
     ui = make().goto(PAGE_GPU)
-    ui.recorders["wizard.check_page"].func = lambda *_args: [
-        _error(PAGE_GPU, "gpu_address", "The GPU is gone.")
-    ]
-    ui.click("wizard-forward")
-    assert ui.win._threads == []
-    assert ui.errors() == [("val_err", "The GPU is gone.", GPU_HINT, "Input Error")]
-    assert ui.page == PAGE_GPU
-    for change, *args in (
-        (ui.choose, "lg-resolution", "2560x1440"),
-        (ui.click, "display-direct"),
+    for message, change, *args in (
+        ("The GPU is gone.", ui.choose, "lg-resolution", "2560x1440"),
+        ("It is gone again.", ui.click, "display-direct"),
     ):
+        found = [_error(PAGE_GPU, "gpu_address", message)]
+        ui.recorders["wizard.check_page"].func = lambda *_args, found=found: found
         ui.click("wizard-forward")
-        assert ui.rows("gpu-problems") == [("Error: The GPU is gone.", "")]
+        assert ui.win._threads == []
+        assert ui.errors()[-1] == ("val_err", message, GPU_HINT, "Input Error")
+        assert ui.page == PAGE_GPU
+        assert ui.rows("gpu-problems") == [("Error: " + message, "")]
         change(*args)
         assert ui.rows("gpu-problems") == [], args
+        assert ui.text("gpu-readiness") == "Error: " + message
 
 
 def test_bluevm_wizard_ui_display(make):
@@ -2401,6 +2633,24 @@ def test_bluevm_wizard_ui_summary_facts(make):
     assert ui.text("gpu-readiness") == GPU_READY
 
 
+def test_bluevm_wizard_ui_summary_ends_a_tick(make):
+    """
+    The pool has more free space when the summary is made, so the tick for a
+    disk that can fill it goes. That is no change by the user, which would
+    drop the summary: Create works.
+    """
+    ui = make().goto(PAGE_MEDIA)
+    pool = ui.win._facts.pool("default")
+    ui.turn("disk-size", wizard.disk_room_gib(pool) + 1)
+    ui.click("disk-growth-ack")
+    ui.goto(PAGE_GPU)
+    ui.host.facts["pools"] = [dataclasses.replace(pool, available=pool.available + GIB)]
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    assert not ui.choices().disk_growth_ack
+    assert ui.can_use("wizard-create")
+
+
 def test_bluevm_wizard_ui_summary_worker_error(make):
     """A preview that fails leaves no summary and no Create; Try Again makes it"""
     ui = make().goto(PAGE_GPU)
@@ -2454,6 +2704,7 @@ def test_bluevm_wizard_ui_fix_access(make):
     assert dialog.kind == (Gtk.MessageType.WARNING, Gtk.ButtonsType.OK_CANCEL)
     assert dialog.parent is ui.win.topwin
     assert dialog.checkbox == "Don't ask about these folders again"
+    assert dialog.enter == "cancel"
     assert text in dialog.details
     assert "setfacl -x user:qemu FOLDER" in dialog.details
     # The folder of the storage pool is the other way
@@ -2582,6 +2833,54 @@ def test_bluevm_wizard_ui_fix_access_then_back(make):
     assert [fix.dir for fix in ui.win._access_fixes] == HOME_DIRS
 
 
+def test_bluevm_wizard_ui_fix_access_twice(make):
+    """
+    The record of the new VM gets the folders of every Fix Permissions, also
+    of one for a file that the user chose before
+    """
+    ui = make()
+    other = "/srv/iso"
+    for closed in ({ISO_IN_HOME: HOME_DIRS}, {other + "/win.iso": [other]}):
+        ui.host.closed = closed
+        ui.goto(PAGE_SUMMARY)
+        ui.dialogs.answers = [(True, False)]
+        ui.click("summary-fix-access")
+        while ui.win._threads:
+            ui.work()
+        ui.click("wizard-back")
+    fixes = [provisioning.AccessFix(folder, "qemu") for folder in HOME_DIRS + [other]]
+    assert ui.win._access_fixes == fixes
+    ui.goto(PAGE_SUMMARY)
+    ui.recorders["wizard.create_vm"].func = _created()
+    _create(ui)
+    gtkstub.run_job(ui.jobs)
+    assert ui.recorders["wizard.create_vm"].calls[0]["access_fixes"] == fixes
+
+
+def test_bluevm_wizard_ui_fix_access_other_host(make):
+    """
+    A host where QEMU runs as another user, which cannot reach the default
+    pool either: the texts name that user, and the folder of another pool
+    that can hold the file. A volume group cannot.
+    """
+    ui = make()
+    ui.host.user = "libvirt-qemu"
+    ui.host.closed = {IMAGES + "win.iso": [IMAGES.rstrip("/")]}
+    ui.goto(PAGE_SUMMARY)
+    assert ui.text("summary-access").startswith("QEMU runs as user libvirt-qemu and cannot open")
+    pools = [(pool.name, pool.can_create_qcow2) for pool in ui.win._facts.pools]
+    assert pools[:3] == [("default", True), ("blockpool", False), ("isos", True)]
+    ui.dialogs.answers = [(True, False)]
+    ui.click("summary-fix-access")
+    (dialog,) = ui.dialogs.shown
+    assert "setfacl --modify user:libvirt-qemu:x" in dialog.details
+    assert "into the storage pool folder %s," % ui.win._facts.pool("isos").target_path in (
+        dialog.details
+    )
+    ui.work()
+    assert ui.host.opened == [([IMAGES.rstrip("/")], "libvirt-qemu")]
+
+
 def test_bluevm_wizard_ui_connection_lost_in_a_dialog(make):
     """The connection goes away while a confirmation is open: OK does nothing any more"""
     ui = make()
@@ -2643,6 +2942,7 @@ def test_bluevm_wizard_ui_create_cancel(make):
     assert dialog.details == "\n\n".join(confirmation.details)
     assert "does not start it" in dialog.details
     assert dialog.checkbox is None
+    assert dialog.enter == "cancel"
     assert dialog.parent is ui.win.topwin
     assert ui.jobs == []
     assert ui.recorders["wizard.create_vm"].calls == []
@@ -2904,6 +3204,8 @@ def test_bluevm_wizard_ui_confirm(make):
     assert with_box.text == "Do it <b>?"
     assert with_box.details == "\n\n".join(details) == without_box.details
     assert (with_box.checkbox, without_box.checkbox) == ("Don't ask again", None)
+    # Not the checkbox, which the user would tick unread
+    assert (with_box.enter, without_box.enter) == ("cancel", "cancel")
     # Commands in the text can be copied; long lines wrap, a long text scrolls
     label = with_box.label
     assert _last(label, "set_selectable") == (True,)

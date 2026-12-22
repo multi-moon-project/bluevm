@@ -513,6 +513,7 @@
                                     <property name="adjustment">mem-custom-adjustment</property>
                                     <property name="numeric">True</property>
                                     <signal name="value-changed" handler="on_bluevm_wizard_resources_changed" swapped="no"/>
+                                    <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                     <child internal-child="accessible">
                                       <object class="AtkObject" id="mem-custom-gib-atkobject">
                                         <property name="AtkObject::accessible-name">mem-custom-gib</property>
@@ -636,6 +637,7 @@
                                     <property name="can-focus">False</property>
                                     <property name="halign">start</property>
                                     <signal name="changed" handler="on_bluevm_wizard_strategy_changed" swapped="no"/>
+                                    <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                     <child internal-child="accessible">
                                       <object class="AtkObject" id="cpu-strategy-atkobject">
                                         <property name="AtkObject::accessible-name">cpu-strategy</property>
@@ -671,6 +673,7 @@
                                     <property name="adjustment">cpu-cores-adjustment</property>
                                     <property name="numeric">True</property>
                                     <signal name="value-changed" handler="on_bluevm_wizard_resources_changed" swapped="no"/>
+                                    <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                     <child internal-child="accessible">
                                       <object class="AtkObject" id="cpu-cores-atkobject">
                                         <property name="AtkObject::accessible-name">cpu-cores</property>
@@ -1027,6 +1030,7 @@
                                         <property name="can-focus">False</property>
                                         <property name="halign">start</property>
                                         <signal name="changed" handler="on_bluevm_wizard_pool_changed" swapped="no"/>
+                                        <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                         <child internal-child="accessible">
                                           <object class="AtkObject" id="disk-pool-atkobject">
                                             <property name="AtkObject::accessible-name">disk-pool</property>
@@ -1062,6 +1066,7 @@
                                         <property name="adjustment">disk-size-adjustment</property>
                                         <property name="numeric">True</property>
                                         <signal name="value-changed" handler="on_bluevm_wizard_disk_size_changed" swapped="no"/>
+                                        <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                         <child internal-child="accessible">
                                           <object class="AtkObject" id="disk-size-atkobject">
                                             <property name="AtkObject::accessible-name">disk-size</property>
@@ -1115,6 +1120,23 @@
                                     <property name="expand">False</property>
                                     <property name="fill">True</property>
                                     <property name="position">2</property>
+                                  </packing>
+                                </child>
+                                <child>
+                                  <object class="GtkLabel" id="disk-warnings">
+                                    <property name="can-focus">False</property>
+                                    <property name="wrap">True</property>
+                                    <property name="xalign">0</property>
+                                    <child internal-child="accessible">
+                                      <object class="AtkObject" id="disk-warnings-atkobject">
+                                        <property name="AtkObject::accessible-name">disk-warnings</property>
+                                      </object>
+                                    </child>
+                                  </object>
+                                  <packing>
+                                    <property name="expand">False</property>
+                                    <property name="fill">True</property>
+                                    <property name="position">3</property>
                                   </packing>
                                 </child>
                               </object>
@@ -1386,6 +1408,7 @@
                                     <property name="visible">True</property>
                                     <property name="can-focus">False</property>
                                     <property name="selection-mode">none</property>
+                                    <signal name="row-activated" handler="on_bluevm_wizard_gpu_activated" swapped="no"/>
                                     <child internal-child="accessible">
                                       <object class="AtkObject" id="gpu-list-atkobject">
                                         <property name="AtkObject::accessible-name">gpu-list</property>
@@ -1432,6 +1455,23 @@
                                 <property name="expand">False</property>
                                 <property name="fill">True</property>
                                 <property name="position">3</property>
+                              </packing>
+                            </child>
+                            <child>
+                              <object class="GtkRadioButton" id="gpu-none">
+                                <property name="can-focus">False</property>
+                                <property name="receives-default">False</property>
+                                <property name="draw-indicator">True</property>
+                                <child internal-child="accessible">
+                                  <object class="AtkObject" id="gpu-none-atkobject">
+                                    <property name="AtkObject::accessible-name">gpu-none</property>
+                                  </object>
+                                </child>
+                              </object>
+                              <packing>
+                                <property name="expand">False</property>
+                                <property name="fill">True</property>
+                                <property name="position">4</property>
                               </packing>
                             </child>
                           </object>
@@ -1518,6 +1558,7 @@
                                         <property name="can-focus">False</property>
                                         <property name="halign">start</property>
                                         <signal name="changed" handler="on_bluevm_wizard_display_changed" swapped="no"/>
+                                        <signal name="scroll-event" handler="on_bluevm_wizard_scroll" swapped="no"/>
                                         <child internal-child="accessible">
                                           <object class="AtkObject" id="lg-resolution-atkobject">
                                             <property name="AtkObject::accessible-name">lg-resolution</property>

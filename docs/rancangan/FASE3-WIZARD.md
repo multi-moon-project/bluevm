@@ -1933,9 +1933,9 @@ and check buttons have mnemonic labels.
 | `host-list` | GtkListBox | Non-OK results. Rows reuse `virtManager.bluevm.hostcheck.result_markup`, `status_icon_name`, `accessible_name` and `accessible_description` (public helpers; not modified) |
 | `host-conn-problem` | GtkLabel | `facts.conn_problem` |
 | `host-open`, `host-recheck` | GtkButton | "Open _Host Check" (the blueVM window), "Check _Again" |
-| `mem-default`, `mem-balanced`, `mem-custom` | GtkRadioButton | "_Default: 24 GiB for Windows", "_Balanced: 16 GiB for Windows", "C_ustom:" |
+| `mem-default`, `mem-balanced`, `mem-custom` | GtkRadioButton | "_Default: 24 GiB for Windows", "Ba_lanced: 16 GiB for Windows" (Alt+B is Back), "C_ustom:" |
 | `mem-custom-gib` | GtkSpinButton | Range: `WIN11_MIN_MEMORY_GIB` to floor(host GiB) − `HOST_MIN_GIB`; 256 when unknown |
-| `mem-host-keeps`, `mem-warnings` | GtkLabel | Plan text and warnings |
+| `mem-host-keeps`, `mem-warnings` | GtkLabel | Plan text and warnings, also that the size of the host memory is unknown |
 | `cpu-strategy` | GtkComboBoxText | ids = strategies, "(recommended)" suffix |
 | `cpu-cores` | GtkSpinButton | 1 to the candidate cores of the strategy (max = None) |
 | `cpu-summary`, `cpu-warnings` | GtkLabel | CPUPlan text and warnings |
@@ -1946,12 +1946,14 @@ and check buttons have mnemonic labels.
 | `disk-new`, `disk-existing` | GtkRadioButton | "Create a _new disk in a storage pool", "Use an _existing disk image file" |
 | `disk-pool`, `disk-size`, `disk-pool-free` | GtkComboBoxText, GtkSpinButton, GtkLabel | Active qcow2-capable pools, default first; GiB (default `suggest_disk_gib`); "%(free)s free, as libvirt last measured it" |
 | `disk-growth-ack` | GtkCheckButton | "I _understand that this disk can grow until it fills this computer's storage" (shown when the size exceeds the room; SAF-05) |
+| `disk-warnings` | GtkLabel | What `check_page` warns about for the new disk: its growth (with the tick), its size and the default pool |
 | `disk-path`, `disk-browse` | GtkEntry, GtkButton | REASON_IMAGE |
 | `disk-erase-note` | GtkLabel | "Windows Setup can erase everything on this disk image." Also the other VMs that use it (SAF-08) |
 | `disk-shared-ack` | GtkCheckButton | "_Use this disk anyway" (shown only when other VMs use it) |
-| `gpu-list` | GtkListBox | One row per ready GPU (a radio button) with sub-labels per function, for example "0000:01:00.1 High Definition Audio Controller, host driver snd_hda_intel" |
+| `gpu-list` | GtkListBox | One row per ready GPU (a radio button) with sub-labels per function, for example "0000:01:00.1 High Definition Audio Controller, host driver snd_hda_intel". A click on a row, or Space on it, chooses its GPU. The rows can take the focus: GtkListBox loses it on Tab when they cannot |
+| `gpu-none` | GtkRadioButton | Never visible: in the group of the GPUs, active while none is chosen |
 | `gpu-not-offered` | GtkLabel | Not-ready GPUs with reasons |
-| `gpu-readiness` | GtkLabel | The chosen GPU's readiness and the hand-off text (section 3.9) |
+| `gpu-readiness` | GtkLabel | The chosen GPU's readiness and the hand-off text (section 3.9), or that none is chosen |
 | `display-lg`, `display-direct` | GtkRadioButton | "Looking _Glass: Windows in a window on this desktop", "_Monitor on the NVIDIA card" |
 | `lg-resolution` | GtkComboBoxText | `LG_RESOLUTIONS` with the shared-memory MiB |
 | `display-lg-prereq` | GtkLabel | SAF-18: "Looking Glass needs: the Looking Glass client on this computer (blueVM does not install it); the same version of the Looking Glass host in Windows; a monitor or a dummy plug on the NVIDIA card; and write access for your user to the shared memory file, a host preparation step the guide describes. After setup, the console window stays black and Windows shows in the Looking Glass client." |
@@ -1963,10 +1965,17 @@ and check buttons have mnemonic labels.
 | `summary-warnings`, `summary-host`, `summary-problems` | GtkListBox | Warning, host and problem rows with icons and accessible names |
 | `summary-access`, `summary-fix-access` | GtkLabel, GtkButton | Access problems, "_Fix Permissions..." |
 
+Further ids: `wizard-retry` ("_Try Again") and `wizard-busy-icon` for a failed
+worker, `host-ready`, `summary-start-text`, the section headings, and a list
+for the problems of each page: `host-problems`, `resources-problems`,
+`media-problems` and `gpu-problems`.
+
 `.ui` rules:
 - `<requires lib="gtk+" version="3.22"/>`;
 - no deprecated widgets;
-- handler names `on_bluevm_wizard_*`.
+- handler names `on_bluevm_wizard_*`;
+- every combo box and number field leaves "scroll-event" to its page
+  (`on_bluevm_wizard_scroll`): in GTK 3 the mouse wheel would change its value.
 
 The test `test_bluevm_ui_files_registered` globs `ui/bluevm*.ui`, so the file
 must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
@@ -1979,18 +1988,26 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     stats files (resources: the name lookup; media: volume lookups,
     `disk_users` and `os.stat`). Otherwise it runs synchronously.
   - Errors use `self.err.val_err(message, hint)`, the upstream pattern, and
-    the wizard stays on the page. Warnings show inline on the page.
+    the wizard stays on the page.
+  - Warnings show inline on the page. They do not keep the user there, so
+    labels show them while the user chooses, in the words of `check_page`:
+    `mem-warnings`, `cpu-warnings`, `disk-warnings` and `gpu-readiness`. The
+    list of the page has only what these labels do not say.
 - **Entering the summary** starts `wizard.build_preview` in a worker.
   - Create is sensitive only when `preview.can_create`.
   - Any change on an earlier page drops the preview, because the generation
     counter increases.
+- **New host facts.** The summary and a page check with an error gather the
+  host facts again. The choices stay, but a storage pool or a GPU that is not
+  offered any more leaves none chosen: the window never chooses another one.
 - **Back** is always possible, except on page 1 and during a Create job.
 - **The host page** runs `hostcheck.run_host_checks(backend)` and
   `wizard.gather_host_facts(backend)` in one worker when the wizard opens and
   on "Check Again". Forward is enabled when `check_page(PAGE_HOST)` has no
   errors.
-- **Cancel or close (SAF-24).** When the choices differ from a fresh
-  `WizardChoices()` with the suggested name, the wizard asks first:
+- **Cancel or close (SAF-24).** When the choices differ from what the wizard
+  suggested on this host (name, CPU split, virtio-win ISO, pool, disk size
+  and GPU), the wizard asks first:
   `yes_no("Discard the choices for the new VM?")`. Then it hides and resets
   the choices. Nothing exists before Create, so there is nothing to clean up.
   During the Create job the async job dialog is modal.
@@ -2095,6 +2112,12 @@ A confirmation without a checkbox is shown with
 checkbox uses `self.err.warn_chkbox(conf.text, details, conf.checkbox)`,
 which returns `[response, checked]`. When a checkbox is required, OK without
 the tick does nothing, and the pure function refuses anyway (W-D20).
+
+[S] Both cut a text after 512 characters, and the texts of the wizard are
+longer. It shows them with `vmmBlueVMConfirm.confirm(conf)`
+(`virtManager/bluevm/wizard.py`), a dialog that wraps and scrolls the whole
+text and returns `[response, checked]` too. Cancel has the first focus: GTK
+would give it to the checkbox, and Enter would tick it.
 
 | Action | Text (key content) | Checkbox |
 |---|---|---|
@@ -3001,9 +3024,11 @@ selected pool".
   - Back from the summary drops the preview.
   - Cancel with changed choices asks `yes_no`; "No" keeps the window open
     (SAF-24).
+  - A name of a button or a tick in a message is the label of that widget.
+  - The wheel over a combo box or a number field does not change it.
 - **Resources.** The memory radios and the custom spin feed
   `WizardChoices`. The CPU combo lists only `cpu_options`. The warnings are
-  shown.
+  shown before Forward.
 - **Media.**
   - The browse buttons open the storage browser with the right reason.
   - A dir pool is offered and the logical pool is not.
@@ -3011,8 +3036,12 @@ selected pool".
     value reaches `WizardChoices.disk_growth_ack`.
   - The shared tick appears only with other users, and its value reaches
     `disk_shared_ack`.
+  - Every warning of `check_page` about a new disk shows before Forward, and
+    only once after Back.
 - **GPU and display.**
   - Only ready GPUs get a radio, and the function rows show the drivers.
+  - "row-activated" chooses the GPU of the row. A GPU that is gone when the
+    summary is made leaves none chosen.
   - `gpu-readiness` shows the hand-off text when the display function is on
     nouveau.
   - The LG prerequisites label and the honest direct-mode note are present.
@@ -3023,7 +3052,8 @@ selected pool".
   - Fix Permissions shows the confirmation. On No, the fixer stub is not
     called. On Yes, `fix_access` gets `ignored_dirs` from `FakeConfig`.
     Ticking "don't ask" calls `add_perms_fix_ignore`, and the warning
-    stays.
+    stays. The folders of every run reach `create_vm(access_fixes=...)`.
+  - Cancel has the first focus in each confirmation.
 - **Create.**
   - Cancel in the confirmation does nothing.
   - On OK, `create_vm` runs in `FakeAsyncJob`. On success the wizard hides
