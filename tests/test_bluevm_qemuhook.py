@@ -1778,21 +1778,26 @@ def test_bluevm_qemuhook_memory_unreadable(host, monkeypatch):
     assert not host.ledgers()
 
 
-def _taken_meanwhile(host, monkeypatch, pages):
-    """Somebody takes ``pages`` of the pool while the kernel makes new ones"""
+def _taken_meanwhile(host, monkeypatch, pages, reserved=0):
+    """
+    Somebody takes ``pages`` of the pool, and reserves ``reserved`` more,
+    while the kernel makes new ones
+    """
     real = host.io.set_persistent
 
     def set_persistent(page_kib, count):
         real(page_kib, count)
         if count:
-            host.io.set_in_use(page_kib, pages)
+            host.io.set_in_use(page_kib, pages, reserved=reserved)
 
     monkeypatch.setattr(host.io, "set_persistent", set_persistent)
 
 
-def test_bluevm_qemuhook_pages_taken_meanwhile(host, monkeypatch):
-    # The pool grew as asked, but somebody else took pages at that moment
-    _taken_meanwhile(host, monkeypatch, 10)
+@pytest.mark.parametrize(("pages", "reserved"), [(10, 0), (0, 10)])
+def test_bluevm_qemuhook_pages_taken_meanwhile(host, monkeypatch, pages, reserved):
+    # The pool grew as asked, but somebody else took pages at that moment.
+    # Reserved ones still count as free, and yet they are gone too.
+    _taken_meanwhile(host, monkeypatch, pages, reserved)
     with pytest.raises(HookError) as excinfo:
         host.prepare()
     assert excinfo.value.code == "alloc-failed"
@@ -1800,16 +1805,16 @@ def test_bluevm_qemuhook_pages_taken_meanwhile(host, monkeypatch):
     assert (fields["wanted"], fields["got"]) == (DEFAULT_PAGES, DEFAULT_PAGES - 10)
     assert not host.ledgers()
     # Their 10 pages stay until they are done with them
-    assert host.pool() == (0, 0, 10)
+    assert host.pool() == (0, reserved, 10)
 
 
 @pytest.mark.parametrize(
     ("pages", "in_use", "got"),
-    [(0, 0, 0), (DEFAULT_PAGES + 500, 600, DEFAULT_PAGES - 1000)],
+    [(0, 0, 0), (DEFAULT_PAGES + 500, 600, DEFAULT_PAGES - 1100)],
 )
 def test_bluevm_qemuhook_pool_set_meanwhile(host, monkeypatch, pages, in_use, got):
     # Somebody else sets the pool, lower or higher, while the kernel makes the
-    # pages: the text never says less than none or more than all of them
+    # pages: the text never says less than none, nor that all of them came
     host.set_pool(1000)
     real = host.io.set_persistent
 
@@ -3099,8 +3104,8 @@ def test_bluevm_qemuhook_lock_timeout(host, capsys):
     held = _OtherHolder(host)
     before = host.ledger.load(UUID)
     slept = host.env.monotonic.slept
-    # "prepare" gives up after 20 s, before libvirt (30 s) and systemd (45 s)
-    # give up on the hook
+    # "prepare" gives up after 20 s, before a virtqemud that stops gives up
+    # on the hook (30 s)
     assert host.run("prepare") == 1
     err = capsys.readouterr().err
     assert "another huge page operation of blueVM did not finish within 20 s" in err

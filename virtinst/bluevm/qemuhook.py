@@ -1935,9 +1935,10 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
     as "allocating" first. When the kernel gives fewer, compact memory and
     try once more. When ``enough(pool)`` is still not true, give the pages
     back and raise ``failure(got, ran_out)``, or "pool-write-failed" for an
-    error. ``got`` fresh pages came; ``ran_out`` is False when there was
-    memory for the others, but too fragmented. Changes ``entry``; the caller
-    saves it with its next state.
+    error. ``got`` fresh pages came, without those that somebody else took
+    meanwhile; ``ran_out`` is False when there was memory for the others, but
+    too fragmented. Changes ``entry``; the caller saves it with its next
+    state.
     """
     size = entry["page_kib"]
     before = entry["persistent_before"]
@@ -1960,7 +1961,8 @@ def _grow_pool(entry, pool, count, io, ledger, enough, failure):
         # sees what other programs took meanwhile.
         missing = max(0, target - pool.persistent)
         ran_out = io.meminfo()["MemAvailable"] < missing * size
-        error = failure(max(0, min(count - missing, pool.available)), ran_out)
+        lacking = max(missing, entry["needed"] - pool.available)
+        error = failure(max(0, count - lacking), ran_out)
     except OSError as e:
         error = HookError("pool-write-failed", size=size, error=str(e))
     _shrink_back(entry, io, ledger)
