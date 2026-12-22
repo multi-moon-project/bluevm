@@ -3,6 +3,7 @@ virtmanager_bluevm_sources = files(
   'hostcheck.py',
   'menu.py',
   'window.py',
+  'wizard.py',
 )
 
 install_data(

@@ -175,6 +175,7 @@ virtManager/xmleditor.py
 # blueVM: translatable blueVM sources
 ui/bluevm-hostcheck.ui
 ui/bluevm-window.ui
+ui/bluevm-wizard.ui
 virtinst/bluevm/cpulist.py
 virtinst/bluevm/detect.py
 virtinst/bluevm/hostcheck.py
@@ -190,3 +191,4 @@ virtinst/bluevm/wizard.py
 virtManager/bluevm/hostcheck.py
 virtManager/bluevm/menu.py
 virtManager/bluevm/window.py
+virtManager/bluevm/wizard.py
