@@ -19,6 +19,7 @@ blueVM adalah fork dari [virt-manager](https://github.com/virt-manager/virt-mana
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Tahapan pengerjaan beserta file yang akan diubah |
 | [docs/PROGRESS.md](docs/PROGRESS.md) | Checkpoint: pekerjaan yang sudah selesai dan diverifikasi, yang sedang berjalan, dan yang belum |
 | [docs/rancangan/FASE4-BLUEVM-HOST.md](docs/rancangan/FASE4-BLUEVM-HOST.md) | Rancangan teknis Fase 4 (bahasa Inggris): `bluevm-host`, hook libvirt, dan tesnya. Fakta platformnya ada di [FASE4-FAKTA-PLATFORM.md](docs/rancangan/FASE4-FAKTA-PLATFORM.md) |
+| [docs/rancangan/FASE5-LOOKING-GLASS.md](docs/rancangan/FASE5-LOOKING-GLASS.md) | Rancangan teknis Fase 5 (bahasa Inggris): layar Windows di jendela Fedora lewat Looking Glass. Belum diimplementasikan. Fakta platformnya ada di [FASE5-FAKTA-PLATFORM.md](docs/rancangan/FASE5-FAKTA-PLATFORM.md) |
 | [docs/rancangan/FASE3-WIZARD.md](docs/rancangan/FASE3-WIZARD.md) | Rancangan teknis wizard Fase 3 (bahasa Inggris): dari pembuatan VM sampai Windows siap dipakai |
 | [CLAUDE.md](CLAUDE.md) | Sasaran siap-pakai, cara kerja pengembangan, dan gerbang verifikasi untuk agen coding |
 | [docs/PANDUAN-DUALBOOT.md](docs/PANDUAN-DUALBOOT.md) | Panduan orang awam memasang Fedora di samping Windows pada hardware acuan |

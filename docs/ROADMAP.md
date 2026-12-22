@@ -101,6 +101,8 @@ UI, di `virtManager/bluevm/`:
 
 ## Fase 5: Integrasi Looking Glass
 
+Rancangan rincinya ada di [rancangan/FASE5-LOOKING-GLASS.md](rancangan/FASE5-LOOKING-GLASS.md). Penyimpangannya dari daftar ini, misalnya KVMFR yang ditunda, dijelaskan di bagian 14 rancangan itu.
+
 - [ ] Deteksi Looking Glass client dan versinya. Per Desember 2026, B7 adalah rilis stabil terbaru, sedangkan B8 masih release candidate.
 - [ ] Tombol **Buka layar VM**, plus opsi membuka otomatis saat VM start (bisa dimatikan).
 - [ ] Ukuran shared memory dihitung otomatis dari resolusi, dengan rumus di ARSITEKTUR.md.

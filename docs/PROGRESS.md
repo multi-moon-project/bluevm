@@ -327,11 +327,21 @@ Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah 
 
 ## Fase 5: Integrasi Looking Glass
 
-- [ ] Deteksi Looking Glass client dan versinya.
-- [ ] Tombol **Buka layar VM** dan opsi membukanya otomatis.
-- [~] Ukuran shared memory dihitung otomatis dari resolusi. Rumusnya sudah ada di `profile.py`, tapi belum terhubung ke UI.
-- [ ] Modul kernel KVMFR (`/dev/kvmfr0`).
-- [ ] Panduan pemasangan Looking Glass host di Windows.
+- [x] Rancangan rinci selesai 23 Desember 2026: [docs/rancangan/FASE5-LOOKING-GLASS.md](rancangan/FASE5-LOOKING-GLASS.md) versi 3.1, dengan fakta platform di [FASE5-FAKTA-PLATFORM.md](rancangan/FASE5-FAKTA-PLATFORM.md). Empat review dan satu pemeriksaan ulang; tidak ada temuan terbuka. Client B7 dan B8-rc1 dibangun dan dijalankan di container Fedora 45 (428 percobaan terekam), tanpa Windows dan tanpa kartu grafis sungguhan. **Belum ada kodenya**, dan belum ada yang dicoba di PC acuan. Bagian kodenya ([urutan dan ketergantungan](rancangan/FASE5-LOOKING-GLASS.md#12-slices)):
+  - [ ] L0: pemilik membangun client Looking Glass B7 di Fedora dengan panduan (tanpa kode blueVM). Di container sudah berhasil dalam 47 detik.
+  - [ ] L1: fakta tentang berkas shared memory (`lgshm.py`).
+  - [ ] L2a dan L2b: menemukan, menjalankan, dan mengawasi client, dengan pesan untuk setiap kegagalan (`lookingglass.py`).
+  - [ ] L3: perintah `bluevm-host setup-looking-glass`, sesudah S9 dan S12.
+  - [ ] L4: pemeriksaan sebelum Start dan isi tab Setup.
+  - [ ] L5: tombol dan menu **Open VM Screen**.
+  - [ ] L6: membuka layar VM otomatis, dengan sakelar per VM.
+  - [ ] L8: panduan pengguna `PANDUAN-LOOKING-GLASS.md` dan pembaruan dokumen.
+  - [ ] L9: hasil dari PC acuan dengan Windows sungguhan.
+- [ ] Deteksi Looking Glass client dan versinya (L2a).
+- [ ] Tombol **Buka layar VM** dan opsi membukanya otomatis (L5, L6).
+- [~] Ukuran shared memory dihitung otomatis dari resolusi. Rumusnya ada di `profile.py`, dan wizard sudah memakainya untuk resolusi yang dipilih; berkas aslinya baru dibandingkan di L1 dan L4.
+- [-] Modul kernel KVMFR (`/dev/kvmfr0`): tidak masuk versi pertama (keputusan O-L3, menunggu hasil pengukuran di PC acuan).
+- [ ] Panduan pemasangan Looking Glass host di Windows (L8).
 
 ## Fase 6: Switch GPU dinamis host ↔ VM
 
@@ -508,6 +518,11 @@ Lingkungan WSL yang lama tidak dipakai lagi.
 - [ ] `virtinst/bluevm/artifacts.py`. Modul audit artifak T0 ini ditambahkan di luar jalur ini pada 20 Desember 2026, bersama `CLAUDE.md`, dan ikut terpasang lewat `virtinst/bluevm/meson.build`. Belum ada tes atau kode lain yang memakainya, dan file ini gagal ruff (9 baris lebih dari 100 karakter) dan black. Jalur ini tidak merawatnya, karena T0 tidak dikerjakan (lihat [Jadwal aktif T0–T5](#jadwal-aktif-t0t5)). Pilihannya: hapus file itu beserta barisnya di `meson.build`, atau pertahankan sebagai pekerjaan terpisah yang dirawat pemiliknya sendiri. **Keputusan sementara pemilik (21 Desember 2026): jangan dihapus dulu.** File itu tetap ada dan tetap tidak dirawat di jalur ini.
 - [ ] CI untuk tes UI. `tests/test_bluevm_ui.py` butuh GTK 3, sedangkan job CI upstream hanya memasang RPM `virt-install` dan `virt-manager-common`. Tanpa GTK, file itu sekarang tidak dikoleksi (tidak lagi menghentikan pytest), tapi 56 tes UI-nya juga tidak berjalan (dipastikan di run GitHub 22 Desember 2026). Pilihannya: tambahkan pemasangan GTK 3 (misalnya RPM `virt-manager` hasil build) ke `.github/workflows/ci.yml` dengan komentar `# blueVM:`, atau jalankan tes UI hanya di lingkungan yang punya GTK.
 - [ ] Tes UI dogtail untuk jendela blueVM. Tempatnya di `tests/uitests` milik upstream, yang belum ada di tabel lokasi file ARSITEKTUR. Lingkungan ujinya butuh dogtail, pyatspi, dan Atspi.
+- [ ] Keputusan Fase 5, [bagian 16 rancangan Looking Glass](rancangan/FASE5-LOOKING-GLASS.md#16-owner-decisions). Kodenya memakai usulan sampai pemilik memutuskan lain, kecuali O-L9:
+  - **O-L9 harus dijawab sebelum layar VM pertama kali dibuka dengan Windows sungguhan.** Client B7 (versi stabil) punya celah keamanan memori yang baru ditutup di versi uji coba B8. Program jahat di Windows itu mungkin bisa menjangkau akun Fedora pemilik. Usulan: ya, dipakai, dengan dua syarat: hanya program tepercaya di Windows itu, dan segera pindah begitu ada rilis yang sudah diperbaiki.
+  - O-L1, versi Looking Glass. Usulan: B7 di kedua sisi. Alternatifnya B8-rc1 sekarang: sudah berisi perbaikan keamanan itu, tapi pengembangnya menyebutnya versi pratinjau dan bagian Windows-nya belum dicoba di sini.
+  - O-L7, layar untuk kartu NVIDIA. Pertanyaan untuk pemilik: input apa saja yang ada di monitor, dan berapa refresh rate tiap input di 1920x1080? Kalau ada input kedua yang kosong, coba kabel kedua dulu; kalau tidak, perlu *dummy plug*.
+  - O-L2 (siapa yang membangun client: pemilik), O-L3 (modul KVMFR: tidak), O-L4 (hak akses: administrator), O-L5 (terbuka otomatis: ya), O-L6 (keyboard dan mouse: tetap di Fedora), O-L10 (layar emulasi: dilepas saat finalisasi).
 - [ ] Audio Looking Glass B8. Panduan B8 (masih rilis kandidat) menyarankan audio lewat USB (`<redirdev bus='usb' type='spicevmc'/>`). Profil sekarang mengikuti "classic SPICE audio" dari B7 stabil. Pindah ke audio USB setelah B8 stabil butuh channel usbredir.
 - [ ] Pemeriksaan ejaan (codespell). Catatan sebelumnya di sini keliru dan sudah dikoreksi setelah review (CB-1):
   - `meson test codespell` lolos, tapi hanya karena pola `*.md` dan `man/*.rst` di `tests/meson.build` tidak pernah diperluas. File `.md` di root dan halaman man tidak pernah benar-benar dicek. Ini bug upstream yang sudah lama ada dan layak dilaporkan ke upstream.
