@@ -10,6 +10,7 @@ virtinst_bluevm_sources = files(
   'hostinspect.py',
   'hostrun.py',
   'hostwrite.py',
+  'hugepagecmd.py',
   'plan.py',
   'profile.py',
   'provisioning.py',

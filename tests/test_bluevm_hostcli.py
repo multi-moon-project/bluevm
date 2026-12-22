@@ -772,8 +772,10 @@ def test_bluevm_hostcli_check(tmp_path, prepare, code, status, summary):
     if code == 4:
         assert "[Warning] Nested virtualization" in lines
         assert any(line.startswith("     How to fix: Turn it on") for line in lines)
-    # Two libvirt calls under the deadline: connect, then the host checks
-    assert deadline.calls == [hostrun.LIBVIRT_DEADLINE_SECONDS] * 2
+    # Every libvirt call has the deadline: connect, the host checks, then
+    # what the setup checks ask
+    assert len(deadline.calls) >= 2
+    assert set(deadline.calls) == {hostrun.LIBVIRT_DEADLINE_SECONDS}
 
 
 def test_bluevm_hostcli_check_unprivileged(tmp_path):

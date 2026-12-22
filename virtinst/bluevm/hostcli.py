@@ -54,6 +54,7 @@ JSON_FORMAT = 1
 SUBCOMMANDS = {
     "check": ("virtinst.bluevm.hostcli", "check_operation"),
     "history": ("virtinst.bluevm.txncmd", "history_operation"),
+    "hugepages": ("virtinst.bluevm.hugepagecmd", "hugepages_operation"),
     "rollback": ("virtinst.bluevm.txncmd", "rollback_operation"),
 }
 
@@ -66,6 +67,8 @@ CHECK_PROVIDERS = [
     ("virtinst.bluevm.setupcheck", "check_container"),
     ("virtinst.bluevm.setupcheck", "check_boot_backend"),
     ("virtinst.bluevm.setupcheck", "check_iommu_params"),
+    ("virtinst.bluevm.hugepagecmd", "check_hugetlbfs"),
+    ("virtinst.bluevm.hugepagecmd", "check_hugepages_capacity"),
     ("virtinst.bluevm.setupcheck", "check_selinux"),
     ("virtinst.bluevm.setupcheck", "check_secure_boot"),
     ("virtinst.bluevm.setupcheck", "check_libvirt_service"),
@@ -143,7 +146,8 @@ class Operation:
     run(env, args, out) -> exit code; ``json`` gives it --json.
     ``add_arguments(parser)`` adds the command's own options. ``examples``
     are argument lists that the help shows, and that the tests run.
-    ``apply`` replaces the transaction engine in tests only.
+    ``apply`` replaces the transaction engine: "hugepages" has one, because
+    its changes are no transactions, and so do tests.
     """
 
     def __init__(

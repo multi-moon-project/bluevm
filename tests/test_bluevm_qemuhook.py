@@ -2644,8 +2644,8 @@ def test_bluevm_qemuhook_finish_refused(big, name):
     assert big.errors()[0].startswith(text % UUID)
     entry = big.ledger.load(UUID)
     assert (entry["state"], entry["added"]) == ("running", pages)
-    assert big.stale(UUID) == [{"key": UUID, "freed": pages, "kept": None}]
     big.release(OTHER)
+    assert big.stale(UUID) == [{"key": UUID, "freed": pages, "kept": None}]
     big.free()
     assert big.pool() == (0, 0, 0)
     assert not big.ledgers()
@@ -3034,20 +3034,30 @@ def test_bluevm_qemuhook_release_stale(big):
     big.io.set_in_use(SIZE, 0)
     big.release(OTHER)
     big.env.boottime.set(1500.0)
-    big.prepare(8, OTHER)
+    # It adds none: the pages of the first one are free
+    assert big.prepare(8, OTHER)["added"] == 0
     results = qemuhook.release_stale(big.io, big.ledger, candidates, big.log)
     assert results == [
-        {"key": UUID, "freed": 4096, "kept": None},
+        # So they stay until the VMs that start have theirs
+        {"key": UUID, "freed": 0, "kept": "starting"},
         {"key": OTHER, "freed": 0, "kept": "changed"},
         {"key": THIRD, "freed": 0, "kept": "starting"},
         # The pages reserved by hand are the business of "free"
         {"key": MANUAL, "freed": 0, "kept": "changed"},
     ]
-    assert big.ledgers() == {OTHER: "starting", THIRD: "starting", MANUAL: "allocated"}
-    assert big.log.lines[-1] == ("info", "%s: gave back 4096 huge pages" % UUID)
+    states = {OTHER: "running", THIRD: "starting", MANUAL: "allocated"}
+    big.io.set_in_use(SIZE, 4096)
+    big.started(OTHER)
+    assert big.stale(UUID)[0]["kept"] == "starting"
+    assert big.ledgers() == dict(states, **{UUID: "running"})
     # 900 s after its "prepare" the third one will not start any more
     big.env.boottime.set(1900.0)
-    assert big.stale(THIRD) == [{"key": THIRD, "freed": 4096, "kept": None}]
+    assert big.stale(UUID, THIRD) == [
+        {"key": UUID, "freed": 4096, "kept": None},
+        {"key": THIRD, "freed": 4096, "kept": None},
+    ]
+    assert big.log.lines[-1] == ("info", "%s: gave back 4096 huge pages" % THIRD)
+    big.io.set_in_use(SIZE, 0)
     # One that is gone meanwhile
     results = qemuhook.release_stale(big.io, big.ledger, candidates[:1], big.log)
     assert results == [{"key": UUID, "freed": 0, "kept": "changed"}]
@@ -3309,7 +3319,7 @@ def test_bluevm_qemuhook_lock_covers(big, monkeypatch):
     big.env.boottime.set(5000.0)
     calls.clear()
     qemuhook.release_stale(big.io, big.ledger, candidates, big.log)
-    used((*everything, "protected_pages"))
+    used((*everything, "pending_need", "protected_pages"))
     # Refused under the lock
     big.builder.meminfo(128 * GIB, GIB)
     with pytest.raises(HookError):

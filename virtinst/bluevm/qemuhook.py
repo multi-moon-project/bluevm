@@ -2195,13 +2195,17 @@ def release_pages(key, io, ledger, log):
         lines.flush(log)
 
 
-def alloc_manual(io, ledger, page_kib, pages, log):
+def alloc_manual(io, ledger, page_kib, pages, log, recount=None):
     """
     "bluevm-host hugepages alloc": reserve ``pages`` more huge pages until
     free_manual() or a restart. The caller checks the memory first
     (capacity()). HookError "manual-exists" when some are reserved already,
     "manual-alloc-failed" or "manual-alloc-no-memory" when the kernel has too
     few; nothing changed then.
+
+    A VM can take the memory while this waits for the lock. ``recount()`` is
+    called under the lock, before the first write for this reservation: it
+    returns the number to reserve in place of ``pages``, or raises to stop.
     """
     if pages <= 0:
         raise ValueError("no pages to reserve: %r" % pages)
@@ -2219,6 +2223,8 @@ def alloc_manual(io, ledger, page_kib, pages, log):
             old = ledger.load(key)
             if old is not None:
                 raise HookError("manual-exists", pages=old["added"], size=page_kib)
+            if recount is not None:
+                pages = recount()
             pool = io.read_pool(page_kib)
             entry = _new_entry("manual", page_kib, pages, pool, ledger.boottime())
             _grow_pool(entry, pool, pages, io, ledger, lambda _pool: True, failure)
@@ -2254,10 +2260,12 @@ def release_stale(io, ledger, candidates, log):
     "bluevm-host hugepages free --stale": release the ledgers of VMs that no
     longer run. ``candidates`` are the "vm" entries that the caller read
     before it asked libvirt, without those of running VMs. Under the lock an
-    entry that is not the same any more is left alone, and so is one of a VM
-    that may still be starting. Interrupted operations are finished whatever
-    their age, candidates or not. A candidate that cannot be finished or
-    released raises its error; failures of other ledgers are only logged.
+    entry that is not the same any more is left alone. So is every entry of a
+    page size while a VM with such pages is starting, for the reason of
+    free_manual(): its "prepare" may have counted these free pages.
+    Interrupted operations are finished whatever their age, candidates or
+    not. A candidate that cannot be finished or released raises its error;
+    failures of other ledgers are only logged.
     Returns a dict for each candidate: ``key``, ``freed`` and ``kept``
     ("changed", "starting" or None).
     """
@@ -2276,7 +2284,7 @@ def release_stale(io, ledger, candidates, log):
                     result["freed"] = finished[key]
                 elif candidate["kind"] != "vm" or ledger.load(key) != candidate:
                     result["kept"] = "changed"
-                elif ledger.is_starting(candidate):
+                elif ledger.pending_need(candidate["page_kib"]):
                     result["kept"] = "starting"
                 else:
                     result["freed"] = _release_entry(candidate, io, ledger, lines)
