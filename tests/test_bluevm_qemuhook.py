@@ -2544,6 +2544,21 @@ def test_bluevm_qemuhook_interrupted_then_release(big):
     ]
 
 
+@pytest.mark.parametrize("foreign", [0, 1000])
+def test_bluevm_qemuhook_interrupted_then_prepare_again(big, foreign):
+    # A VM with a ledger that was never released starts again after the
+    # "prepare" of another one died: that one is finished first, whatever
+    # this VM has of its own
+    big.set_pool(foreign)
+    big.prepare(16)
+    big.started()
+    assert _interrupted(big, functools.partial(big.prepare, 24, OTHER), 1, "before")
+    assert big.prepare(16)["added"] == INSTALL_PAGES - foreign
+    assert big.ledgers() == {UUID: "starting"}
+    big.release()
+    assert big.pool() == (foreign, foreign, 0)
+
+
 def test_bluevm_qemuhook_interrupted_then_prepare(big):
     # The pages that another VM adds after it are not its own, and neither
     # are those that were there before both

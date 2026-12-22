@@ -1422,7 +1422,7 @@ for entry in ledger.files(), if valid, state in ("allocating", "releasing") and 
     try: _release_entry(entry); log what it gave back
     except Exception: log it and go on                     # no reason to refuse the start of a VM
 ```
-Then `release_pages` and `free_manual` run `_release_entry()` for their own ledger, whatever its state, and `release_stale` for each stale one. `free_manual` looks for starting VMs in between (`vm-starting`, section 6.4).
+Then `release_pages` and `free_manual` run `_release_entry()` for their own ledger, whatever its state, and `release_stale` for each stale one. When `release_stale` cannot finish or release a ledger that it was asked for, it raises that error and handles no further one; failures of other ledgers are only logged. `free_manual` looks for starting VMs in between (`vm-starting`, section 6.4).
 
 What a ledger says to whoever holds the lock:
 

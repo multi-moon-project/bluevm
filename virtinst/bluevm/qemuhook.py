@@ -59,9 +59,9 @@ MIN_AVAILABLE_AFTER_KIB = 2 * 1024 * 1024
 QEMU_OVERHEAD_KIB = 512 * 1024
 # A VM that did not reach "started" by then does not start any more
 STALE_STARTING_SECONDS = 900
-# Others wait for a hook that waits: a reload of virtqemud fails after 45 s, a
-# virtqemud that stops gives up after 30 s and leaves the hook behind, and a
-# client that lists VMs hangs until the hook ends
+# Others wait for a hook that waits: a virtqemud that stops gives up after 30 s
+# and leaves the hook behind, and a client that lists VMs hangs until the hook
+# ends
 LOCK_TIMEOUT_SECONDS = 20
 STARTED_LOCK_TIMEOUT_SECONDS = 5
 MAX_XML_BYTES = 8 << 20
@@ -2254,8 +2254,10 @@ def release_stale(io, ledger, candidates, log):
     before it asked libvirt, without those of running VMs. Under the lock an
     entry that is not the same any more is left alone, and so is one of a VM
     that may still be starting. Interrupted operations are finished whatever
-    their age, candidates or not. Returns a dict for each candidate: ``key``,
-    ``freed`` and ``kept`` ("changed", "starting" or None).
+    their age, candidates or not. A candidate that cannot be finished or
+    released raises its error; failures of other ledgers are only logged.
+    Returns a dict for each candidate: ``key``, ``freed`` and ``kept``
+    ("changed", "starting" or None).
     """
     results = []
     lines = _Lines()
