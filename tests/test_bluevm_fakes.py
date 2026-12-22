@@ -346,18 +346,23 @@ def test_bluevm_fakes_simulators(tmp_path):
         return env.runner.run(list(argv), check=False)
 
     assert run(systemctl, "is-active", "virtqemud.socket").stdout == "active\n"
-    assert run(systemctl, "is-enabled", "libvirtd.service").returncode == 1
-    assert run(systemctl, "is-enabled", "nothing.service").stdout == "not-found\n"
-    assert run(systemctl, "is-active", "nothing.service").returncode == 3
-    result = run(systemctl, "show", "-p", "ActiveState", "virtqemud.service")
-    assert result.stdout == "ActiveState=active\n"
     assert run(systemctl, "start", "x").returncode == 1
 
     assert run(rpm, "--eval", "%{_rpmlock_path}").stdout == fakes.FakeRpm.LOCK_PATH + "\n"
-    assert run(rpm, "-q", "grubby").stdout.startswith("grubby-")
-    assert run(rpm, "-q", "nothing").returncode == 1
-    assert run(rpm, "-qf", "/usr/bin/x").returncode == 1
+    result = run(rpm, "-q", "grubby")
+    assert (result.returncode, result.stdout[:7]) == (0, "grubby-")
+    result = run(rpm, "-q", "nothing", "grubby")
+    assert result.returncode == 1
+    assert result.stdout.startswith("package nothing is not installed\ngrubby-")
+    # A file that no package owns, and one that does not exist
+    result = run(rpm, "-qf", "/etc/machine-id")
+    assert (result.returncode, result.stderr) == (1, "")
+    assert result.stdout == "file /etc/machine-id is not owned by any package\n"
+    result = run(rpm, "-qf", "/usr/bin/x")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert result.stderr == "error: file /usr/bin/x: No such file or directory\n"
     assert run(rpm, "--rebuilddb").returncode == 1
+    assert run(rpm, "-q", "--whatprovides", "x").stderr.startswith("Unknown fake rpm call")
 
     # A mutating reload is recorded in the fake root, so a frozen copy carries it
     env.active_step = "test"
@@ -366,18 +371,92 @@ def test_bluevm_fakes_simulators(tmp_path):
     assert env.runner.calls[-1] == [systemctl, "try-reload-or-restart", "virtqemud.service"]
 
 
-@pytest.mark.parametrize("call", ["--info=ALL", "--default-index"])
-def test_bluevm_fakes_grubby_needs_root(tmp_path, call):
-    # /boot/loader/entries is 0700, so the real grubby fails without root (T-NF-02)
+def test_bluevm_fakes_systemctl_units(tmp_path):
+    # The answers of systemd 262 on Fedora 45
+    env, _builder = _reference_env(tmp_path)
+    systemctl = hostrun.resolve_tool(env, "systemctl")
+    fake = fakes.FakeSystemctl(env)
+
+    def run(*args, mutating=False):
+        result = env.runner.run([systemctl, *args], check=False, mutating=mutating)
+        return result.returncode, result.stdout, result.stderr
+
+    env.active_step = "test"
+    # A unit that does not exist
+    missing = "libvirtd.service"
+    assert run("is-enabled", missing) == (4, "not-found\n", "")
+    assert run("is-active", missing) == (4, "inactive\n", "")
+    error = "Failed to reload-or-try-restart %s: Unit %s not found.\n" % (missing, missing)
+    assert run("try-reload-or-restart", missing, mutating=True) == (5, "", error)
+
+    # Units in all states; a reload of one that does not run does nothing
+    enabled = {"enabled": 0, "static": 0, "alias": 0, "indirect": 0, "disabled": 1, "masked": 1}
+    active = {"active": 0, "reloading": 0, "inactive": 3, "failed": 3, "activating": 3}
+    for state, status in enabled.items():
+        fake.script(units={"x.service": {"enabled": state, "active": "inactive"}})
+        assert run("is-enabled", "x.service") == (status, state + "\n", "")
+    for state, status in active.items():
+        fake.script(units={"x.service": {"enabled": "enabled", "active": state}}, reloads=[])
+        assert run("is-active", "x.service") == (status, state + "\n", "")
+        assert run("try-reload-or-restart", "x.service", mutating=True) == (0, "", "")
+        assert _reloads(env.root) == ([] if status else ["x.service"])
+
+    # A failing reload leaves the unit active, and the next one can work
+    fake.script(units=fake.DEFAULT_UNITS, reloads=[], failing_reloads=1)
+    call = ("try-reload-or-restart", "virtqemud.service")
+    status, stdout, stderr = run(*call, mutating=True)
+    assert (status, stdout) == (1, "")
+    assert stderr.startswith('Job for virtqemud.service failed.\nSee "systemctl status ')
+    assert _reloads(env.root) == []
+    assert run("is-active", "virtqemud.service") == (0, "active\n", "")
+    assert run(*call, mutating=True) == (0, "", "")
+    assert _reloads(env.root) == ["virtqemud.service"]
+    with pytest.raises(AssertionError, match="unknown modes"):
+        fake.script(unit={})
+
+    # show prints a block for each unit, in an order of its own
+    assert run("show", "-p", "ActiveState", "virtqemud.service") == (0, "ActiveState=active\n", "")
+    fake.script(units={"m.service": {"enabled": "masked", "active": "inactive"}})
+    properties = "UnitFileState,ActiveState,LoadState,NoSuchProperty"
+    assert run("show", "-p", properties, "m.service", missing) == (
+        0,
+        "LoadState=masked\nActiveState=inactive\nUnitFileState=masked\n\n"
+        "LoadState=not-found\nActiveState=inactive\nUnitFileState=\n",
+        "",
+    )
+
+
+def test_bluevm_fakes_grubby_needs_root(tmp_path):
+    # /boot/loader/entries is 0700: without root the real grubby sees no
+    # entries, and mostly exits 0 all the same (T-NF-02)
+    denied = "grep: /boot/grub2/grubenv: Permission denied\n"
+    kernel = "/boot/vmlinuz-" + fakes.SysfsBuilder.KERNELS[0]
     for euid in (0, 1000):
         env, _builder = _reference_env(tmp_path / str(euid), euid=euid)
-        result = env.runner.run([hostrun.resolve_tool(env, "grubby"), call], check=False)
+        grubby = hostrun.resolve_tool(env, "grubby")
+
+        def run(*args, env=env, grubby=grubby):
+            env.active_step = "test"
+            result = env.runner.run([grubby, *args], check=False, mutating=len(args) == 2)
+            return result.returncode, result.stdout, result.stderr
+
+        before = fakes.tree_snapshot(env.root)
         if euid:
-            assert (result.returncode, result.stdout) == (1, "")
-            assert result.stderr == "grubby: /boot/loader/entries: Permission denied\n"
+            assert run("--info=ALL") == (0, "", denied)
+            assert run("--default-index") == (0, "\n", denied)
+            status, stdout, stderr = run("--update-kernel=ALL", "--args=quiet")
+            assert (status, stdout) == (0, "")
+            assert stderr.startswith(denied)
+            assert "/etc/kernel/cmdline: Permission denied\n" in stderr
+            error = denied + "The param %s is incorrect\n" % kernel
+            assert run("--update-kernel=" + kernel, "--args=quiet") == (1, "", error)
+            assert fakes.tree_snapshot(env.root) == before
         else:
-            assert (result.returncode, result.stderr) == (0, "")
-            assert result.stdout.startswith("index=0\n" if call == "--info=ALL" else "0\n")
+            assert run("--info=ALL")[1].startswith("index=0\n")
+            assert run("--default-index") == (0, "0\n", "")
+            assert run("--update-kernel=ALL", "--args=x=1") == (0, "", "")
+            assert run("--update-kernel=" + kernel, "--args=x=2") == (0, "", "")
+            assert fakes.tree_snapshot(env.root) != before
 
 
 def test_bluevm_fakes_simple_fakes():
@@ -435,7 +514,7 @@ def test_bluevm_fakes_fake_runner_template(tmp_path):
     # check=True raises CommandError with the simulator's result
     with pytest.raises(hostrun.CommandError) as error:
         env.runner.run([systemctl, "is-active", "nothing.service"])
-    assert error.value.result.returncode == 3
+    assert error.value.result.returncode == 4
     # handlers replace single simulators
     seen = []
 
@@ -482,16 +561,16 @@ def test_bluevm_fakes_frozen_copy(tmp_path):
     # The copy holds the state at the fault point: the second reload never ran
     assert _reloads(frozen) == ["virtqemud.socket"]
     # Later writes reach only the original tree, and the fault fires only once
-    reload("libvirtd.service")
-    assert _reloads(env.root) == ["virtqemud.socket", "libvirtd.service"]
+    reload("virtqemud.service")
+    assert _reloads(env.root) == ["virtqemud.socket", "virtqemud.service"]
     assert _reloads(frozen) == ["virtqemud.socket"]
     passed = [(item["point"], item["path"].split()[-1], item["nth"]) for item in plan.passed]
     assert passed == [
         ("runner:before", "virtqemud.socket", 1),
         ("runner:after", "virtqemud.socket", 1),
         ("runner:before", "virtqemud.service", 1),
-        ("runner:before", "libvirtd.service", 1),
-        ("runner:after", "libvirtd.service", 1),
+        ("runner:before", "virtqemud.service", 2),
+        ("runner:after", "virtqemud.service", 1),
     ]
     assert {item["active_step"] for item in plan.passed} == {"reload"}
     # The copy is a whole host: links stay links, and the store would be in it
@@ -610,17 +689,17 @@ def test_bluevm_fakes_signals_at_points(tmp_path):
     env.active_step = "reload"
     env.signal_guard.raise_at("runner:before", signal.SIGTERM)
     # Outside the guard nothing fires
-    env.runner.run([systemctl, "try-reload-or-restart", "a.service"], mutating=True)
+    env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.socket"], mutating=True)
     assert env.cancel is None
     with env.signal_guard():
-        env.runner.run([systemctl, "try-reload-or-restart", "b.service"], mutating=True)
+        env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.service"], mutating=True)
         # The call itself finishes; only check_cancel() raises
         assert env.cancel == signal.SIGTERM
         with pytest.raises(hostrun.Cancelled, match="SIGTERM"):
             env.check_cancel()
     assert env.signal_guard.entered == 1
     assert env.signal_guard.active == 0
-    assert _reloads(env.root) == ["a.service", "b.service"]
+    assert _reloads(env.root) == ["virtqemud.socket", "virtqemud.service"]
 
 
 ############

@@ -1,0 +1,491 @@
+{
+ "tool": "grubby-8.40-91.fc45.x86_64",
+ "about": "Random cases of a differential test with 400 cases",
+ "recorded": "22 December 2026 in a disposable Fedora 45 VM; every id is a placeholder",
+ "cases": [
+  {
+   "name": "random case 7",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.10.1-300.fc45.x86_64\"\nargs=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb iommu quiet $tuned_params\"\nroot=\"/dev/mapper/fedora-root\"\ninitrd=\"/boot/initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb iommu quiet\"\nroot=\"/dev/mapper/fedora-root\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "1\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb iommu quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": "title Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.10.1-300.fc45.x86_64\nlinux /vmlinuz-7.10.1-300.fc45.x86_64\ninitrd /initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\noptions root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb iommu quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=iommu=off"
+     ],
+     "files": {
+      "/etc/kernel/cmdline": "root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb iommu quiet\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0",
+      "--args=iommu=off"
+     ],
+     "info": {
+      "9": "args=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet iommu=off"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=iommu=off"
+     ],
+     "info": {
+      "2": "args=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet $tuned_params iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": {
+       "4": "options root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet $tuned_params iommu=off"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet iommu=off"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 78",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.2.11-300.bluetest.fc45.x86_64\"\nargs=\"$kernelopts $tuned_params\"\ninitrd=\"/boot/initramfs-7.2.11-300.bluetest.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.2.11-300.bluetest.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.bluetest.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rhgb intel_iommu=on quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb intel_iommu=on quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.bluetest.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.bluetest.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.bluetest.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.bluetest.fc45.x86_64\ninitrd /initramfs-7.2.11-300.bluetest.fc45.x86_64.img $tuned_initrd\noptions $kernelopts $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet crashkernel=2G-64G:256M,64G-:512M\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet crashkernel=2G-64G:256M,64G-:512M \n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "8": "args=\"ro rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet crashkernel=2G-64G:256M,64G-:512M intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet crashkernel=2G-64G:256M,64G-:512M intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "8": "args=\"ro rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "files": {
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet crashkernel=2G-64G:256M,64G-:512M\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet crashkernel=2G-64G:256M,64G-:512M"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 130",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64\"\nargs=\"ro rhgb quiet iommu=soft $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64.conf": "title Fedora Linux (7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64) 45 (Workstation Edition)\nversion 7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64\nlinux /vmlinuz-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64\ninitrd /initramfs-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=soft $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet modprobe.blacklist=nouveau\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet modprobe.blacklist=nouveau \n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=rhgb quiet"
+     ],
+     "info": {
+      "2": "args=\"ro iommu=soft $tuned_params\"",
+      "9": "args=\"ro \""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=soft $tuned_params"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"modprobe.blacklist=nouveau\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 modprobe.blacklist=nouveau"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0",
+      "--args=rhgb quiet"
+     ],
+     "info": {
+      "9": "args=\"ro rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on iommu=pt"
+     ]
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=rd.lvm.lv=fedora/swap",
+      "--args=intel_iommu=on iommu=pt"
+     ],
+     "info": {
+      "2": "args=\"ro $tuned_params intel_iommu=on iommu=pt\"",
+      "9": "args=\"ro rhgb quiet intel_iommu=on iommu=pt\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet intel_iommu=on iommu=pt"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc3.20261125gitabcdef123456.32.fc46.x86_64.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 $tuned_params intel_iommu=on iommu=pt"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"modprobe.blacklist=nouveau intel_iommu=on iommu=pt\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 modprobe.blacklist=nouveau intel_iommu=on iommu=pt"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 138",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.10.1-300.fc45.x86_64\"\nargs=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb rhgb quiet $tuned_params\"\nroot=\"/dev/mapper/fedora-root\"\ninitrd=\"/boot/initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root console=ttyS0,115200 rd.lvm.lv=fedora/swap rhgb quiet intel_iommu=on iommu=off\"\nroot=\"/dev/mapper/fedora-root\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root console=ttyS0,115200 rd.lvm.lv=fedora/swap rhgb quiet intel_iommu=on iommu=off\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": "title Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.10.1-300.fc45.x86_64\nlinux /vmlinuz-7.10.1-300.fc45.x86_64\ninitrd /initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\noptions root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=console"
+     ],
+     "info": {
+      "9": "args=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet intel_iommu=on iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb quiet intel_iommu=on iommu=off"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.10.1-300.fc45.x86_64",
+      "--remove-args=rhgb quiet",
+      "--args=vfio-pci.ids=10de:2482,10de:228b"
+     ],
+     "info": {
+      "2": "args=\"ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb $tuned_params vfio-pci.ids=10de:2482,10de:228b\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": {
+       "4": "options root=/dev/mapper/fedora-root ro resume=/dev/mapper/fedora-swap rd.lvm.lv=fedora/root rd.lvm.lv=fedora/swap rhgb $tuned_params vfio-pci.ids=10de:2482,10de:228b"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 193",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc10.90.fc46.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.4.0-0.rc10.90.fc46.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.4.0-0.rc10.90.fc46.x86_64.img\"\ntitle=\"Fedora Linux (7.4.0-0.rc10.90.fc46.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc10.90.fc46.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc10.90.fc46.x86_64.conf": "title Fedora Linux (7.4.0-0.rc10.90.fc46.x86_64) 45 (Workstation Edition)\nversion 7.4.0-0.rc10.90.fc46.x86_64\nlinux /vmlinuz-7.4.0-0.rc10.90.fc46.x86_64\ninitrd /initramfs-7.4.0-0.rc10.90.fc46.x86_64.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\n\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=amd_iommu=off"
+     ],
+     "files": {
+      "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.4.0-0.rc10.90.fc46.x86_64",
+      "--remove-args=rd.driver.blacklist=nouveau",
+      "--args=iommu=off"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-0.rc10.90.fc46.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 279",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-6.1.0-gone",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.10.1-300.fc45.x86_64\"\nargs=\"ro rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.4.0-64.fc46.x86_64\"\nargs=\"ro rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.4.0-64.fc46.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.4.0-64.fc46.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-64.fc46.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=3\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": "title Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.10.1-300.fc45.x86_64\nlinux /vmlinuz-7.10.1-300.fc45.x86_64\ninitrd /initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64\nlinux /vmlinuz-7.3.10-300.fc45.x86_64\ninitrd /initramfs-7.3.10-300.fc45.x86_64.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-64.fc46.x86_64.conf": "title Fedora Linux (7.4.0-64.fc46.x86_64) 45 (Workstation Edition)\nversion 7.4.0-64.fc46.x86_64\nlinux /vmlinuz-7.4.0-64.fc46.x86_64\ninitrd /initramfs-7.4.0-64.fc46.x86_64.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.3.10-300.fc45.x86_64",
+      "--remove-args=nouveau.modeset"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "random case 280",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.4.0-64.fc46.x86_64\"\nargs=\"ro rhgb quiet iommu=pt rhgb intel_iommu=off\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.4.0-64.fc46.x86_64.img\"\ntitle=\"Fedora Linux (7.4.0-64.fc46.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-64.fc46.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64+debug\"\nargs=\"ro rhgb quiet iommu=pt rhgb intel_iommu=off\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64+debug.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64+debug) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug\"\nindex=2\nkernel=\"/boot/vmlinuz-7.2.11-301.fc45.x86_64\"\nargs=\"$kernelopts\"\ninitrd=\"/boot/initramfs-7.2.11-301.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-301.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-301.fc45.x86_64\"\nindex=3\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"ro rhgb quiet iommu=pt rhgb intel_iommu=off\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=4\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rhgb quiet iommu=pt rhgb intel_iommu=off\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=pt rhgb intel_iommu=off\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.fc45.x86_64\ninitrd /initramfs-7.2.11-300.fc45.x86_64.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=pt rhgb intel_iommu=off\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-301.fc45.x86_64.conf": "title Fedora Linux (7.2.11-301.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-301.fc45.x86_64\nlinux /vmlinuz-7.2.11-301.fc45.x86_64\ninitrd /initramfs-7.2.11-301.fc45.x86_64.img\noptions $kernelopts\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64+debug) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64+debug\nlinux /vmlinuz-7.3.10-300.fc45.x86_64+debug\ninitrd /initramfs-7.3.10-300.fc45.x86_64+debug.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=pt rhgb intel_iommu=off\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-64.fc46.x86_64.conf": "title Fedora Linux (7.4.0-64.fc46.x86_64) 45 (Workstation Edition)\nversion 7.4.0-64.fc46.x86_64\nlinux /vmlinuz-7.4.0-64.fc46.x86_64\ninitrd /initramfs-7.4.0-64.fc46.x86_64.img\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=pt rhgb intel_iommu=off\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet iommu=pt rhgb intel_iommu=off\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=rhgb quiet"
+     ],
+     "info": {
+      "2": "args=\"ro iommu=pt intel_iommu=off\"",
+      "9": "args=\"ro iommu=pt intel_iommu=off\"",
+      "22": "args=\"ro iommu=pt intel_iommu=off\"",
+      "29": "args=\"ro iommu=pt intel_iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt intel_iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt intel_iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt intel_iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.4.0-64.fc46.x86_64.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt intel_iommu=off"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"iommu=pt intel_iommu=off\""
+      },
+      "/etc/kernel/cmdline": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt intel_iommu=off\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=iommu=off"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "random case 337",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.2-301.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64+debug\"\nargs=\"ro iommu=soft rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64+debug.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64+debug) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.2-301.fc45.x86_64\"\nargs=\"ro rhgb quiet iommu=soft $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.2-301.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.3.2-301.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.2-301.fc45.x86_64\"\n",
+    "index": "1\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64+debug) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64+debug\nlinux /vmlinuz-7.3.10-300.fc45.x86_64+debug\ninitrd /initramfs-7.3.10-300.fc45.x86_64+debug.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=soft rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.2-301.fc45.x86_64.conf": "title Fedora Linux (7.3.2-301.fc45.x86_64) 45 (Workstation Edition)\nversion 7.3.2-301.fc45.x86_64\nlinux /vmlinuz-7.3.2-301.fc45.x86_64\ninitrd /initramfs-7.3.2-301.fc45.x86_64.img $tuned_initrd\noptions ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet iommu=soft $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"iommu=pt rhgb quiet nvidia-drm.modeset=1 intel_iommu=off\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 iommu=pt rhgb quiet nvidia-drm.modeset=1 intel_iommu=off\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=iommu=off"
+     ]
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=iommu=off"
+     ],
+     "info": {
+      "2": "args=\"ro rhgb quiet $tuned_params iommu=off\"",
+      "9": "args=\"ro rhgb quiet $tuned_params iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64+debug.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet $tuned_params iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.2-301.fc45.x86_64.conf": {
+       "4": "options ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet $tuned_params iommu=off"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet nvidia-drm.modeset=1 intel_iommu=off iommu=off\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "ro root=UUID=0a1b2c3d-1111-4222-8333-444455556666 rhgb quiet nvidia-drm.modeset=1 intel_iommu=off iommu=off"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "random case 339",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.10.1-300.fc45.x86_64\"\nargs=\"ro rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rhgb quiet acpi_osi=\"Windows 2015\" acpi_osi=!Windows $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"intel_iommu=on,igfx_off ro rhgb quiet nomodeset\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "0\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 intel_iommu=on,igfx_off ro rhgb quiet nomodeset\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.10.1-300.fc45.x86_64.conf": "title Fedora Linux (7.10.1-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.10.1-300.fc45.x86_64\nlinux /vmlinuz-7.10.1-300.fc45.x86_64\ninitrd /initramfs-7.10.1-300.fc45.x86_64.img $tuned_initrd\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64\nlinux /vmlinuz-7.3.10-300.fc45.x86_64\ninitrd /initramfs-7.3.10-300.fc45.x86_64.img $tuned_initrd\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet acpi_osi=\"Windows 2015\" acpi_osi=!Windows $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=iommu=off"
+     ],
+     "files": {
+      "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 intel_iommu=on,igfx_off ro rhgb quiet nomodeset\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.3.10-300.fc45.x86_64",
+      "--remove-args=iommu=off iommu=off"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "random case 364",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-6.1.0-gone",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.2.11-300.bluetest.fc45.x86_64\"\nargs=\"ro rhgb quiet $tuned_params\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.bluetest.fc45.x86_64.img $tuned_initrd\"\ntitle=\"Fedora Linux (7.2.11-300.bluetest.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.bluetest.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.bluetest.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.bluetest.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.bluetest.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.bluetest.fc45.x86_64\ninitrd /initramfs-7.2.11-300.bluetest.fc45.x86_64.img $tuned_initrd\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet $tuned_params\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+     "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet \n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=console=tty0 console=ttyS0,115200"
+     ],
+     "info": {
+      "2": "args=\"ro rhgb quiet $tuned_params console=tty0 console=ttyS0,115200\"",
+      "9": "args=\"ro rhgb quiet console=tty0 console=ttyS0,115200\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet console=tty0 console=ttyS0,115200"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.bluetest.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet $tuned_params console=tty0 console=ttyS0,115200"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet console=tty0 console=ttyS0,115200\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rhgb quiet console=tty0 console=ttyS0,115200"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.2.11-300.bluetest.fc45.x86_64",
+      "--args=console=tty0 console=ttyS0,115200"
+     ]
+    }
+   ]
+  }
+ ]
+}

@@ -81,9 +81,13 @@ def _proc_link(builder, hostpath, target):
     os.symlink(target, builder.local(hostpath))
 
 
-def _process(builder, pid, comm, exe=None, fds=()):
+def _process(builder, pid, comm, exe=None, fds=(), inner=()):
+    """A process; ``inner``: its numbers in the PID namespaces of a container"""
     if comm is not None:
         builder.write("/proc/%d/comm" % pid, comm + "\n")
+        pids = "".join("\t%d" % number for number in (pid, *inner))
+        lines = ["Name:\t" + comm, "Pid:\t%d" % pid, "NStgid:" + pids, "NSpid:" + pids]
+        builder.write("/proc/%d/status" % pid, "\n".join(lines) + "\n", mode=0o444)
     if exe:
         _proc_link(builder, "/proc/%d/exe" % pid, exe)
     for number, target in enumerate(fds):
@@ -97,7 +101,7 @@ def _must_not_run(argv, _input_bytes):
 
 
 def _owner(env, name):
-    """Let rpm name ``name`` as the package of grubby; None: no package"""
+    """Let rpm name ``name``, or each one of a list, as the package of grubby; None: no package"""
     files = {} if name is None else {"/usr/bin/grubby": name}
     fakes.FakeRpm(env).state.save({"packages": {}, "files": files})
 
@@ -112,7 +116,7 @@ def _entry_options(builder, kver, options):
     with open(builder.local(path), encoding="utf-8") as f:
         lines = f.read().splitlines()
     lines = ["options " + options if line.startswith("options ") else line for line in lines]
-    builder.write(path, "\n".join(lines) + "\n", mode=0o600)
+    builder.write(path, "\n".join(lines) + "\n")
 
 
 ###########
@@ -133,6 +137,7 @@ def test_bluevm_hostinspect_read_only(tmp_path, euid):
         "kernel_cmdline": (env.hostfs,),
         "etc_cmdline": (env.hostfs,),
         "grub_cmdline": (env.hostfs,),
+        "mkconfig_cmdline": (env.hostfs,),
         "parse_grubby_info": ("index=0\n",),
         "kernel_present": (env.hostfs, NEWEST),
         "installed_kernels": (env.hostfs,),
@@ -266,7 +271,9 @@ def test_bluevm_hostinspect_cmdline_files(tmp_path, caplog):
     env, builder = _host(tmp_path, euid=1000)
     booted = hostinspect.kernel_cmdline(env.hostfs)
     assert booted == ["BOOT_IMAGE=(hd0,gpt2)/vmlinuz-" + NEWEST] + ENTRY_ARGS
+    assert hostinspect.etc_cmdline(env.hostfs) == ENTRY_ARGS
     # A missing file is None, an empty one is []
+    builder.remove("/etc/kernel/cmdline")
     assert hostinspect.etc_cmdline(env.hostfs) is None
     builder.write("/etc/kernel/cmdline", "\n")
     assert hostinspect.etc_cmdline(env.hostfs) == []
@@ -290,12 +297,20 @@ def test_bluevm_hostinspect_cmdline_files(tmp_path, caplog):
     for text, expected in cases:
         _grub_defaults(builder, text)
         assert hostinspect.grub_cmdline(env.hostfs) == expected, text
+    # grub2-mkconfig writes one more variable into the boot entries
+    text = 'GRUB_CMDLINE_LINUX_DEFAULT="quiet x=1"\n'
+    _grub_defaults(builder, text)
+    assert hostinspect.mkconfig_cmdline(env.hostfs) == ["quiet", "x=1"]
+    _grub_defaults(builder, text + "GRUB_CMDLINE_LINUX=rhgb\n")
+    assert hostinspect.mkconfig_cmdline(env.hostfs) == ["rhgb", "quiet", "x=1"]
     assert _warnings(caplog) == []
     _grub_defaults(builder, 'GRUB_CMDLINE_LINUX="no end\n')
     assert hostinspect.grub_cmdline(env.hostfs) is None
     assert _warnings(caplog) == ["Could not parse /etc/default/grub: No closing quotation"]
+    assert hostinspect.mkconfig_cmdline(env.hostfs) == []
     builder.remove("/etc/default/grub")
     assert hostinspect.grub_cmdline(env.hostfs) is None
+    assert hostinspect.mkconfig_cmdline(env.hostfs) == []
 
 
 ######################
@@ -344,10 +359,13 @@ def test_bluevm_hostinspect_parse_grubby_info():
     assert second.title == 'A "quoted" title'
     assert (third.kernel, third.args, third.initrd, third.entry_id) == (None, [], None, None)
 
-    # root= is not added a second time; other lines are ignored
-    text = 'junk\nkernel="/boot/lost"\nindex=4\nargs="root=/dev/a ro"\nroot="/dev/a"\nnon linux\n'
+    # Of two root= arguments the first one has the line, and none gets lost;
+    # other lines are ignored
+    text = 'junk\nkernel="/boot/lost"\nindex=4\nargs="ro root=/dev/b"\nroot="/dev/a"\nnon linux\n'
     entries = hostinspect.parse_grubby_info(text)
-    assert [(entry.index, entry.args) for entry in entries] == [(4, ["root=/dev/a", "ro"])]
+    assert [(entry.index, entry.args) for entry in entries] == [
+        (4, ["root=/dev/a", "ro", "root=/dev/b"])
+    ]
     # Only the whole line counts
     assert not hostinspect.parse_grubby_info("index=0x\n index=1\nindex=1234567\n")
     for text in (None, "", "\n"):
@@ -360,6 +378,7 @@ def test_bluevm_hostinspect_boot_snapshot_root(tmp_path, caplog):
     assert boot.backend == hostinspect.BACKEND_GRUBBY_BLS == "grubby-bls"
     assert not boot.reasons
     assert not boot.notes
+    assert boot.complete
     assert boot.uki is False
     kernels = ["/boot/vmlinuz-" + kver for kver in (NEWEST, MIDDLE, OLDEST)]
     assert [entry.kernel for entry in boot.entries] == kernels + [RESCUE_KERNEL]
@@ -367,7 +386,7 @@ def test_bluevm_hostinspect_boot_snapshot_root(tmp_path, caplog):
     assert [entry.index for entry in boot.entries] == [0, 1, 2, 3]
     assert boot.entries[0].initrd == "/boot/initramfs-%s.img $tuned_initrd" % NEWEST
     assert (boot.default_index, boot.default_error) == (0, None)
-    assert boot.etc_kernel_cmdline is None
+    assert boot.etc_kernel_cmdline == ENTRY_ARGS
     assert boot.grub_cmdline_linux == ["rhgb", "quiet"]
     assert [kernel.kver for kernel in boot.kernels] == [NEWEST, MIDDLE, OLDEST]
     rescue = boot.rescue
@@ -375,8 +394,8 @@ def test_bluevm_hostinspect_boot_snapshot_root(tmp_path, caplog):
     # Nothing on the reference host is worth a warning
     assert _warnings(caplog) == []
 
-    builder.write("/etc/kernel/cmdline", "ro quiet\n")
-    assert hostinspect.boot_snapshot(env).etc_kernel_cmdline == ["ro", "quiet"]
+    builder.remove("/etc/kernel/cmdline")
+    assert hostinspect.boot_snapshot(env).etc_kernel_cmdline is None
 
 
 def test_bluevm_hostinspect_boot_snapshot_unprivileged(tmp_path):
@@ -393,6 +412,8 @@ def test_bluevm_hostinspect_boot_snapshot_unprivileged(tmp_path):
         "Needs root to check: unified kernel images in /boot/efi/EFI/Linux.",
         "Needs root to check: the boot entries in /boot/loader/entries.",
     ]
+    assert not boot.complete
+    assert boot.etc_kernel_cmdline == ENTRY_ARGS
     assert boot.grub_cmdline_linux == ["rhgb", "quiet"]
     # lstat() works without root: the images and the rescue entry's kernel
     assert [kernel.size for kernel in boot.kernels] == [len(b"fake initramfs")] * 3
@@ -412,6 +433,12 @@ def _set_grub(text):
     return lambda env, builder: _grub_defaults(builder, text)
 
 
+def _sdubby(env, builder):
+    """What the package sdubby installs instead of grubby"""
+    _owner(env, "sdubby")
+    builder.write("/etc/kernel/install.conf", "BOOT_ROOT=/boot/efi\n")
+
+
 def _broken_rpm(env, _builder):
     """An rpm that prints the right name, but fails"""
     env.runner.handlers["rpm"] = lambda argv, _input: fakes.command_result(argv, 1, "grubby")
@@ -425,7 +452,7 @@ BACKENDS = {
         ["ostree"],
     ),
     "ostree-layout": (_write_layout("ostree"), ["ostree"], ["ostree"]),
-    "sdubby-package": (lambda env, builder: _owner(env, "sdubby"), ["sdubby"], ["sdubby"]),
+    "sdubby": (_sdubby, ["sdubby"], ["sdubby"]),
     "sdubby-layout": (_write_layout("bls"), ["sdubby"], ["sdubby"]),
     "unknown-layout": (_write_layout("efistub"), ["sdubby"], ["sdubby"]),
     "auto-layout": (_write_layout("auto"), [], []),
@@ -452,13 +479,17 @@ BACKENDS = {
         [],
     ),
     "no-bls": (_set_grub("GRUB_ENABLE_BLSCFG=false\n"), ["no-bls"], ["no-bls"]),
-    "no-bls-unset": (_set_grub("GRUB_TIMEOUT=5\n"), ["no-bls"], ["no-bls"]),
-    "no-bls-comment": (_set_grub("# GRUB_ENABLE_BLSCFG=true\n"), ["no-bls"], ["no-bls"]),
-    "no-bls-file": (
-        lambda env, builder: builder.remove("/etc/default/grub"),
+    "no-bls-empty": (_set_grub("GRUB_ENABLE_BLSCFG=\n"), ["no-bls"], ["no-bls"]),
+    "no-bls-other": (_set_grub("GRUB_ENABLE_BLSCFG=True\n"), ["no-bls"], ["no-bls"]),
+    "no-bls-broken-file": (
+        _set_grub('GRUB_ENABLE_BLSCFG=true\nGRUB_CMDLINE_LINUX="no end\n'),
         ["no-bls"],
         ["no-bls"],
     ),
+    # Fedora's GRUB uses the BLS entries unless the file says otherwise
+    "bls-unset": (_set_grub("GRUB_TIMEOUT=5\n"), [], []),
+    "bls-comment": (_set_grub("# GRUB_ENABLE_BLSCFG=false\n"), [], []),
+    "bls-no-file": (lambda env, builder: builder.remove("/etc/default/grub"), [], []),
     "bls-quoted": (_set_grub('GRUB_ENABLE_BLSCFG="true"\n'), [], []),
     "no-grubby": (
         lambda env, builder: builder.remove("/usr/bin/grubby"),
@@ -472,6 +503,16 @@ BACKENDS = {
     ),
     "not-rpm": (lambda env, builder: _owner(env, None), ["not-rpm"], ["not-rpm"]),
     "other-package": (lambda env, builder: _owner(env, "mytools"), ["not-rpm"], ["not-rpm"]),
+    "two-packages": (
+        lambda env, builder: _owner(env, ["grubby", "mytools"]),
+        ["not-rpm"],
+        ["not-rpm"],
+    ),
+    "sdubby-and-grubby": (
+        lambda env, builder: _owner(env, ["grubby", "sdubby"]),
+        ["sdubby"],
+        ["sdubby"],
+    ),
     "no-rpm": (lambda env, builder: builder.remove("/usr/bin/rpm"), ["not-rpm"], ["not-rpm"]),
     "broken-rpm": (_broken_rpm, ["not-rpm"], ["not-rpm"]),
 }
@@ -487,6 +528,7 @@ def test_bluevm_hostinspect_boot_backends(tmp_path, name, euid):
     reasons = unprivileged if euid else as_root
     assert boot.reasons == reasons
     assert boot.backend == (reasons[0] if reasons else "grubby-bls")
+    assert boot.complete is not bool(euid)
     if euid:
         assert boot.uki is (True if name == "uki-layout" else None)
         assert boot.default_error == "needs root"
@@ -499,7 +541,7 @@ def test_bluevm_hostinspect_boot_backend_order(tmp_path):
     builder.write("/run/ostree-booted", "")
     _write_layout("uki")(env, builder)
     _owner(env, "sdubby")
-    builder.remove("/etc/default/grub")
+    _grub_defaults(builder, "'")
     boot = hostinspect.boot_snapshot(env)
     assert boot.reasons == ["ostree", "sdubby", "uki", "no-bls"]
     assert boot.backend == "ostree"
@@ -509,25 +551,19 @@ def test_bluevm_hostinspect_boot_backend_order(tmp_path):
 
 
 def test_bluevm_hostinspect_boot_kernelopts(tmp_path):
-    # grubby may print the value of $kernelopts, so the entry file decides
     env, builder = _host(tmp_path)
     _entry_options(builder, OLDEST, "$kernelopts $tuned_params")
-    expanded = fakes.FakeGrubby.info_text(
-        [dict(entry, options="root=/dev/a ro") for entry in fakes.FakeGrubby(env).entries()]
-    )
-
-    def grubby(argv, input_bytes):
-        if argv[1:] == ["--info=ALL"]:
-            return fakes.command_result(argv, 0, expanded)
-        return fakes.FakeGrubby(env)(argv, input_bytes)
-
-    env.runner.handlers["grubby"] = grubby
     boot = hostinspect.boot_snapshot(env)
-    assert boot.entries[2].args == ["root=/dev/a", "ro"]
+    assert boot.entries[2].args == ["$kernelopts", "$tuned_params"]
+    assert boot.reasons == ["kernelopts"]
+    # grubby prints the value when grubenv has one, so the entry file decides
+    fakes.FakeGrubby(env).script(kernelopts="root=/dev/a ro")
+    boot = hostinspect.boot_snapshot(env)
+    assert boot.entries[2].args == ["root=/dev/a", "ro", "$tuned_params"]
     assert boot.reasons == ["kernelopts"]
     # A word that only contains the name, or a file that is no entry
     _entry_options(builder, OLDEST, "ro x$kernelopts")
-    builder.write("/boot/loader/entries/old.conf.bak", "options $kernelopts\n", mode=0o600)
+    builder.write("/boot/loader/entries/old.conf.bak", "options $kernelopts\n")
     assert not hostinspect.boot_snapshot(env).reasons
 
 
@@ -538,6 +574,7 @@ def test_bluevm_hostinspect_boot_unreadable(tmp_path):
     boot = hostinspect.boot_snapshot(env)
     assert boot.uki is None
     assert not boot.reasons
+    assert not boot.complete
     assert len(boot.notes) == 1
     assert boot.notes[0].startswith("Could not check for unified kernel images: ")
     builder.remove("/boot/efi/EFI/Linux")
@@ -548,9 +585,89 @@ def test_bluevm_hostinspect_boot_unreadable(tmp_path):
     boot = hostinspect.boot_snapshot(env)
     assert boot.entries == entries == []
     assert not boot.reasons
+    assert not boot.complete
     assert len(boot.notes) == 1
     assert boot.notes[0].startswith("Could not check the boot entries for $kernelopts: ")
-    assert boot.default_error == "grubby --default-index printed no index: ''"
+    assert boot.default_error == "the saved default entry names no boot entry"
+
+
+def test_bluevm_hostinspect_boot_order(tmp_path):
+    # grubby sorts the entries by file name, and not by their age: entry 0
+    # is one of an older installation here
+    env, builder = _host(tmp_path)
+    old = "/boot/loader/entries/c0ffee00c0ffee00c0ffee00c0ffee00-6.1.0.conf"
+    builder.write(old, "title Old\nlinux /vmlinuz-6.1.0\noptions root=/dev/a ro\n")
+    boot = hostinspect.boot_snapshot(env)
+    assert boot.entries[0].kernel == "/boot/vmlinuz-6.1.0"
+    # Without a saved entry GRUB starts this one, but the newest kernel is another one
+    assert boot.default_index == 0
+    assert boot.kernels[0].kver == NEWEST
+    builder.default_entry(NEWEST)
+    assert hostinspect.boot_snapshot(env).default_index == 1
+
+
+# name: (prepare(env, builder), default_error)
+GRUB_DEFAULTS = {
+    "number": (
+        lambda env, builder: builder.grub_defaults(GRUB_DEFAULT="1"),
+        "GRUB_DEFAULT is '1' in /etc/default/grub, so GRUB does not start the saved entry",
+    ),
+    "title": (
+        lambda env, builder: builder.grub_defaults(GRUB_DEFAULT="'Fedora \x1b'"),
+        "GRUB_DEFAULT is 'Fedora \\x1b' in /etc/default/grub, so GRUB does not start the saved "
+        "entry",
+    ),
+    "empty": (
+        lambda env, builder: builder.grub_defaults(GRUB_DEFAULT=""),
+        "GRUB_DEFAULT is '' in /etc/default/grub, so GRUB does not start the saved entry",
+    ),
+    "unset": (
+        lambda env, builder: builder.grub_defaults(GRUB_DEFAULT=None),
+        "GRUB_DEFAULT is not set in /etc/default/grub, so GRUB starts the first entry, not the "
+        "saved one",
+    ),
+    "no-file": (
+        lambda env, builder: builder.remove("/etc/default/grub"),
+        "GRUB_DEFAULT is not set in /etc/default/grub, so GRUB starts the first entry, not the "
+        "saved one",
+    ),
+    "broken-file": (_set_grub('GRUB_DEFAULT="saved\n'), "/etc/default/grub could not be read"),
+}
+
+
+@pytest.mark.parametrize("name", sorted(GRUB_DEFAULTS))
+def test_bluevm_hostinspect_grub_default(tmp_path, name):
+    # grubby names the saved entry whatever GRUB_DEFAULT is, so its answer
+    # says nothing about the next start then
+    prepare, error = GRUB_DEFAULTS[name]
+    env, builder = _host(tmp_path)
+    builder.default_entry(MIDDLE)
+    prepare(env, builder)
+    boot = hostinspect.boot_snapshot(env)
+    assert (boot.default_index, boot.default_error) == (None, error)
+    # The entries are read all the same, and grubby is not asked for the index
+    assert [entry.kernel for entry in boot.entries][-1] == RESCUE_KERNEL
+    assert ["/usr/bin/grubby", "--default-index"] not in env.runner.calls
+
+
+def test_bluevm_hostinspect_grub_savedefault(tmp_path):
+    env, builder = _host(tmp_path)
+    builder.default_entry(MIDDLE)
+    for value, notes in (("true", 1), ("false", 0), ("", 0), ("True", 0)):
+        builder.grub_defaults(GRUB_SAVEDEFAULT=value)
+        boot = hostinspect.boot_snapshot(env)
+        assert boot.default_index == 1
+        assert len(boot.notes) == notes, value
+        # The note is about the default entry, and hides no reason
+        assert boot.complete
+    builder.grub_defaults(GRUB_SAVEDEFAULT="true")
+    assert hostinspect.boot_snapshot(env).notes == [
+        "GRUB_SAVEDEFAULT is true in /etc/default/grub: an entry that is started by hand in the "
+        "boot menu becomes the default entry."
+    ]
+    # GRUB does not start the saved entry then, so nothing changes
+    builder.grub_defaults(GRUB_SAVEDEFAULT="true", GRUB_DEFAULT="0")
+    assert not hostinspect.boot_snapshot(env).notes
 
 
 @pytest.mark.parametrize(
@@ -621,10 +738,15 @@ DEFAULT_ERRORS = {
     "names-no-entry": (
         lambda env, builder: builder.default_entry("6.1.0-gone"),
         True,
-        "index -1 names no entry",
+        "the saved default entry names no boot entry",
     ),
     "past-the-end": (_grubby_answers("4\n"), True, "index 4 names no entry"),
-    "empty": (_grubby_answers("\n"), True, "grubby --default-index printed no index: ''"),
+    "negative": (
+        _grubby_answers("-1\n"),
+        True,
+        "grubby --default-index printed no index: '-1'",
+    ),
+    "empty": (_grubby_answers(""), True, "the saved default entry names no boot entry"),
     "junk": (
         _grubby_answers("0\nx\x1b"),
         True,
@@ -1088,7 +1210,8 @@ class _Policy:
     """
     A scripted policy: the domain that exec enters, and per
     (source, target, class) the denied permissions; ``permissive`` holds the
-    permissive source contexts. Every query is recorded.
+    permissive source contexts, and ``silent`` the (source, class) or
+    (source, class, permission) without an answer. Every query is recorded.
     """
 
     def __init__(self, domain=CALLER, denied=None, permissive=(), silent=()):
@@ -1104,20 +1227,27 @@ class _Policy:
 
     def access(self, scon, tcon, tclass, perms):
         self.queries.append((scon, tcon, tclass, tuple(perms)))
-        if (scon, tclass) in self.silent:
+        if {(scon, tclass), (scon, tclass, *perms)} & set(self.silent):
             return None
         denied = self.denied.get((scon, tcon, tclass), ())
-        assert set(denied) <= set(perms), "the check never asks for %s" % (denied,)
+        denied = [perm for perm in perms if perm in denied]
         return hostrun.AccessDecision(denied, permissive=scon in self.permissive)
 
     def decide(self, tmp_path):
         env = fakes.make_env(
             tmp_path, euid=1000, selinux_access=self.access, selinux_create=self.create
         )
-        return hostinspect.hook_exec_access(env)
+        decision = hostinspect.hook_exec_access(env)
+        if decision is not None:
+            # A denial that nobody asked for would prove nothing
+            for query, denied in self.denied.items():
+                asked = [perm for item in self.queries if item[:3] == query for perm in item[3]]
+                assert set(denied) <= set(asked), "the check never asks for %s" % (denied,)
+        return decision
 
 
 def _as_tuple(decision):
+    """What the decision says; exec_map and exec_selinuxfs test "unneeded" """
     return (
         decision.allowed,
         decision.denied,
@@ -1132,12 +1262,8 @@ def test_bluevm_hostinspect_exec_no_transition(tmp_path):
     assert _as_tuple(policy.decide(tmp_path)) == (True, [], False, "virtqemud_t", True)
     assert policy.queries == [
         (CALLER, HOOK, "process"),
-        (
-            CALLER,
-            HOOK,
-            "file",
-            ("execute", "execute_no_trans", "read", "open", "getattr", "map"),
-        ),
+        (CALLER, HOOK, "file", ("execute", "execute_no_trans", "read", "open", "getattr")),
+        (CALLER, HOOK, "file", ("map",)),
     ]
     # Every permission counts, execute_no_trans as well (S-NF-06)
     for perm in policy.queries[1][3]:
@@ -1158,12 +1284,13 @@ def test_bluevm_hostinspect_exec_transition(tmp_path):
         (CALLER, HOOK, "process"),
         (CALLER, HOOK, "file", ("execute", "read", "open", "getattr")),
         (CALLER, DOMAIN, "process", ("transition",)),
-        (DOMAIN, HOOK, "file", ("entrypoint", "read", "open", "getattr", "map")),
+        (DOMAIN, HOOK, "file", ("entrypoint", "read", "open", "getattr")),
         (DOMAIN, CALLER, "fd", ("use",)),
         (DOMAIN, CALLER, "fifo_file", ("read", "write")),
+        (DOMAIN, HOOK, "file", ("map",)),
     ]
     # Each single denial counts, and only its own source domain excuses it
-    for scon, tcon, tclass, perms in policy.queries[1:]:
+    for scon, tcon, tclass, perms in policy.queries[1:-1]:
         other = DOMAIN if scon == CALLER else CALLER
         for perm in perms:
             denied = {(scon, tcon, tclass): (perm,)}
@@ -1187,6 +1314,27 @@ def test_bluevm_hostinspect_exec_mixed(tmp_path):
         assert _as_tuple(decision) == (False, names, runs, "demo_hook_t", False)
 
 
+@pytest.mark.parametrize("domain", [CALLER, DOMAIN])
+def test_bluevm_hostinspect_exec_map(tmp_path, domain):
+    # Fedora 45 denies "map", and the kernel never asks for it: the decision
+    # names it and stays the same, also without an answer to that query
+    name = domain.split(":")[2]
+    query = (domain, HOOK, "file")
+    for permissive in ([], [domain]):
+        decision = _Policy(domain, {query: ("map",)}, permissive).decide(tmp_path)
+        assert _as_tuple(decision) == (True, [], False, name, domain == CALLER)
+        assert decision.unneeded == ["file:map"]
+        assert "unneeded=['file:map']" in repr(decision)
+        decision = _Policy(domain, {query: ("map", "open")}, permissive).decide(tmp_path)
+        expected = (False, ["file:open"], bool(permissive), name, domain == CALLER)
+        assert _as_tuple(decision) == expected
+        assert decision.unneeded == ["file:map"]
+    for silent in ([], [(domain, "file", "map")]):
+        decision = _Policy(domain, silent=silent).decide(tmp_path)
+        assert _as_tuple(decision) == (True, [], False, name, domain == CALLER)
+        assert not decision.unneeded
+
+
 def test_bluevm_hostinspect_exec_undetermined(tmp_path):
     # No answer from the policy is None, never "allowed"
     for domain in (None, "", "junk", "a:b", "a:b::s0"):
@@ -1206,16 +1354,17 @@ def test_bluevm_hostinspect_exec_selinuxfs(tmp_path):
     builder = fakes.SysfsBuilder(tmp_path / "root")
     classes = {
         "process": (2, {"transition": 2}),
+        # The numbers of the policy of Fedora 45, but for "entrypoint"
         "file": (
             6,
             {
                 "read": 2,
                 "getattr": 5,
-                "map": 10,
-                "execute": 14,
-                "execute_no_trans": 17,
-                "entrypoint": 18,
-                "open": 19,
+                "map": 11,
+                "execute": 15,
+                "open": 20,
+                "entrypoint": 27,
+                "execute_no_trans": 28,
             },
         ),
         "fd": (25, {"use": 1}),
@@ -1234,6 +1383,8 @@ def test_bluevm_hostinspect_exec_selinuxfs(tmp_path):
             assert index == "2"
             return scripted["domain"].encode("ascii") + b"\0"
         assert path == "/sys/fs/selinux/access"
+        if "recorded" in scripted:
+            return scripted["recorded"]
         allowed = 0xFFFFFFFF & ~scripted.get((scon, int(index)), 0)
         flags = 1 if scon == CALLER else 0
         return ("%x ffffffff 0 ffffffff 3 %x" % (allowed, flags)).encode("ascii")
@@ -1251,7 +1402,7 @@ def test_bluevm_hostinspect_exec_selinuxfs(tmp_path):
     assert decide(CALLER) == (True, [], False, "virtqemud_t", True)
     # virtqemud_t is permissive here, as on Fedora 45
     denied = ["file:execute_no_trans"]
-    assert decide(CALLER, file=(CALLER, 17)) == (False, denied, True, "virtqemud_t", True)
+    assert decide(CALLER, file=(CALLER, 28)) == (False, denied, True, "virtqemud_t", True)
     assert decide(DOMAIN) == (True, [], False, "demo_hook_t", False)
     assert decide(DOMAIN, fd=(DOMAIN, 1)) == (False, ["fd:use"], False, "demo_hook_t", False)
     # A class that the loaded policy does not define
@@ -1259,6 +1410,17 @@ def test_bluevm_hostinspect_exec_selinuxfs(tmp_path):
     scripted.clear()
     scripted["domain"] = DOMAIN
     assert hostinspect.hook_exec_access(env) is None
+    # What Fedora 45 answers for the hook, and for a program in /usr/bin
+    scripted["domain"] = CALLER
+    scripted["recorded"] = b"a0053 ffffffff 0 ffffffff 1 1"
+    decision = hostinspect.hook_exec_access(env)
+    denied = ["file:execute", "file:execute_no_trans"]
+    assert _as_tuple(decision) == (False, denied, True, "virtqemud_t", True)
+    assert decision.unneeded == ["file:map"]
+    scripted["recorded"] = b"80a4453 ffffffff 0 ffffffff 1 1"
+    decision = hostinspect.hook_exec_access(env)
+    assert _as_tuple(decision) == (True, [], False, "virtqemud_t", True)
+    assert not decision.unneeded
 
 
 #############################
@@ -1345,29 +1507,44 @@ def test_bluevm_hostinspect_container_environ(tmp_path, monkeypatch):
 def test_bluevm_hostinspect_package_managers(tmp_path):
     env, builder = _host(tmp_path)
     found = hostinspect.package_managers(env)
-    assert (found.busy, found.daemons) == ([], [])
-    busy = ["dnf", "dnf5", "dnf-3", "rpm", "yum", "kernel-install", "dracut", "grubby"]
-    for pid, comm in enumerate(busy, start=100):
-        _process(builder, pid, comm, exe="/usr/bin/python3.15")
+    assert (found.busy, found.daemons, found.commands) == ([], [], [])
+    # What works on boot files outside the rpm lock; two of them are scripts
+    busy = {"kernel-install": "kernel-install", "dracut": "bash", "grubby": "bash"}
+    for pid, (comm, program) in enumerate(busy.items(), start=100):
+        _process(builder, pid, comm, exe="/usr/bin/" + program)
+    # rpm's lock decides about these: the timer of Fedora runs a dnf5
+    # several times a day that changes nothing
+    commands = {"dnf": "dnf5", "dnf5": "dnf5", "yum": "dnf5", "dnf-3": "python3.15", "rpm": "rpm"}
+    for pid, (comm, program) in enumerate(commands.items(), start=150):
+        _process(builder, pid, comm, exe="/usr/bin/" + program)
     _process(builder, 200, "packagekitd", exe="/usr/libexec/packagekitd")
     # The kernel cuts comm to 15 characters
     _process(builder, 201, "dnf5daemon-serv", exe="/usr/bin/dnf5daemon-server")
     # Names that only look similar
     for pid, comm in enumerate(["dnf-automatic", "rpmdb", "grub", "packagekit"], start=300):
         _process(builder, pid, comm, exe="/usr/bin/" + comm)
-    found = hostinspect.package_managers(env)
-    assert found.busy == [
-        (pid, comm, "/usr/bin/python3.15") for pid, comm in enumerate(busy, start=100)
-    ]
-    assert found.daemons == [
-        (200, "packagekitd", "/usr/libexec/packagekitd"),
-        (201, "dnf5daemon-serv", "/usr/bin/dnf5daemon-server"),
-    ]
+    for euid in (0, 1000):
+        found = hostinspect.package_managers(fakes.make_env(tmp_path, euid=euid))
+        exe = (lambda path: path) if euid == 0 else (lambda path: None)
+        assert found.busy == [
+            (pid, comm, exe("/usr/bin/" + program))
+            for pid, (comm, program) in enumerate(busy.items(), start=100)
+        ]
+        assert found.commands == [
+            (pid, comm, exe("/usr/bin/" + program))
+            for pid, (comm, program) in enumerate(commands.items(), start=150)
+        ]
+        assert found.daemons == [
+            (200, "packagekitd", exe("/usr/libexec/packagekitd")),
+            (201, "dnf5daemon-serv", exe("/usr/bin/dnf5daemon-server")),
+        ]
 
 
 def test_bluevm_hostinspect_package_managers_exe(tmp_path):
     # A process can rename itself: root also looks at the executable
     env, builder = _host(tmp_path)
+    _process(builder, 8, "worker", exe="/usr/bin/kernel-install")
+    _process(builder, 9, "worker", exe="/usr/bin/kernel-install (deleted)")
     _process(builder, 10, "worker", exe="/usr/bin/dnf5")
     _process(builder, 11, "worker", exe="/usr/bin/rpm (deleted)")
     _process(builder, 12, "worker", exe="/usr/bin/dnf5daemon-server")
@@ -1377,15 +1554,49 @@ def test_bluevm_hostinspect_package_managers_exe(tmp_path):
     builder.mkdir("/proc/15")
     found = hostinspect.package_managers(env)
     assert found.busy == [
+        (8, "worker", "/usr/bin/kernel-install"),
+        (9, "worker", "/usr/bin/kernel-install (deleted)"),
+    ]
+    assert found.commands == [
         (10, "worker", "/usr/bin/dnf5"),
         (11, "worker", "/usr/bin/rpm (deleted)"),
     ]
     assert found.daemons == [(12, "worker", "/usr/bin/dnf5daemon-server")]
     # Without root only comm counts, and exe is never read
-    _process(builder, 16, "dnf5", exe="/usr/bin/dnf5")
+    _process(builder, 16, "dracut", exe="/usr/bin/bash")
     user = fakes.make_env(tmp_path, euid=1000)
     found = hostinspect.package_managers(user)
-    assert (found.busy, found.daemons) == ([(16, "dnf5", None)], [])
+    assert (found.busy, found.daemons, found.commands) == ([(16, "dracut", None)], [], [])
+
+
+@pytest.mark.parametrize("euid", [0, 1000])
+def test_bluevm_hostinspect_package_managers_containers(tmp_path, euid):
+    # A container has its own files and its own rpm lock. Its processes have
+    # a number in each PID namespace below that of the host.
+    env, builder = _host(tmp_path, euid=euid)
+    names = ["dracut", "grubby", "kernel-install", "dnf5", "rpm", "packagekitd"]
+    for pid, comm in enumerate(names, start=500):
+        _process(builder, pid, comm, exe="/usr/bin/" + comm, inner=(pid - 499,))
+        # A container in a container
+        _process(builder, pid + 100, comm, exe="/usr/bin/" + comm, inner=(pid - 300, 7))
+    found = hostinspect.package_managers(env)
+    assert (found.busy, found.daemons, found.commands) == ([], [], [])
+    # The same programs on the host; the last one ended before the read
+    for pid, comm in enumerate(names, start=700):
+        _process(builder, pid, comm)
+    builder.remove("/proc/702/status")
+    found = hostinspect.package_managers(env)
+    assert found.busy == [(pid, comm, None) for pid, comm in enumerate(names[:3], start=700)]
+    assert found.commands == [(703, "dnf5", None), (704, "rpm", None)]
+    assert found.daemons == [(705, "packagekitd", None)]
+
+
+def test_bluevm_hostinspect_package_managers_forged_status(tmp_path):
+    # The kernel escapes only line feeds in the name of a process
+    env, builder = _host(tmp_path)
+    _process(builder, 20, "x\rNSpid:\t1 2", exe="/usr/bin/kernel-install")
+    found = hostinspect.package_managers(env)
+    assert [pid for pid, _comm, _exe in found.busy] == [20]
 
 
 def test_bluevm_hostinspect_service_state(tmp_path):
@@ -1501,6 +1712,78 @@ def _host_text(builder, hostpath):
         return f.read()
 
 
+def _entry_text(builder, kver):
+    name = "0-rescue" if kver == RESCUE_KVER else kver
+    return _host_text(builder, "/boot/loader/entries/%s-%s.conf" % (fakes.MACHINE_ID, name))
+
+
+def test_bluevm_hostinspect_fake_boot_files(tmp_path):
+    # The boot files of a clean Fedora 45: only root can enter the directory,
+    # but the files in it are world-readable
+    _env, builder = _host(tmp_path)
+    directory = "/boot/loader/entries"
+    assert stat.S_IMODE(os.stat(builder.local(directory)).st_mode) == 0o700
+    for name in os.listdir(builder.local(directory)):
+        mode = os.stat(builder.local(directory + "/" + name)).st_mode
+        assert stat.S_IMODE(mode) == 0o644, name
+    common = ["grub_users $grub_users", "grub_arg --unrestricted", "grub_class fedora", "", ""]
+    options = "options " + " ".join(ENTRY_ARGS) + " "
+    assert _entry_text(builder, NEWEST).split("\n") == [
+        "title Fedora Linux (%s) 45 (Workstation Edition)" % NEWEST,
+        "version " + NEWEST,
+        "linux /vmlinuz-" + NEWEST,
+        "initrd /initramfs-%s.img $tuned_initrd" % NEWEST,
+        options,
+        *common,
+    ]
+    rescue = _entry_text(builder, RESCUE_KVER).split("\n")
+    assert rescue[3:] == ["initrd /initramfs-%s.img" % RESCUE_KVER, options, *common]
+    assert _host_text(builder, "/etc/kernel/cmdline") == " ".join(ENTRY_ARGS) + " \n"
+    text = _host_text(builder, "/etc/default/grub")
+    assert text.startswith("GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' ")
+    for line in (
+        "GRUB_DEFAULT=saved",
+        'GRUB_CMDLINE_LINUX="rhgb quiet"',
+        "GRUB_ENABLE_BLSCFG=true",
+    ):
+        assert line in text.split("\n")
+
+
+def test_bluevm_hostinspect_fake_kernel_update(tmp_path):
+    env, builder = _host(tmp_path)
+    old = _entry_text(builder, OLDEST)
+    rescue = _entry_text(builder, RESCUE_KVER)
+    _grubby(env, "--update-kernel=ALL", "--args=x=1")
+    # A new builder, like in a test that starts from a recovered tree
+    fakes.SysfsBuilder(env.root).simulate_kernel_update("6.18.10-300.fc45.x86_64")
+    boot = hostinspect.boot_snapshot(env)
+    assert [entry.args[5:] for entry in boot.entries] == [
+        ["x=1", "$tuned_params"],
+        ["x=1", "$tuned_params"],
+        ["x=1", "$tuned_params"],
+        ["x=1", "$tuned_params"],
+        ["x=1"],
+    ]
+    # The new kernel is the newest one and the default one
+    assert [kernel.kver for kernel in boot.kernels][:2] == ["6.18.10-300.fc45.x86_64", NEWEST]
+    assert boot.entries[boot.default_index].kernel == "/boot/vmlinuz-6.18.10-300.fc45.x86_64"
+    assert "$tuned_initrd\n" in _entry_text(builder, "6.18.10-300.fc45.x86_64")
+    args = " ".join(ENTRY_ARGS) + " x=1"
+    assert _entry_text(builder, OLDEST) == old.replace(
+        " ".join(ENTRY_ARGS) + " ", args + " $tuned_params"
+    )
+    assert _entry_text(builder, RESCUE_KVER) == rescue.replace(" ".join(ENTRY_ARGS) + " ", args)
+    # The next update leaves the older entries as they are; without
+    # /etc/kernel/cmdline its arguments are those of the running kernel
+    before = _entry_text(builder, OLDEST)
+    builder.remove("/etc/kernel/cmdline")
+    builder.simulate_kernel_update("6.18.11-300.fc45.x86_64")
+    assert _entry_text(builder, OLDEST) == before
+    boot = hostinspect.boot_snapshot(env)
+    assert boot.entries[0].args == ENTRY_ARGS + ["$tuned_params"]
+    assert boot.etc_kernel_cmdline is None
+
+
 def test_bluevm_hostinspect_fake_grubby_info(tmp_path):
     # The form of "grubby --info=ALL" (fact F2.5): root= has its own line
     env, _builder = _host(tmp_path)
@@ -1531,25 +1814,79 @@ def test_bluevm_hostinspect_fake_grubby_args():
 
 def test_bluevm_hostinspect_fake_grubby_update_all(tmp_path):
     env, builder = _host(tmp_path)
-    before = fakes.host_tree(env.root)
     result = _grubby(env, "--update-kernel=ALL", "--args=intel_iommu=on iommu=pt")
-    assert result.returncode == 0
+    assert (result.returncode, result.stderr) == (0, "")
     assert _options(env) == [["intel_iommu=on", "iommu=pt"]] * 4
-    # The seed of /etc/kernel/cmdline is entry 0 before the change, root= included
-    seeded = ENTRY_ARGS + ["intel_iommu=on", "iommu=pt"]
-    assert _host_text(builder, "/etc/kernel/cmdline") == " ".join(seeded) + "\n"
     boot = hostinspect.boot_snapshot(env)
-    assert boot.etc_kernel_cmdline == seeded
+    assert boot.etc_kernel_cmdline == ENTRY_ARGS + ["intel_iommu=on", "iommu=pt"]
     assert boot.grub_cmdline_linux == ["rhgb", "quiet", "intel_iommu=on", "iommu=pt"]
     # The other variables and the modes stay
-    assert "GRUB_ENABLE_BLSCFG=true\n" in _host_text(builder, "/etc/default/grub")
+    text = _host_text(builder, "/etc/default/grub")
+    assert text.replace(" intel_iommu=on iommu=pt", "") == _defaults_text(builder)
     entry = "/boot/loader/entries/%s-%s.conf" % (fakes.MACHINE_ID, NEWEST)
-    assert stat.S_IMODE(os.stat(builder.local(entry)).st_mode) == 0o600
-    # The inverse call brings back all but the seeded file
+    assert stat.S_IMODE(os.stat(builder.local(entry)).st_mode) == 0o644
+    # The inverse call brings back all arguments
     _grubby(env, "--update-kernel=ALL", "--remove-args=intel_iommu=on iommu=pt")
+    assert _options(env) == [[]] * 4
     assert hostinspect.etc_cmdline(env.hostfs) == ENTRY_ARGS
-    builder.remove("/etc/kernel")
+    assert _host_text(builder, "/etc/default/grub") == _defaults_text(builder)
+    # An update without arguments changes nothing
+    before = fakes.host_tree(env.root)
+    assert _grubby(env, "--update-kernel=ALL").returncode == 0
     assert fakes.host_tree(env.root) == before
+
+
+def _defaults_text(builder):
+    """/etc/default/grub of the reference host"""
+    return "".join("%s=%s\n" % item for item in builder.GRUB_DEFAULTS.items())
+
+
+def test_bluevm_hostinspect_fake_grubby_seed(tmp_path):
+    # A missing /etc/kernel/cmdline is created from the last entry, root=
+    # included: that is the rescue entry, or without it the oldest kernel
+    env, builder = _host(tmp_path)
+    builder.simulate_kernel_update("6.18.10-300.fc45.x86_64")
+    _entry_options(builder, OLDEST, "root=/dev/oldest ro $tuned_params")
+    _entry_options(builder, "0-rescue", "root=/dev/rescue ro")
+    for root in (["root=/dev/rescue", "ro"], ["root=/dev/oldest", "ro", "$tuned_params"]):
+        builder.remove("/etc/kernel")
+        _grubby(env, "--update-kernel=ALL", "--args=x=1")
+        assert _host_text(builder, "/etc/kernel/cmdline") == " ".join([*root, "x=1"]) + "\n"
+        path = builder.local("/etc/kernel/cmdline")
+        assert stat.S_IMODE(os.stat(path).st_mode) == 0o644
+        _grubby(env, "--update-kernel=ALL", "--remove-args=x=1")
+        builder.remove("/boot/loader/entries/%s-0-rescue.conf" % fakes.MACHINE_ID)
+    # Without any entry the file holds only the new arguments
+    builder.remove("/etc/kernel")
+    builder.remove("/boot/loader/entries")
+    result = _grubby(env, "--update-kernel=ALL", "--args=x=1")
+    assert (result.returncode, "bad array subscript" in result.stderr) == (0, True)
+    assert _host_text(builder, "/etc/kernel/cmdline") == "x=1\n"
+    assert hostinspect.grub_cmdline(env.hostfs) == ["rhgb", "quiet", "x=1"]
+
+
+@pytest.mark.parametrize("value", ['""', '"  "', None])
+def test_bluevm_hostinspect_fake_grubby_empty_value(tmp_path, value):
+    # GRUB_CMDLINE_LINUX changes only when it holds something
+    env, builder = _host(tmp_path)
+    builder.grub_defaults(GRUB_CMDLINE_LINUX=value)
+    before = _host_text(builder, "/etc/default/grub")
+    assert _grubby(env, "--update-kernel=ALL", "--args=x=1").returncode == 0
+    assert _options(env) == [["x=1"]] * 4
+    assert _host_text(builder, "/etc/default/grub") == before
+
+
+def test_bluevm_hostinspect_fake_grubby_cmdline_lines(tmp_path):
+    env, builder = _host(tmp_path)
+    for text, expected in (
+        ("root=/dev/a ro\nquiet\n# a comment\n", "root=/dev/a ro x=1\n"),
+        ("", "x=1\n"),
+        ("\nquiet\n", "x=1\n"),
+        ("ro", "ro x=1\n"),
+    ):
+        builder.write("/etc/kernel/cmdline", text)
+        _grubby(env, "--update-kernel=ALL", "--args=x=1")
+        assert _host_text(builder, "/etc/kernel/cmdline") == expected, text
 
 
 def test_bluevm_hostinspect_fake_grubby_update_one(tmp_path):
@@ -1558,46 +1895,100 @@ def test_bluevm_hostinspect_fake_grubby_update_one(tmp_path):
     assert result.returncode == 0
     assert _options(env) == [[], [], [], ["x=1"]]
     # Only an ALL update touches the files
-    assert not os.path.exists(builder.local("/etc/kernel/cmdline"))
+    assert hostinspect.etc_cmdline(env.hostfs) == ENTRY_ARGS
     assert hostinspect.grub_cmdline(env.hostfs) == ["rhgb", "quiet"]
-    assert _grubby(env, "--update-kernel=/boot/vmlinuz-none", "--args=x").returncode == 1
-    for args in (
-        ["--update-kernel=ALL"],
-        ["--args=x"],
-        ["--update-kernel=ALL", "--args=x", "--y=1"],
-        ["--set-default=0"],
-    ):
-        assert _grubby(env, *args).returncode == 1
-    # An entry that uses $kernelopts is skipped
-    _entry_options(builder, NEWEST, "$kernelopts")
-    _grubby(env, "--update-kernel=ALL", "--args=y=2")
-    text = _host_text(builder, "/boot/loader/entries/%s-%s.conf" % (fakes.MACHINE_ID, NEWEST))
-    assert "options $kernelopts\n" in text
+    builder.remove("/etc/kernel/cmdline")
+    _grubby(env, "--update-kernel=" + RESCUE_KERNEL, "--args=x=2")
+    assert hostinspect.etc_cmdline(env.hostfs) is None
+    result = _grubby(env, "--update-kernel=/boot/vmlinuz-none", "--args=x")
+    assert (result.returncode, result.stderr) == (
+        1,
+        "The param /boot/vmlinuz-none is incorrect\n",
+    )
+    for args in (["--args=x"], ["--update-kernel=ALL", "--args=x", "--y=1"], ["--set-default=0"]):
+        assert _grubby(env, *args).stderr.startswith("Unknown fake grubby call"), args
     # Without /etc/default/grub the update goes on
     builder.remove("/etc/default/grub")
     assert _grubby(env, "--update-kernel=ALL", "--args=z").returncode == 0
     assert not os.path.exists(builder.local("/etc/default/grub"))
+    # Entries for one kernel change together
+    text = _entry_text(builder, NEWEST)
+    path = "/boot/loader/entries/%s-%s~debug.conf" % (fakes.MACHINE_ID, NEWEST)
+    builder.write(path, text)
+    _grubby(env, "--update-kernel=/boot/vmlinuz-" + NEWEST, "--args=y")
+    entries = fakes.FakeGrubby(env).entries()
+    assert [entry["id"][33:] for entry in entries][:2] == [NEWEST, NEWEST + "~debug"]
+    assert [entry["options"].endswith(" z y") for entry in entries] == [True, True] + [False] * 3
+
+
+def test_bluevm_hostinspect_fake_grubby_kernelopts(tmp_path):
+    env, builder = _host(tmp_path)
+    fake = fakes.FakeGrubby(env)
+    _entry_options(builder, NEWEST, "$kernelopts $tuned_params")
+    line = "options $kernelopts $tuned_params\n"
+    # An ALL update leaves the entry alone
+    _grubby(env, "--update-kernel=ALL", "--args=x=1")
+    assert line in _entry_text(builder, NEWEST)
+    assert hostinspect.boot_snapshot(env).entries[0].args == ["$kernelopts", "$tuned_params"]
+    # It changes the variable when grubenv has it, and --info prints that
+    fake.script(kernelopts="root=/dev/a ro")
+    _grubby(env, "--update-kernel=ALL", "--args=x=2")
+    assert line in _entry_text(builder, NEWEST)
+    args = ["root=/dev/a", "ro", "x=2", "$tuned_params"]
+    assert hostinspect.boot_snapshot(env).entries[0].args == args
+    # A call for this entry writes the value into it
+    _grubby(env, "--update-kernel=/boot/vmlinuz-" + NEWEST, "--args=y=3")
+    assert "options %s y=3\n" % " ".join(args) in _entry_text(builder, NEWEST)
 
 
 def test_bluevm_hostinspect_fake_grubby_failures(tmp_path):
-    env, builder = _host(tmp_path)
+    env, _builder = _host(tmp_path)
     fake = fakes.FakeGrubby(env)
     fake.script(update_failures=[0, 2, None])
     before = fakes.host_tree(env.root)
     args = ("--update-kernel=ALL", "--args=x=1")
     result = _grubby(env, *args)
-    assert (result.returncode, result.stderr) == (1, "fake grubby: failed after 0 entries\n")
+    assert (result.returncode, result.stderr) == (1, "fake grubby: failed before any change\n")
     assert fakes.host_tree(env.root) == before
+    # A full /boot: grubby goes on with the other files and exits 0
     result = _grubby(env, *args)
-    assert (result.returncode, result.stderr) == (1, "fake grubby: failed after 2 entries\n")
+    error = "sed: couldn't flush <unknown>: No space left on device\n"
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", error * 2)
     assert _options(env) == [["x=1"], ["x=1"], [], []]
-    assert not os.path.exists(builder.local("/etc/kernel/cmdline"))
+    assert hostinspect.etc_cmdline(env.hostfs)[-1] == "x=1"
+    assert hostinspect.grub_cmdline(env.hostfs)[-1] == "x=1"
     # The script is used up: the next calls work
     for _call in range(2):
-        assert _grubby(env, *args).returncode == 0
+        assert _grubby(env, *args).stderr == ""
     assert _options(env) == [["x=1"]] * 4
     with pytest.raises(AssertionError, match="unknown modes"):
         fake.script(update_fail=1)
+
+
+def test_bluevm_hostinspect_fake_grubby_unwritable(tmp_path):
+    # Every write can fail alone, in the order of the real tool
+    env, builder = _host(tmp_path)
+    fake = fakes.FakeGrubby(env)
+    entries = "/boot/loader/entries/"
+    middle = "%s%s-%s.conf" % (entries, fakes.MACHINE_ID, MIDDLE)
+    places = ["/etc/default/grub", middle, "/etc/kernel/cmdline"]
+    before = [_host_text(builder, place) for place in places]
+    fake.script(unwritable=places)
+    result = _grubby(env, "--update-kernel=ALL", "--args=x=1")
+    assert result.returncode == 0
+    assert result.stderr == (
+        "sed: cannot rename /etc/default/sedXXXXXX to /etc/default/grub: Operation not permitted\n"
+        "sed: cannot rename %ssedXXXXXX to %s: Operation not permitted\n"
+        "/usr/bin/grubby: line 546: /etc/kernel/cmdline: Operation not permitted\n"
+        % (entries, middle)
+    )
+    assert [_host_text(builder, place) for place in places] == before
+    assert _options(env) == [["x=1"], [], ["x=1"], ["x=1"]]
+    fake.script(unwritable=[entries + "*"])
+    assert _grubby(env, "--update-kernel=ALL", "--args=x=2").stderr.count("\n") == 4
+    assert _options(env) == [["x=1"], [], ["x=1"], ["x=1"]]
+    assert hostinspect.etc_cmdline(env.hostfs)[-1] == "x=2"
+    assert hostinspect.grub_cmdline(env.hostfs)[-1] == "x=2"
 
 
 def test_bluevm_hostinspect_fake_grubby_default(tmp_path):
@@ -1619,6 +2010,19 @@ def test_bluevm_hostinspect_fake_grubby_default(tmp_path):
     builder.default_entry(NEWEST)
     _grubby(env, "--update-kernel=ALL", "--args=x=1")
     assert default_index() == 0
+    # Like saved_entry: an index, an id or a title; one that names no entry
+    # gives an empty line, and so does a host without entries
+    title = "Fedora Linux (%s) 45 (Workstation Edition)" % OLDEST
+    names = {"3": 3, RESCUE_ID: 3, title: 2, "4": None, "gone": None}
+    for name, index in names.items():
+        builder.default_entry(name)
+        assert default_index() == index, name
+    call = ["/usr/bin/grubby", "--default-index"]
+    assert env.runner.run(call).stdout == "\n"
+    builder.remove(fake.DEFAULT_ENTRY)
+    assert env.runner.run(call).stdout == "0\n"
+    builder.remove("/boot/loader/entries")
+    assert env.runner.run(call).stdout == "\n"
 
 
 def test_bluevm_hostinspect_fake_modprobe(tmp_path):
@@ -1633,7 +2037,8 @@ def test_bluevm_hostinspect_fake_modprobe(tmp_path):
     assert modules(RTX_AUDIO) == "snd_hda_intel\n"
     assert modules(IGPU) == "amdgpu\n"
     assert modules(fakes.SysfsBuilder.USB) == "xhci_pci\n"
-    with pytest.raises(hostrun.CommandError, match="not found"):
+    message = "Module pci:.* not found in directory /lib/modules/%s" % NEWEST
+    with pytest.raises(hostrun.CommandError, match=message):
         modules(fakes.SysfsBuilder.NIC)
     # Scripted: two modules, and a name that no module has
     aliases = [["pci:*bc03*", "nouveau"], ["pci:*", "Bad Name"]]
@@ -1650,11 +2055,17 @@ def test_bluevm_hostinspect_fake_rpm(tmp_path):
         result = env.runner.run([rpm, *args], check=False)
         return result.returncode, result.stdout
 
-    assert run("-qf", "--qf", "%{NAME}", "/usr/bin/grubby") == (0, "grubby")
-    status, text = run("-qf", "--qf", "%{NAME}", "/usr/bin/x")
-    assert (status, text) == (1, "file /usr/bin/x is not owned by any package\n")
+    names = ("-qf", "--qf", "%{NAME}\\n")
+    assert run(*names, "/usr/bin/grubby") == (0, "grubby\n")
+    text = "file /usr/bin/dracut is not owned by any package\n"
+    assert run(*names, "/usr/bin/dracut") == (1, text)
+    assert run(*names, "/usr/bin/x") == (1, "")
+    # The names of two owners run together without the newline of the format
+    _owner(env, ["grubby", "sdubby"])
+    assert run(*names, "/usr/bin/grubby") == (0, "grubby\nsdubby\n")
+    assert run("-qf", "--qf", "%{NAME}", "/usr/bin/grubby") == (0, "grubbysdubby")
     # The queries of S1 stay as they are
-    assert run("-qf", "/usr/bin/grubby")[1].startswith("grubby-8.40")
+    assert run("-qf", "/usr/bin/grubby") == (0, "grubby\nsdubby\n")
     assert run("-qf", "--qf", "%{VERSION}", "/usr/bin/grubby")[0] == 1
 
 
@@ -1662,7 +2073,9 @@ def test_bluevm_hostinspect_fake_virtqemud(tmp_path):
     env, _builder = _host(tmp_path)
     virtqemud = hostrun.resolve_tool(env, "virtqemud")
     text = env.runner.run([virtqemud, "--version"]).stdout
-    assert text == "virtqemud (libvirt) %s\n" % fakes.FakeVirtqemud.test_driver_version()
+    # libvirt prints the path that started it
+    version = fakes.FakeVirtqemud.test_driver_version()
+    assert text == "/usr/bin/virtqemud (libvirt) %s\n" % version
     assert env.runner.run([virtqemud, "--help"], check=False).returncode == 1
     fakes.FakeVirtqemud(env).set_version("missing")
     with pytest.raises(FileNotFoundError):

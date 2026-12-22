@@ -234,7 +234,10 @@ class LibvirtTimeout(Exception):
 
 
 class PackageManagerBusy(Exception):
-    """A package manager holds the rpm transaction lock or started during a change"""
+    """
+    A package manager holds the rpm transaction lock, or a program that
+    works on boot files was started during a change
+    """
 
 
 def signal_name(signum):
@@ -303,27 +306,41 @@ def code_trusted(env, hostpath):
         path = os.path.dirname(path)
 
 
+def _trusted_target(env, hostpath):
+    """
+    Where ``hostpath`` leads with every symlink resolved. OSError or
+    ValueError when it leads nowhere, PermissionError when somebody else
+    can change where: every directory that the links pass through counts.
+    """
+    target, passed = env.hostfs.walk(hostpath)
+    for directory in sorted(set(passed)):
+        if not code_trusted(env, directory):
+            raise PermissionError(errno.EPERM, "Not trusted", directory)
+    return target
+
+
 def resolve_tool(env, name):
     """
     The host path of the trusted tool ``name``, or ToolMissing. ``name``
-    must be in TOOLS. Symlinks are resolved inside env.root (Fedora's
-    /usr/sbin -> bin); the target must be a regular executable file owned by
-    env.trusted_uid, not group- or world-writable, in directories with the
-    same property.
+    must be in TOOLS. The answer is a directory of TOOL_DIRS, its symlinks
+    resolved inside env.root (Fedora's /usr/sbin -> bin), plus the tool's
+    own name. A tool that is a link itself must run under that name:
+    restorecon and modprobe lead to setfiles and kmod, which decide by
+    argv[0] what they do. The target must be a regular executable file
+    owned by env.trusted_uid, not group- or world-writable, and every
+    directory on the way to it must have the same property.
     """
     if name not in TOOLS:
         raise ToolMissing(_("%(tool)s is not a tool that bluevm-host runs.") % {"tool": name})
     for directory in TOOL_DIRS:
         try:
-            target = env.hostfs.resolve(directory + "/" + name)
-            st = env.hostfs.lstat(target)
+            path = os.path.join(_trusted_target(env, directory), name)
+            st = env.hostfs.lstat(_trusted_target(env, path))
         except (OSError, ValueError):
             continue
         executable = st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-        if not executable or not _trusted_stat(env, st, (stat.S_ISREG,)):
-            continue
-        if code_trusted(env, os.path.dirname(target)):
-            return target
+        if executable and _trusted_stat(env, st, (stat.S_ISREG,)):
+            return path
     raise ToolMissing(
         _(
             "%(tool)s is missing, or it is not a file in /usr/bin or /usr/sbin that only "
@@ -1002,8 +1019,9 @@ class HostEnv:
     def before_mutating_call(self, argv):
         """
         Before every grubby and dracut call of a run whose engine set
-        package_scan: a package manager that started since the first scan
-        fails the step in the apply phase and is logged otherwise.
+        package_scan: another program that works on boot files and that was
+        started since the first scan fails the step in the apply phase and
+        is logged otherwise.
         """
         if os.path.basename(argv[0]) not in ("grubby", "dracut"):
             return

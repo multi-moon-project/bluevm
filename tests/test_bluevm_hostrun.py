@@ -75,28 +75,108 @@ def _recorder(results=None):
 def test_bluevm_hostrun_resolve_tool(tmp_path):
     env, builder = _tool_env(tmp_path, "systemctl", "dracut")
     assert hostrun.resolve_tool(env, "systemctl") == "/usr/bin/systemctl"
-    # Fedora's /usr/sbin -> bin, and a link inside the root to a trusted file
+    # Fedora's /usr/sbin -> bin
     assert env.hostfs.resolve("/usr/sbin/dracut") == "/usr/bin/dracut"
-    builder.write("/usr/bin/grubby.real", fakes.FAKE_TOOL_SCRIPT % "grubby", mode=0o755)
-    builder.symlink("/usr/bin/grubby", "/usr/bin/grubby.real")
-    assert hostrun.resolve_tool(env, "grubby") == "/usr/bin/grubby.real"
-    # The resolved path is what runs: links on the way are fine when the
-    # directory they lead to is trusted
+    # Links on the way are fine when every directory they pass through is
+    # trusted, and the tool keeps its own name
     builder.mkdir("/usr/libexec/real")
-    builder.write("/usr/libexec/real/lsinitrd", fakes.FAKE_TOOL_SCRIPT % "lsinitrd", mode=0o755)
-    builder.symlink("/usr/bin/lsinitrd", "/usr/libexec/real/lsinitrd")
-    assert hostrun.resolve_tool(env, "lsinitrd") == "/usr/libexec/real/lsinitrd"
+    builder.write("/usr/libexec/real/lsinitrd.sh", "", mode=0o755)
+    builder.symlink("/usr/bin/lsinitrd", "/usr/libexec/real/lsinitrd.sh")
+    assert hostrun.resolve_tool(env, "lsinitrd") == "/usr/bin/lsinitrd"
     os.chmod(_local(env, "/usr/libexec"), 0o777)
     with pytest.raises(hostrun.ToolMissing, match="lsinitrd"):
         hostrun.resolve_tool(env, "lsinitrd")
+
+
+def test_bluevm_hostrun_resolve_tool_fedora_links(tmp_path):
+    # On Fedora restorecon and modprobe are links to programs that look at
+    # argv[0]: the answer is the link, never the program
+    env, _builder = _tool_env(tmp_path, "restorecon", "modprobe")
+    for name, program in (("restorecon", "setfiles"), ("modprobe", "kmod")):
+        assert os.readlink(_local(env, "/usr/bin/" + name)) == program
+        assert env.hostfs.resolve("/usr/sbin/" + name) == "/usr/bin/" + program
+        assert hostrun.resolve_tool(env, name) == "/usr/bin/" + name
+        with pytest.raises(hostrun.ToolMissing, match=program):
+            hostrun.resolve_tool(env, program)
+        # The program is what has to be a trusted executable file
+        for mode in (0o775, 0o757, 0o644):
+            os.chmod(_local(env, "/usr/bin/" + program), mode)
+            with pytest.raises(hostrun.ToolMissing, match=name):
+                hostrun.resolve_tool(env, name)
+        os.unlink(_local(env, "/usr/bin/" + program))
+        with pytest.raises(hostrun.ToolMissing, match=name):
+            hostrun.resolve_tool(env, name)
 
 
 def test_bluevm_hostrun_resolve_tool_sbin_only(tmp_path):
     env = fakes.make_env(tmp_path)
     builder = fakes.SysfsBuilder(env.root)
     builder.mkdir("/usr/bin")
-    builder.write("/usr/sbin/restorecon", fakes.FAKE_TOOL_SCRIPT % "restorecon", mode=0o755)
+    builder.write("/usr/sbin/setfiles", fakes.FAKE_TOOL_SCRIPT % "setfiles", mode=0o755)
+    builder.symlink("/usr/sbin/restorecon", "/usr/sbin/setfiles")
     assert hostrun.resolve_tool(env, "restorecon") == "/usr/sbin/restorecon"
+    # A name in /usr/bin that is not trusted does not hide the good one
+    builder.symlink("/usr/bin/restorecon", "/usr/bin/missing")
+    assert hostrun.resolve_tool(env, "restorecon") == "/usr/sbin/restorecon"
+    builder.mkdir("/srv/open", mode=0o777)
+    builder.symlink("/srv/open/setfiles", "/usr/sbin/setfiles")
+    builder.symlink("/usr/bin/restorecon", "/srv/open/setfiles")
+    assert hostrun.resolve_tool(env, "restorecon") == "/usr/sbin/restorecon"
+
+
+# Links that lead to a trusted program through one directory that others can
+# write to: that directory, the links and the answer while it is trusted
+_OPEN_DIRECTORIES = {
+    "first": ("/usr/sbin", {"/usr/sbin/restorecon": "/usr/bin/setfiles"}, "/usr/sbin"),
+    "middle": (
+        "/srv/open",
+        {"/usr/sbin/restorecon": "/srv/open/link", "/srv/open/link": "/usr/bin/setfiles"},
+        "/usr/sbin",
+    ),
+    "above-the-middle": (
+        "/srv/open",
+        {"/usr/sbin/restorecon": "/srv/open/sub/link", "/srv/open/sub/link": "/usr/bin/setfiles"},
+        "/usr/sbin",
+    ),
+    "last": ("/srv/open", {"/usr/sbin/restorecon": "/srv/open/setfiles"}, "/usr/sbin"),
+    # A link to a directory, on the way to the program or to the tool itself
+    "directory-link": (
+        "/srv/open",
+        {"/usr/sbin/restorecon": "/srv/open/bin/setfiles", "/srv/open/bin": "/usr/bin"},
+        "/usr/sbin",
+    ),
+    "tool-dir-link": (
+        "/srv/open",
+        {
+            "/usr/sbin": "/srv/open/bin",
+            "/srv/open/bin": "/usr/real",
+            "/usr/real/restorecon": "/usr/bin/setfiles",
+        },
+        "/usr/real",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_OPEN_DIRECTORIES))
+def test_bluevm_hostrun_resolve_tool_open_directory(tmp_path, case):
+    env = fakes.make_env(tmp_path)
+    builder = fakes.SysfsBuilder(env.root)
+    directory, links, answer = _OPEN_DIRECTORIES[case]
+    for path in ("/usr/bin/setfiles", "/srv/open/setfiles"):
+        builder.write(path, "", mode=0o755)
+    for path, target in links.items():
+        builder.symlink(path, target)
+    path = hostrun.resolve_tool(env, "restorecon")
+    assert path == answer + "/restorecon"
+    runner = fakes.FakeRunner(env, handlers={"restorecon": _recorder()[0]})
+    runner.run([path, "-n", "-v", "/etc"])
+    for mode in (0o777, 0o775, 0o757, 0o1777):
+        os.chmod(_local(env, directory), mode)
+        with pytest.raises(hostrun.ToolMissing, match="restorecon"):
+            hostrun.resolve_tool(env, "restorecon")
+        with pytest.raises(hostrun.ToolMissing, match="restorecon"):
+            runner.run([path, "-n", "-v", "/etc"])
+    assert len(runner.calls) == 1
 
 
 @pytest.mark.parametrize(
@@ -214,6 +294,43 @@ def test_bluevm_hostrun_template_refuses_programs(tmp_path):
     assert env.runner.run((systemctl, "is-active", "virtqemud.socket")).stdout == "active\n"
 
 
+def test_bluevm_hostrun_template_linked_tools(tmp_path):
+    # The layout of Fedora: restorecon and modprobe are links, grubby is a
+    # file. Each runs under its own name, which is argv[0] of the process
+    env, _builder = _tool_env(tmp_path, "restorecon", "modprobe", "grubby")
+    calls = [
+        ["/usr/bin/restorecon", "-n", "-v", "/etc/kernel/cmdline"],
+        ["/usr/bin/modprobe", "-R", "pci:v000010DEd00002482sv*sd*bc03sc*i*"],
+        ["/usr/bin/grubby", "--info=ALL"],
+    ]
+    handler, simulated = _recorder()
+    runner = fakes.FakeRunner(
+        env, handlers={name: handler for name in ("restorecon", "modprobe", "grubby")}
+    )
+    popen, record = _fake_popen()
+    real_runner = hostrun.RealRunner(env, popen=popen)
+    for path, *args in calls:
+        assert hostrun.resolve_tool(env, os.path.basename(path)) == path
+        for each in (runner, real_runner):
+            assert each.run([path] + args).argv == [path] + args
+    assert simulated == calls
+    assert [argv for argv, _kwargs in record["spawns"]] == calls
+    # Neither the program behind a link nor another path to the tool runs
+    for path in (
+        "/usr/bin/setfiles",
+        "/usr/bin/kmod",
+        "/usr/sbin/restorecon",
+        "/usr/sbin/modprobe",
+        "/usr/bin/../bin/modprobe",
+        "//usr/bin/modprobe",
+        "/bin/modprobe",
+    ):
+        for each in (runner, real_runner):
+            with pytest.raises(hostrun.ToolMissing, match="not an allowed tool"):
+                each.run([path, "-R", "x"])
+    assert len(simulated) == len(record["spawns"]) == len(calls)
+
+
 def test_bluevm_hostrun_template_hook(tmp_path):
     env, builder = _tool_env(tmp_path)
     hook = hostrun.HOOK_PATH
@@ -296,8 +413,8 @@ def test_bluevm_hostrun_template_fault_points(tmp_path):
     env.active_step = "step"
     env.phase = "apply"
     env.runner.run([systemctl, "is-active", "x"], check=False)
-    env.runner.run([systemctl, "try-reload-or-restart", "x"], mutating=True)
-    command = systemctl + " try-reload-or-restart x"
+    env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.service"], mutating=True)
+    command = systemctl + " try-reload-or-restart virtqemud.service"
     assert [(item["point"], item["path"]) for item in env.faults.passed] == [
         ("runner:before", command),
         ("runner:after", command),
@@ -306,7 +423,7 @@ def test_bluevm_hostrun_template_fault_points(tmp_path):
     assert env.faults.passed[0]["phase"] == "apply"
     # Without a FaultPlan, fault points do nothing
     env.faults = None
-    env.runner.run([systemctl, "try-reload-or-restart", "y"], mutating=True)
+    env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.socket"], mutating=True)
 
 
 def test_bluevm_hostrun_template_package_managers(tmp_path):
@@ -320,17 +437,17 @@ def test_bluevm_hostrun_template_package_managers(tmp_path):
 
     def busy():
         scans.append(1)
-        return ["dnf (pid 4242)"]
+        return ["kernel-install (pid 4242)"]
 
     env.package_scan = busy
     env.active_step = "step"
     # Only grubby and dracut ask; the apply phase fails before the call
     env.phase = "apply"
     for tool in (grubby, dracut):
-        with pytest.raises(hostrun.PackageManagerBusy, match="dnf"):
+        with pytest.raises(hostrun.PackageManagerBusy, match="kernel-install"):
             runner.run([tool, "--version"], mutating=True)
     assert not calls
-    env.runner.run([systemctl, "try-reload-or-restart", "x"], mutating=True)
+    env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.service"], mutating=True)
     runner.run([grubby, "--info=ALL"])
     assert len(scans) == 2
     # Elsewhere it is logged, and the call goes on

@@ -915,8 +915,14 @@ def test_bluevm_hostcli_check_libvirt_unusable(tmp_path, monkeypatch):
     env = _env(tmp_path / "timeout", call_with_deadline=deadline)
     code, out, _err = fakes.assert_read_only(env, ["check"])
     assert code == hostcli.EXIT_CHECK_ERRORS
-    assert "[Error] libvirt connection" in out.splitlines()
-    assert "     libvirt did not answer within 60 s." in out.splitlines()
+    # libvirt is there and only busy, so nobody has to install it
+    lines = out.splitlines()
+    first = lines.index("[Error] libvirt connection")
+    assert lines[first + 1 : first + 3] == [
+        "     libvirt did not answer within 60 s.",
+        "     How to fix: libvirt is busy; a VM may be starting. Try again later.",
+    ]
+    assert "Install libvirt" not in out
     assert deadline.calls == [hostrun.LIBVIRT_DEADLINE_SECONDS]
     assert _PROVIDER_CALLS == [(env, None)]
 
@@ -937,6 +943,10 @@ def test_bluevm_hostcli_check_libvirt_unusable(tmp_path, monkeypatch):
     obj = _one_json(out)
     assert code == obj["exit"] == hostcli.EXIT_CHECK_ERRORS
     assert [item["id"] for item in obj["results"]] == ["libvirt", "demo-info"]
+    assert (obj["results"][0]["detail"], obj["results"][0]["advice"]) == (
+        "libvirt did not answer within 60 s.",
+        "libvirt is busy; a VM may be starting. Try again later.",
+    )
     assert _PROVIDER_CALLS == [(env, None)]
     # An empty error message still says what failed
     env = _env(tmp_path / "empty", connect=_raising(OSError()))

@@ -362,10 +362,14 @@ def _check_arguments(parser):
 
 def _libvirt_error(error):
     detail = printable(str(error)) or _("Could not connect to %s.") % hostrun.SYSTEM_URI
-    advice = _(
-        "Install libvirt and start it: sudo dnf install libvirt-daemon-kvm, "
-        "then sudo systemctl enable --now virtqemud.socket"
-    )
+    if isinstance(error, hostrun.LibvirtTimeout):
+        # libvirt is there: it answers no list while a VM start waits for its hook
+        advice = _("libvirt is busy; a VM may be starting. Try again later.")
+    else:
+        advice = _(
+            "Install libvirt and start it: sudo dnf install libvirt-daemon-kvm, "
+            "then sudo systemctl enable --now virtqemud.socket"
+        )
     return hostcheck.CheckResult(
         "libvirt", hostcheck.STATUS_ERROR, _("libvirt connection"), detail, advice
     )

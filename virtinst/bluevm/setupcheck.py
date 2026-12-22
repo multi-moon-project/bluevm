@@ -43,6 +43,15 @@ _ACTION_SETUP_IOMMU = "setup-iommu"
 # is not one of them: without any intel_iommu= VT-d is off as well.
 _IOMMU_OFF = {"amd": ("amd_iommu=off", "iommu=off"), "intel": ("iommu=off",)}
 
+# The kernel arguments that setup-iommu can add, by CPU vendor
+_IOMMU_ADDED = {
+    "amd": ("iommu=pt",),
+    "intel": ("intel_iommu=on", "intel_iommu=on,igfx_off", "iommu=pt"),
+}
+
+# The variable in /etc/default/grub that grubby changes when it has a value
+_GRUB_ARGS = "GRUB_CMDLINE_LINUX"
+
 # libvirt runs the hook scripts in /etc/libvirt/hooks/qemu.d since 6.5.0
 _MIN_LIBVIRT = (6, 5, 0)
 _LIBVIRT_SOCKET = "virtqemud.socket"
@@ -100,8 +109,8 @@ def _backend_reason_text(code):
             "such an entry"
         ),
         hostinspect.REASON_NO_BLS: _(
-            "/etc/default/grub does not set GRUB_ENABLE_BLSCFG=true, so GRUB may not use the BLS "
-            "entries"
+            "GRUB_ENABLE_BLSCFG in /etc/default/grub is not true, or the file cannot be read, so "
+            "GRUB may not use the BLS entries"
         ),
         hostinspect.REASON_NO_GRUBBY: _("grubby is missing or not trusted"),
         hostinspect.REASON_NOT_RPM: _("rpm does not confirm that grubby is the Fedora package"),
@@ -123,8 +132,9 @@ def check_boot_backend(env, _conn):
         detail = "\n".join(lines + boot.notes)
         return [CheckResult(CHECK_BOOT_BACKEND, STATUS_WARNING, title, detail, advice)]
     detail = "\n".join([_("GRUB with BLS entries managed by grubby.")] + boot.notes)
-    status = STATUS_INFO if boot.notes else STATUS_OK
-    return [CheckResult(CHECK_BOOT_BACKEND, status, title, detail)]
+    if not boot.notes:
+        return [CheckResult(CHECK_BOOT_BACKEND, STATUS_OK, title, detail)]
+    return [CheckResult(CHECK_BOOT_BACKEND, STATUS_INFO, title, detail, note=boot.complete)]
 
 
 ####################
@@ -179,16 +189,15 @@ class _Parameters:
     The kernel arguments of a host whose IOMMU is off.
 
     places: {name: arguments} of what every user can read: this boot, and
-    the files that grubby changes together with the boot entries, when they
-    exist. booted, files: the arguments of these two parts.
+    the files that grubby changes together with the boot entries. booted,
+    files: the arguments of these two parts.
     reasons: why bluevm-host cannot change them (BootSnapshot.reasons).
-    default_entry: the arguments of the default boot entry, or None when
-    they are not known, as without root.
-    known: every list of arguments that this run can read, as root those of
-    all boot entries too.
+    entries: the arguments of each boot entry, none when they are not known,
+    as without root. default_entry: those of the default one, or None.
+    known: every list of arguments that this run can read.
     """
 
-    __slots__ = ("places", "booted", "files", "reasons", "default_entry", "known")
+    __slots__ = ("places", "booted", "files", "reasons", "entries", "default_entry", "known")
 
     def __init__(self, places, boot):
         self.places = places
@@ -197,8 +206,9 @@ class _Parameters:
         # With a reason these may not be the entries that the host boots
         entries = [] if boot.reasons else boot.entries or []
         default = [entry.args for entry in entries if entry.index == boot.default_index]
+        self.entries = [entry.args for entry in entries]
         self.default_entry = default[0] if default else None
-        self.known = [*places.values(), *(entry.args for entry in entries)]
+        self.known = [*places.values(), *self.entries]
 
 
 def _grubby_command(params, remove, add=None):
@@ -237,13 +247,26 @@ def _change_advice(params, remove, add=None):
     return text % {"add": add, "remove": " ".join(remove)}
 
 
-def _settings(places, keys):
-    """One line for each of the ``places``, with its arguments that have one of the ``keys``"""
-    prefixes = tuple(key + "=" for key in keys)
+def _settings(params, covered, entry=None):
+    """
+    The settings that a command changes, as lines of text; ``covered`` holds
+    the arguments and bare keys it changes. Each place has a line with what
+    it has for these keys, also the default boot ``entry`` when it is given.
+    The last line has what of ``covered`` only other boot entries have.
+    """
+    places = dict(params.places)
+    if entry is not None:
+        places[_("default boot entry")] = entry
+    prefixes = tuple(arg.partition("=")[0] + "=" for arg in covered)
     lines = []
     for place, args in places.items():
         found = " ".join(arg for arg in args if arg.startswith(prefixes))
         lines.append("%s: %s" % (place, printable(found) or _("none")))
+    shown = {arg for args in places.values() for arg in args}
+    others = dict.fromkeys(arg for args in params.entries for arg in args if arg not in shown)
+    others = [arg for arg in others if arg in covered or arg.partition("=")[0] in covered]
+    if others:
+        lines.append("%s: %s" % (_("boot entries"), printable(" ".join(others))))
     return lines
 
 
@@ -278,12 +301,13 @@ def _iommu_change(params, lines, advice, setup=False):
     return STATUS_ERROR, "\n".join(lines), advice, None
 
 
-def _iommu_restart(params, keys, configured, detail, advice):
+def _iommu_restart(params, covered, configured, detail, advice):
     """
     (status, detail, advice, action) when the files have the right
     arguments and this boot does not. A restart applies those of the
     default boot entry. When ``configured`` is false for them, only
-    ``advice`` helps; it is also there when they are not known.
+    ``advice`` helps, whose command changes ``covered``; it is also there
+    when they are not known.
     """
     entry = params.default_entry
     if entry is not None and not configured(entry):
@@ -291,8 +315,7 @@ def _iommu_restart(params, keys, configured, detail, advice):
             "The IOMMU is off, and a restart does not apply the configured kernel parameters, "
             "because the default boot entry has other ones:"
         )
-        places = {**params.places, _("default boot entry"): entry}
-        return _iommu_change(params, [header] + _settings(places, keys), advice)
+        return _iommu_change(params, [header] + _settings(params, covered, entry), advice)
     text = _("Restart the computer.")
     if entry is None:
         text = _("Restart the computer. If the IOMMU stays off: %(advice)s") % {"advice": advice}
@@ -322,7 +345,6 @@ def _amd_iommu_off(state, params):
         return _iommu_inactive("AMD-Vi")
     parameters = {"parameters": " ".join(present)}
     remove = _present(_IOMMU_OFF["amd"], params.known)
-    keys = [arg.partition("=")[0] for arg in remove]
     advice = _change_advice(params, remove)
 
     def configured(args):
@@ -333,15 +355,24 @@ def _amd_iommu_off(state, params):
             "Restart to apply the kernel parameters: this boot still uses %(parameters)s, "
             "which turns the IOMMU off."
         )
-        return _iommu_restart(params, keys, configured, detail % parameters, advice)
+        return _iommu_restart(params, remove, configured, detail % parameters, advice)
     if _removable(present, params):
-        detail = _("The kernel parameters turn the IOMMU off: %(parameters)s.") % parameters
-        return _iommu_change(params, [detail], advice, setup=True)
+        lines = [_("The kernel parameters turn the IOMMU off: %(parameters)s.") % parameters]
+        emptied = _GRUB_ARGS in params.places and set(params.places[_GRUB_ARGS]) <= set(present)
+        if emptied and not params.reasons:
+            lines.append(
+                _(
+                    "bluevm-host does not change this, because GRUB_CMDLINE_LINUX in "
+                    "/etc/default/grub would have no argument left, and grubby adds none to an "
+                    "empty value, so the change could not be undone."
+                )
+            )
+        return _iommu_change(params, lines, advice, setup=not emptied)
     header = _(
         "The IOMMU is off, and bluevm-host does not change the settings for it, because they "
         "are not the same everywhere or one occurs twice:"
     )
-    return _iommu_change(params, [header] + _settings(params.places, keys), advice)
+    return _iommu_change(params, [header] + _settings(params, remove), advice)
 
 
 def _intel_iommu_off(state, params):
@@ -357,7 +388,8 @@ def _intel_iommu_off(state, params):
         return _iommu_inactive("DMAR")
     places = params.places.values()
     remove = _present(_IOMMU_OFF["intel"], params.known)
-    keys = ["intel_iommu"] + [arg.partition("=")[0] for arg in remove]
+    # Every command replaces or drops all values of intel_iommu
+    covered = ["intel_iommu"] + remove
     keep_igfx_off = any(_igfx_off(args) for args in params.known)
     if keep_igfx_off:
         advice = _change_advice(params, remove, "intel_iommu=on,igfx_off")
@@ -378,7 +410,7 @@ def _intel_iommu_off(state, params):
             "Restart to apply the kernel parameters: intel_iommu=on is configured, but this "
             "boot was started with other parameters."
         )
-        return _iommu_restart(params, keys, configured, detail, advice)
+        return _iommu_restart(params, covered, configured, detail, advice)
     values = {_values(args, "intel_iommu") for args in places}
     replaceable = len(values) == 1 and values <= {(), ("igfx_off",), ("off",)}
     if replaceable and _removable(_present(_IOMMU_OFF["intel"], places), params):
@@ -392,7 +424,7 @@ def _intel_iommu_off(state, params):
             "Run '%(command)s', restart the computer, then run 'sudo bluevm-host setup-iommu'."
         ) % {"command": _grubby_command(params, remove)}
     header = _("VT-d is off, and bluevm-host does not change the settings that exist for it:")
-    return _iommu_change(params, [header] + _settings(params.places, keys), advice)
+    return _iommu_change(params, [header] + _settings(params, covered), advice)
 
 
 def check_iommu_params(env, _conn):
@@ -407,10 +439,11 @@ def check_iommu_params(env, _conn):
     places = {
         "/proc/cmdline": hostinspect.kernel_cmdline(env.hostfs),
         "/etc/kernel/cmdline": hostinspect.etc_cmdline(env.hostfs),
-        "GRUB_CMDLINE_LINUX": hostinspect.grub_cmdline(env.hostfs),
+        # grubby changes no empty value, so that is no place of an argument
+        _GRUB_ARGS: hostinspect.grub_cmdline(env.hostfs) or None,
     }
     places = {place: args for place, args in places.items() if args is not None}
-    advice = action = None
+    boot = advice = action = None
     if state.group_count:
         status = STATUS_OK
         if state.vendor == "amd":
@@ -420,11 +453,22 @@ def check_iommu_params(env, _conn):
         detail = "\n".join(line for line in (detail, _domain_type_text(state)) if line)
     elif state.vendor in ("amd", "intel"):
         rules = _amd_iommu_off if state.vendor == "amd" else _intel_iommu_off
-        params = _Parameters(places, hostinspect.boot_snapshot(env))
-        status, detail, advice, action = rules(state, params)
+        boot = hostinspect.boot_snapshot(env)
+        status, detail, advice, action = rules(state, _Parameters(places, boot))
     else:
         status = STATUS_ERROR
         detail = _("The IOMMU is off, and this CPU is neither from AMD nor from Intel.")
+    added = _present(_IOMMU_ADDED.get(state.vendor, ()), places.values())
+    kept = hostinspect.mkconfig_cmdline(env.hostfs)
+    added = [arg for arg in added if arg not in kept]
+    if added and _GRUB_ARGS not in places:
+        boot = boot or hostinspect.boot_snapshot(env)
+        if not boot.reasons:
+            detail += "\n" + _(
+                "GRUB_CMDLINE_LINUX in /etc/default/grub is empty or not set, and grubby leaves "
+                "it that way, so a later grub2-mkconfig writes the boot entries without "
+                "%(parameters)s."
+            ) % {"parameters": " ".join(added)}
     results = [CheckResult(CHECK_IOMMU_PARAMS, status, title, detail, advice, action)]
     if state.vendor == "amd" and _present(["amd_iommu=on"], places.values()):
         detail = _(

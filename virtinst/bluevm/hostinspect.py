@@ -59,12 +59,12 @@ LIBVIRT_PACKAGES = (
     "swtpm-tools",
 )
 
-# Processes that change packages or boot files themselves, and the services
-# that D-Bus starts and that may stay resident while idle. The kernel cuts
-# comm to 15 characters, so dnf5daemon-server has two names.
-BUSY_PACKAGE_MANAGERS = frozenset(
-    ["dnf", "dnf5", "dnf-3", "rpm", "yum", "kernel-install", "dracut", "grubby"]
-)
+# Programs that work on boot files also outside an rpm transaction, the
+# commands of the package managers, and their services that D-Bus starts and
+# that may stay resident while idle. The kernel cuts comm to 15 characters,
+# so dnf5daemon-server has two names.
+BOOT_FILE_PROGRAMS = frozenset(["dracut", "grubby", "kernel-install"])
+PACKAGE_COMMANDS = frozenset(["dnf", "dnf5", "dnf-3", "rpm", "yum"])
 PACKAGE_DAEMONS = frozenset(["packagekitd", "dnf5daemon-serv", "dnf5daemon-server"])
 
 # The domain that runs the qemu hook, and the label of the hook file
@@ -88,10 +88,11 @@ _CONNECTOR_RE = re.compile(r"(card[0-9]+)-([0-9A-Za-z-]+)")
 # quotes of its own
 _GRUBBY_INDEX_RE = re.compile(r"index=([0-9]{1,6})")
 _GRUBBY_FIELD_RE = re.compile(r'(kernel|args|root|initrd|title|id)="(.*)"')
-_GRUBBY_ANSWER_RE = re.compile(r"-?[0-9]{1,6}")
+_GRUBBY_ANSWER_RE = re.compile(r"[0-9]{1,6}")
 _LIBVIRT_VERSION_RE = re.compile(r"\(libvirt\) ([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})")
 _LOCKDOWN_RE = re.compile(r"\[([a-z]+)\]")
 
+_GRUB_DEFAULTS = "/etc/default/grub"
 _ACPI_TABLES = "/sys/firmware/acpi/tables/"
 _IOMMU_GROUPS = "/sys/kernel/iommu_groups"
 _PCI_DEVICES = "/sys/bus/pci/devices"
@@ -297,7 +298,7 @@ def _shell_variables(hostfs, hostpath):
 
 def _grub_defaults(hostfs):
     """The variables of /etc/default/grub, or None, and its GRUB_CMDLINE_LINUX arguments"""
-    variables = _shell_variables(hostfs, "/etc/default/grub")
+    variables = _shell_variables(hostfs, _GRUB_DEFAULTS)
     if variables is None:
         return None, None
     return variables, parse_cmdline(variables.get("GRUB_CMDLINE_LINUX"))
@@ -309,6 +310,17 @@ def grub_cmdline(hostfs):
     file does not set it, or None without a readable file
     """
     return _grub_defaults(hostfs)[1]
+
+
+def mkconfig_cmdline(hostfs):
+    """
+    The arguments in /etc/default/grub that grub2-mkconfig writes into every
+    boot entry: those of GRUB_CMDLINE_LINUX, and those of
+    GRUB_CMDLINE_LINUX_DEFAULT, which grubby never changes
+    """
+    variables = _grub_defaults(hostfs)[0] or {}
+    names = ("GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT")
+    return [arg for name in names for arg in parse_cmdline(variables.get(name))]
 
 
 ######################
@@ -378,14 +390,16 @@ class BootSnapshot:
     backend: BACKEND_GRUBBY_BLS when it can, else the first of reasons.
     reasons: the BACKEND_REASONS codes that apply; check "boot-backend"
     shows them.
-    entries: list of BootEntry, the newest first, or None when they could
-    not be read.
-    default_index: the index of the default entry; it names one of
-    entries. None when that entry could not be read.
+    entries: list of BootEntry in the order of grubby, or None when they
+    could not be read. grubby sorts them by file name, so the first one
+    need not be the newest kernel.
+    default_index: the index of the entry that GRUB starts by itself; it
+    names one of entries. None when it is not known.
     default_error: why default_index is None, for messages: "needs root",
-    the grubby call that failed with its error text, "index N names no
-    entry", or that grubby is missing or was not run on this boot setup.
-    None when default_index is set. It says nothing about the backend.
+    the grubby call that failed with its error text, that the saved default
+    names no entry, that GRUB_DEFAULT is not "saved", or that grubby is
+    missing or was not run on this boot setup. None when default_index is
+    set. It says nothing about the backend.
     etc_kernel_cmdline: the arguments in /etc/kernel/cmdline, or None
     without that file.
     grub_cmdline_linux: the arguments of GRUB_CMDLINE_LINUX, or None
@@ -394,7 +408,10 @@ class BootSnapshot:
     rescue: RescueEntry or None.
     uki: True when unified kernel images are installed, False when not,
     None when that could not be determined.
-    notes: translated sentences that say what could not be checked.
+    notes: translated sentences that say what could not be checked, and
+    that GRUB_SAVEDEFAULT=true lets the default entry change.
+    complete: False when something could not be checked, so that a reason
+    may be missing.
     """
 
     __slots__ = (
@@ -409,6 +426,7 @@ class BootSnapshot:
         "uki",
         "default_error",
         "notes",
+        "complete",
     )
 
     def __init__(
@@ -424,6 +442,7 @@ class BootSnapshot:
         uki,
         default_error=None,
         notes=(),
+        complete=True,
     ):
         self.backend = backend
         self.reasons = list(reasons)
@@ -436,6 +455,7 @@ class BootSnapshot:
         self.uki = uki
         self.default_error = default_error
         self.notes = list(notes)
+        self.complete = complete
 
     def __repr__(self):
         return "<BootSnapshot %s default=%s>" % (self.backend, self.default_index)
@@ -456,7 +476,8 @@ def parse_grubby_info(text):
     entries = []
     for index, fields in found:
         args = parse_cmdline(fields.get("args"))
-        if "root" in fields and not any(arg.startswith("root=") for arg in args):
+        if "root" in fields:
+            # Only the first root= has a line of its own, others stay in args
             args.insert(0, "root=" + fields["root"])
         entries.append(
             BootEntry(
@@ -567,9 +588,9 @@ def _find_ukis(hostfs, notes):
 def _uses_kernelopts(hostfs, entries, notes):
     """
     True when a boot entry takes its arguments from $kernelopts in grubenv:
-    grubby changes no such entry. "grubby --info" may print the value of
-    that variable instead, so the entry files are read too; one that cannot
-    be read gives a note.
+    "grubby --update-kernel=ALL" changes no such entry. "grubby --info"
+    prints the value of that variable when grubenv sets it, so the entry
+    files are read too; one that cannot be read gives a note.
     """
     if any("$kernelopts" in entry.args for entry in entries or ()):
         return True
@@ -590,16 +611,42 @@ def _uses_kernelopts(hostfs, entries, notes):
     return False
 
 
-def _read_entries(env, grubby):
+def _not_saved(grub_variables):
+    """
+    Why GRUB does not start the saved default entry, or None when it does;
+    ``grub_variables``: those of /etc/default/grub, None when not readable
+    """
+    if grub_variables is None:
+        return _("%(path)s could not be read") % {"path": _GRUB_DEFAULTS}
+    value = grub_variables.get("GRUB_DEFAULT")
+    if value == "saved":
+        return None
+    if value is None:
+        return _(
+            "GRUB_DEFAULT is not set in %(path)s, so GRUB starts the first entry, not the saved one"
+        ) % {"path": _GRUB_DEFAULTS}
+    return _("GRUB_DEFAULT is '%(value)s' in %(path)s, so GRUB does not start the saved entry") % {
+        "value": printable(value),
+        "path": _GRUB_DEFAULTS,
+    }
+
+
+def _read_entries(env, grubby, grub_variables):
     """(entries, default_index, default_error) from grubby, as root"""
     try:
         entries = parse_grubby_info(env.runner.run([grubby, "--info=ALL"]).stdout)
     except _COMMAND_ERRORS as e:
         return None, None, printable(e)
+    # grubby answers from the saved entry whatever GRUB_DEFAULT is
+    error = _not_saved(grub_variables)
+    if error:
+        return entries, None, error
     try:
         answer = env.runner.run([grubby, "--default-index"]).stdout.strip()
     except _COMMAND_ERRORS as e:
         return entries, None, printable(e)
+    if not answer:
+        return entries, None, _("the saved default entry names no boot entry")
     if not _GRUBBY_ANSWER_RE.fullmatch(answer):
         error = _("grubby --default-index printed no index: '%(output)s'")
         return entries, None, error % {"output": printable(answer)}
@@ -609,12 +656,12 @@ def _read_entries(env, grubby):
     return entries, index, None
 
 
-def _package_of(env, hostpath):
-    """The rpm package that owns ``hostpath``, or None"""
-    result = _query(env, "rpm", "-qf", "--qf", "%{NAME}", hostpath)
+def _owners(env, hostpath):
+    """The names of the rpm packages that own ``hostpath``; rpm prints one line for each"""
+    result = _query(env, "rpm", "-qf", "--qf", "%{NAME}\\n", hostpath)
     if result is None or result.returncode != 0:
-        return None
-    return result.stdout.strip() or None
+        return set()
+    return set(result.stdout.split())
 
 
 def boot_snapshot(env):
@@ -647,7 +694,12 @@ def boot_snapshot(env):
         codes.add(REASON_UKI)
 
     grub_variables, grub_args = _grub_defaults(hostfs)
-    if (grub_variables or {}).get("GRUB_ENABLE_BLSCFG") != "true":
+    if grub_variables is None and not hostfs.exists(_GRUB_DEFAULTS):
+        # GRUB uses its own defaults then
+        grub_variables = {}
+    # Without the variable Fedora's GRUB uses the BLS entries. What it does
+    # with a file that a shell cannot read either is not known.
+    if grub_variables is None or grub_variables.get("GRUB_ENABLE_BLSCFG", "true") != "true":
         codes.add(REASON_NO_BLS)
 
     grubby = missing = None
@@ -658,10 +710,10 @@ def boot_snapshot(env):
         missing = printable(e)
     if grubby is not None:
         # sdubby ships a grubby of its own for systemd-boot
-        owner = _package_of(env, grubby)
-        if owner == REASON_SDUBBY:
+        owners = _owners(env, grubby)
+        if REASON_SDUBBY in owners:
             codes.add(REASON_SDUBBY)
-        elif owner != "grubby":
+        elif owners != {"grubby"}:
             codes.add(REASON_NOT_RPM)
 
     entries = default_index = None
@@ -675,9 +727,21 @@ def boot_snapshot(env):
             "reasons": ", ".join(sorted(other_tool))
         }
     else:
-        entries, default_index, default_error = _read_entries(env, grubby)
+        entries, default_index, default_error = _read_entries(env, grubby, grub_variables)
         if _uses_kernelopts(hostfs, entries, notes):
             codes.add(REASON_KERNELOPTS)
+
+    # The notes so far say what could still add a reason
+    complete = not notes
+    settings = grub_variables or {}
+    if settings.get("GRUB_DEFAULT") == "saved" and settings.get("GRUB_SAVEDEFAULT") == "true":
+        notes.append(
+            _(
+                "GRUB_SAVEDEFAULT is true in %(path)s: an entry that is started by hand in the "
+                "boot menu becomes the default entry."
+            )
+            % {"path": _GRUB_DEFAULTS}
+        )
 
     reasons = [code for code in BACKEND_REASONS if code in codes]
     return BootSnapshot(
@@ -692,6 +756,7 @@ def boot_snapshot(env):
         uki,
         default_error,
         notes,
+        complete,
     )
 
 
@@ -966,23 +1031,26 @@ class AccessDecision:
     domain: the SELinux type that the hook runs in.
     verified: that type is virtqemud_t. In a domain of its own the hook
     needs more than these permissions, which bluevm-host cannot check.
+    unneeded: ["file:map"] when that is denied too. It decides nothing.
     """
 
-    __slots__ = ("allowed", "denied", "permissive", "domain", "verified")
+    __slots__ = ("allowed", "denied", "permissive", "domain", "verified", "unneeded")
 
-    def __init__(self, allowed, denied, permissive, domain, verified):
+    def __init__(self, allowed, denied, permissive, domain, verified, unneeded=()):
         self.allowed = allowed
         self.denied = denied
         self.permissive = permissive
         self.domain = domain
         self.verified = verified
+        self.unneeded = list(unneeded)
 
     def __repr__(self):
-        return "<AccessDecision %s denied=%s permissive=%s verified=%s>" % (
+        return "<AccessDecision %s denied=%s permissive=%s verified=%s unneeded=%s>" % (
             self.domain,
             self.denied,
             self.permissive,
             self.verified,
+            self.unneeded,
         )
 
 
@@ -1024,7 +1092,7 @@ def hook_exec_access(env):
     verified = domain == VIRTQEMUD_TYPE
     if verified:
         # An exec that stays in the caller's domain needs execute_no_trans
-        needed = ("execute", "execute_no_trans", "read", "open", "getattr", "map")
+        needed = ("execute", "execute_no_trans", "read", "open", "getattr")
         queries = [(caller, hook, "file", needed)]
     else:
         queries = [
@@ -1032,7 +1100,7 @@ def hook_exec_access(env):
             # credentials of the caller, before the transition
             (caller, hook, "file", ("execute", "read", "open", "getattr")),
             (caller, context, "process", ("transition",)),
-            (context, hook, "file", ("entrypoint", "read", "open", "getattr", "map")),
+            (context, hook, "file", ("entrypoint", "read", "open", "getattr")),
             # The pipes with the domain XML and the messages: the kernel
             # replaces a descriptor that the new domain may not use
             (context, caller, "fd", ("use",)),
@@ -1049,7 +1117,11 @@ def hook_exec_access(env):
         for name in ["%s:%s" % (tclass, perm) for perm in decision.denied]:
             if name not in denied:
                 denied.append(name)
-    return AccessDecision(not denied, denied, bool(denied) and not enforcing, domain, verified)
+    # The kernel never asks for "map" when an interpreter reads the script
+    mapping = env.selinux_access(context, hook, "file", ("map",))
+    unneeded = ["file:map"] if mapping is not None and mapping.denied else []
+    permissive = bool(denied) and not enforcing
+    return AccessDecision(not denied, denied, permissive, domain, verified, unneeded)
 
 
 #############################
@@ -1136,25 +1208,57 @@ def container_state(env):
 
 class PackageManagers:
     """
-    The package managers that run now, each a (pid, comm, exe) tuple; exe
-    is None without root. busy: they change packages or boot files
-    themselves. daemons: background services that may be idle.
+    The programs of the host that run now and change packages or boot files,
+    each a (pid, comm, exe) tuple; exe is None without root.
+
+    busy: dracut, kernel-install and grubby. No lock stops them, so blueVM
+    changes nothing while one runs.
+    daemons, commands: the background services and the commands of the
+    package managers. They may be idle or change nothing, as the "dnf5
+    makecache" of Fedora's timer; rpm holds its lock for a whole
+    transaction, so that lock tells whether one of them does.
     """
 
-    __slots__ = ("busy", "daemons")
+    __slots__ = ("busy", "daemons", "commands")
 
-    def __init__(self, busy, daemons):
+    def __init__(self, busy, daemons, commands=()):
         self.busy = busy
         self.daemons = daemons
+        self.commands = list(commands)
 
     def __repr__(self):
-        return "<PackageManagers busy=%s daemons=%s>" % (self.busy, self.daemons)
+        return "<PackageManagers busy=%s daemons=%s commands=%s>" % (
+            self.busy,
+            self.daemons,
+            self.commands,
+        )
+
+
+def _in_container(hostfs, pid):
+    """
+    True when ``pid`` runs in a PID namespace of its own below that of the
+    host: the kernel lists its number in each of them. Mount namespaces do
+    not show a container, because systemd services can have one too.
+    """
+    try:
+        status = hostfs.read_bytes("/proc/%d/status" % pid)
+    except OSError:
+        # The process ended
+        return False
+    for line in status.split(b"\n"):
+        if line.startswith(b"NSpid:"):
+            return len(line.split()) > 2
+    return False
 
 
 def package_managers(env):
-    """The running PackageManagers, found by comm and as root also by executable"""
+    """
+    The running PackageManagers of the host, those of containers left out,
+    found by comm and as root also by executable
+    """
     busy = []
     daemons = []
+    commands = []
     for pid in _pids(env.hostfs):
         exe = None
         if env.privileged:
@@ -1169,11 +1273,17 @@ def package_managers(env):
             # The running program was replaced, as by its own update
             program = program[: -len(" (deleted)")]
         names = {comm, program}
-        if names & BUSY_PACKAGE_MANAGERS:
-            busy.append((pid, comm, exe))
+        if names & BOOT_FILE_PROGRAMS:
+            found = busy
         elif names & PACKAGE_DAEMONS:
-            daemons.append((pid, comm, exe))
-    return PackageManagers(busy, daemons)
+            found = daemons
+        elif names & PACKAGE_COMMANDS:
+            found = commands
+        else:
+            continue
+        if not _in_container(env.hostfs, pid):
+            found.append((pid, comm, exe))
+    return PackageManagers(busy, daemons, commands)
 
 
 def _unit_is(env, verb, unit):

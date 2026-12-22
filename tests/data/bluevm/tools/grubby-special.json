@@ -1,0 +1,1251 @@
+{
+ "tool": "grubby-8.40-91.fc45.x86_64",
+ "about": "Hand-written cases: unusual files and arguments",
+ "recorded": "22 December 2026 in a disposable Fedora 45 VM; every id is a placeholder",
+ "host": {
+  "info": "index=0\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+  "index": "0\n",
+  "files": {
+   "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": "title Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\nversion 0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\nlinux /vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\ninitrd /initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+   "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.fc45.x86_64\ninitrd /initramfs-7.2.11-300.fc45.x86_64.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+   "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64\nlinux /vmlinuz-7.3.10-300.fc45.x86_64\ninitrd /initramfs-7.3.10-300.fc45.x86_64.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n",
+   "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n",
+   "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet \n"
+  }
+ },
+ "cases": [
+  {
+   "name": "no entries",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "",
+    "index": "\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": null,
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": null,
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": null
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "files": {
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "no entries, no /etc/kernel/cmdline",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "",
+    "index": "\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": null,
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": null,
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": null,
+     "/etc/kernel/cmdline": null
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "stderr": "/usr/bin/grubby: line 234: bls_options: bad array subscript\n",
+     "files": {
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": "intel_iommu=on\n"
+     }
+    }
+   ]
+  },
+  {
+   "name": "ALL without arguments",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {},
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "/etc/kernel/cmdline with three lines",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro\nrhgb quiet\n# a comment\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro intel_iommu=on\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "/etc/kernel/cmdline empty",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/kernel/cmdline": ""
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": "intel_iommu=on\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": ""
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "GRUB_CMDLINE_LINUX in single quotes with a comment",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX='rhgb quiet' # my comment"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "GRUB_CMDLINE_LINUX over two lines",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb \\\nquiet\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "stderr": "/etc/default/grub: line 8: unexpected EOF while looking for matching `\"'\n",
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "escaped double quotes in GRUB_CMDLINE_LINUX",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet acpi_osi=\\\"Windows 2015\\\"\""
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet acpi_osi=\"Windows 2015\" intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "stderr": "/etc/default/grub: line 6: 2015 intel_iommu=on: command not found\n",
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "single quotes inside GRUB_CMDLINE_LINUX",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet acpi_osi='Windows 2015'\""
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet acpi_osi='Windows 2015' intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet acpi_osi='Windows 2015'\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "ampersand in GRUB_CMDLINE_LINUX",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet a=b&c\""
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet a=bGRUB_CMDLINE_LINUX=\"rhgb quiet a=b&c\"c intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "stderr": "/etc/default/grub: line 6: quiet: command not found\n/etc/default/grub: line 6: cc intel_iommu=on: command not found\n",
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "GRUB_CMDLINE_LINUX assigned twice",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": "GRUB_TIMEOUT=5\nGRUB_DISTRIBUTOR=\"$(sed 's, release .*$,,g' /etc/system-release)\"\nGRUB_DEFAULT=saved\nGRUB_DISABLE_SUBMENU=true\nGRUB_TERMINAL_OUTPUT=\"console\"\nGRUB_CMDLINE_LINUX=\"rhgb quiet\"\nGRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX iommu=off\"\nGRUB_DISABLE_RECOVERY=\"true\"\nGRUB_ENABLE_BLSCFG=true\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet iommu=off intel_iommu=on\"",
+       "6": "GRUB_CMDLINE_LINUX=\"rhgb quiet iommu=off intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet iommu=off\"",
+       "6": "GRUB_CMDLINE_LINUX=\"rhgb quiet iommu=off\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "GRUB_CMDLINE_LINUX+=",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX+=\" iommu=off\""
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "export GRUB_CMDLINE_LINUX=",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/etc/default/grub": {
+      "5": "export GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "GRUB_CMDLINE_LINUX holds only the removed argument",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": {
+     "2": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\"",
+     "9": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\"",
+     "16": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\""
+    },
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+      "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+     },
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+      "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+     },
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+      "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+     },
+     "/etc/default/grub": {
+      "5": "GRUB_CMDLINE_LINUX=\"iommu=off\""
+     },
+     "/etc/kernel/cmdline": {
+      "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=iommu=off"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=iommu=off"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet iommu=off\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet iommu=off"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "two root= arguments",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": {
+     "2": "args=\"ro rootflags=subvol=root rhgb quiet root=/dev/sda9\""
+    },
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+      "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet root=/dev/sda9"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet root=/dev/sda9 intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet root=/dev/sda9 intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "a pattern character in a removed argument",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": {
+     "2": "args=\"ro rootflags=subvol=root rhgb quiet axb=1 a.b=1\""
+    },
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+      "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet axb=1 a.b=1"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.3.10-300.fc45.x86_64",
+      "--remove-args=a.b=1"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet a.b=1\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet a.b=1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "an entry without an options line",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.fc45.x86_64\ninitrd /initramfs-7.2.11-300.fc45.x86_64.img\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "15": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "an entry without a linux line",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot\"\nargs=\"a=1\"\ninitrd=\"/boot\"\ntitle=\"Other loader\"\nid=\"other\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=3\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "1\n",
+    "files": {
+     "/boot/loader/entries/other.conf": "title Other loader\nversion 1\nefi /EFI/other/loader.efi\noptions a=1\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"a=1 intel_iommu=on\"",
+      "8": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "15": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "22": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/other.conf": {
+       "3": "options a=1 intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "two options lines",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-two\"\nargs=\"ro quiet b=2\"\nroot=\"/dev/sda1\"\ninitrd=\"/boot/two.img\"\ntitle=\"Two lines\"\nid=\"two\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=3\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "index": "1\n",
+    "files": {
+     "/boot/loader/entries/two.conf": "title Two lines\nversion 2\nlinux /vmlinuz-two\ninitrd /two.img\noptions root=/dev/sda1 ro\noptions quiet b=2\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro quiet b=2 intel_iommu=on root=/dev/sda1 ro quiet b=2 intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "23": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/two.conf": {
+       "4": "options root=/dev/sda1 ro quiet b=2 intel_iommu=on",
+       "5": "options root=/dev/sda1 ro quiet b=2 intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro quiet b=2 root=/dev/sda1 ro quiet b=2 intel_iommu=on root=/dev/sda1 ro quiet b=2 root=/dev/sda1 ro quiet b=2 intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "23": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/two.conf": {
+       "4": "options root=/dev/sda1 ro quiet b=2 root=/dev/sda1 ro quiet b=2 intel_iommu=on",
+       "5": "options root=/dev/sda1 ro quiet b=2 root=/dev/sda1 ro quiet b=2 intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "two entries for one kernel",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet systemd.log_level=debug\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64~debug\"\nindex=2\nkernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=3\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64~debug.conf": "title Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.3.10-300.fc45.x86_64\nlinux /vmlinuz-7.3.10-300.fc45.x86_64\ninitrd /initramfs-7.3.10-300.fc45.x86_64.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet systemd.log_level=debug\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora\n\n"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=/boot/vmlinuz-7.3.10-300.fc45.x86_64",
+      "--args=x=1"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet x=1\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet systemd.log_level=debug x=1\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet x=1"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64~debug.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet systemd.log_level=debug x=1"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "tabs after the keys",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "info": "index=0\nkernel=\"/boot/vmlinuz-7.3.10-300.fc45.x86_64\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-7.3.10-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.3.10-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64\"\nindex=1\nkernel=\"/boot\"\nargs=\"\"\ninitrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img\"\ntitle=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"\nindex=2\nkernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"\nargs=\"ro rootflags=subvol=root rhgb quiet\"\nroot=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"\ninitrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"\ntitle=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"\nid=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\"\n",
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+      "2": "linux\t/vmlinuz-7.2.11-300.fc45.x86_64",
+      "4": "options\troot=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"intel_iommu=on\"",
+      "15": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "two blanks after the keys",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+      "2": "linux  /vmlinuz-7.2.11-300.fc45.x86_64",
+      "4": "options  root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+     }
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      }
+     }
+    }
+   ]
+  },
+  {
+   "name": "no newline at the end of the files",
+   "saved_entry": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64",
+   "before": {
+    "files": {
+     "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": "title Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\nversion 7.2.11-300.fc45.x86_64\nlinux /vmlinuz-7.2.11-300.fc45.x86_64\ninitrd /initramfs-7.2.11-300.fc45.x86_64.img\noptions root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class fedora",
+     "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+    }
+   },
+   "calls": [
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet intel_iommu=on\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet intel_iommu=on\""
+      },
+      "/etc/kernel/cmdline": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet intel_iommu=on\n"
+     }
+    },
+    {
+     "args": [
+      "--update-kernel=ALL",
+      "--remove-args=intel_iommu=on"
+     ],
+     "info": {
+      "2": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "9": "args=\"ro rootflags=subvol=root rhgb quiet\"",
+      "16": "args=\"ro rootflags=subvol=root rhgb quiet\""
+     },
+     "files": {
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/boot/loader/entries/b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.3.10-300.fc45.x86_64.conf": {
+       "4": "options root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      },
+      "/etc/default/grub": {
+       "5": "GRUB_CMDLINE_LINUX=\"rhgb quiet\""
+      },
+      "/etc/kernel/cmdline": {
+       "0": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet"
+      }
+     }
+    }
+   ]
+  }
+ ]
+}

@@ -366,7 +366,7 @@ class HostFS:
         elif (st.st_dev, st.st_ino) != self._rootid:
             raise self._leaves(hostpath, "%s is another directory now" % self._realroot)
 
-    def _resolve(self, top, names, hostpath=None):
+    def _resolve(self, top, names, hostpath=None, passed=None):
         """
         Return where the names ``names`` lead from the directory ``top``,
         with every symlink resolved. Like the kernel, take one name at a
@@ -383,6 +383,9 @@ class HostFS:
         the root path itself: there is nothing to leave, "/.." is "/", and
         a missing name gives the path where the root will be, unless a ".."
         follows it.
+
+        ``passed``, a list, gets each directory in which a name was looked
+        up, in the order of the walk.
         """
         # Not os.path.realpath(): before Python 3.13 it stops at a symlink
         # loop and collapses a ".." after it as text, which can lead out
@@ -394,9 +397,11 @@ class HostFS:
             name = todo.pop()
             if name in ("", "."):
                 continue
+            # Each step, ".." too, looks a name up in the directory reached
+            # so far
+            if passed is not None:
+                passed.append(resolved)
             if hostpath is not None and self._deny:
-                # Each step, ".." too, looks a name up in the directory
-                # reached so far
                 self._refuse(hostpath, resolved, (DENY_DIR,))
             if name == "..":
                 if hostpath is not None and resolved == top:
@@ -630,11 +635,22 @@ class HostFS:
         symlinks, and ValueError when the path leaves the root. Unlike the
         other methods, this walks the real root "/" too.
         """
+        return self.walk(hostpath)[0]
+
+    def walk(self, hostpath):
+        """
+        (what resolve() returns, the host paths of the directories in which
+        its walk looked a name up). Links lead through these directories,
+        so whoever can write to one of them decides where ``hostpath``
+        leads. Raise like resolve().
+        """
         local = self.path(hostpath)
         if not self._is_host_root:
             self._check_root(hostpath)
         names = _names(local[len(self.root) :])
-        return self._hostpath_of(self._resolve(self._realroot, names, hostpath))
+        passed = []
+        target = self._resolve(self._realroot, names, hostpath, passed)
+        return self._hostpath_of(target), [self._hostpath_of(path) for path in passed]
 
 
 #####################

@@ -126,9 +126,15 @@ def _remove_tools(builder, *names):
         builder.remove("/usr/bin/" + name)
 
 
+def _sdubby(builder):
+    """The host as the package sdubby sets it up: its grubby is for systemd-boot"""
+    _grubby_owner(builder, "sdubby")
+    builder.write("/etc/kernel/install.conf", "BOOT_ROOT=/boot/efi\n")
+
+
 def _kernelopts(builder):
     options = "title x\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img\noptions $kernelopts\n"
-    builder.write(ENTRY, options % (KVER, KVER), mode=0o600)
+    builder.write(ENTRY, options % (KVER, KVER))
 
 
 def _uki(builder):
@@ -141,14 +147,15 @@ def _boot_entries(builder, default, others=""):
     text = "title %(title)s\nlinux %(linux)s\ninitrd %(initrd)s\noptions root=UUID=x ro %(args)s\n"
     for entry in fakes.FakeGrubby(builder.env).entries():
         args = default if entry["path"] == ENTRY else others
-        builder.write(entry["path"], text % dict(entry, args=args), mode=0o600)
+        builder.write(entry["path"], text % dict(entry, args=args))
 
 
 def _iommu(builder, vendor, table=True, booted="", etc=None, grub="", entry="", groups=False):
     """
     The facts that check "iommu-params" reads. booted, etc, grub and entry
-    are the extra arguments of this boot, of the two files, where None is no
-    such file, and of the default boot entry
+    are the extra arguments of this boot, of the two files and of the
+    default boot entry. etc=None: there is no /etc/kernel/cmdline.
+    grub=None: GRUB_CMDLINE_LINUX is empty.
     """
     names = {"amd": "AuthenticAMD", "intel": "GenuineIntel", "other": "CentaurHauls"}
     builder.cpu(names[vendor])
@@ -158,13 +165,12 @@ def _iommu(builder, vendor, table=True, booted="", etc=None, grub="", entry="", 
     if not groups:
         builder.remove("/sys/kernel/iommu_groups")
     builder.cmdline("BOOT_IMAGE=(hd0,gpt2)/vmlinuz-%s ro %s" % (KVER, booted))
-    if etc is not None:
-        builder.write("/etc/kernel/cmdline", "ro %s\n" % etc)
-    if grub is None:
-        builder.remove("/etc/default/grub")
+    if etc is None:
+        builder.remove("/etc/kernel/cmdline")
     else:
-        text = 'GRUB_CMDLINE_LINUX="rhgb %s"\nGRUB_ENABLE_BLSCFG=true\n' % grub
-        builder.write("/etc/default/grub", text)
+        builder.write("/etc/kernel/cmdline", "ro %s\n" % etc)
+    grub = "" if grub is None else "rhgb " + grub
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='"%s"' % grub)
     _boot_entries(builder, entry)
 
 
@@ -211,7 +217,8 @@ FIXTURES = {
         {"boot-backend": [WARNING]},
         None,
     ),
-    "sdubby": (
+    "sdubby": (_sdubby, {"boot-backend": [WARNING]}, None),
+    "systemd-boot-layout": (
         lambda builder: builder.write("/etc/kernel/install.conf", "layout=bls\n"),
         {"boot-backend": [WARNING]},
         None,
@@ -224,9 +231,14 @@ FIXTURES = {
     "uki-files": (_uki, {"boot-backend": [WARNING]}, {}),
     "kernelopts": (_kernelopts, {"boot-backend": [WARNING]}, {}),
     "no-bls": (
-        lambda builder: builder.write("/etc/default/grub", 'GRUB_CMDLINE_LINUX="quiet"\n'),
+        lambda builder: builder.grub_defaults(GRUB_ENABLE_BLSCFG="false"),
         {"boot-backend": [WARNING]},
         None,
+    ),
+    "savedefault": (
+        lambda builder: builder.grub_defaults(GRUB_SAVEDEFAULT="true"),
+        {"boot-backend": [INFO]},
+        {},
     ),
     "no-grubby": (
         lambda builder: _remove_tools(builder, "grubby"),
@@ -287,7 +299,7 @@ FIXTURES = {
         {"iommu-params": [WARNING]},
         None,
     ),
-    # /etc/default/grub was edited by hand, which changes no boot entry (F2.4)
+    # /etc/default/grub was edited by hand, which changes no boot entry
     "intel-stale-entry": (
         _iommu_fixture("intel", grub="intel_iommu=on"),
         {"iommu-params": [ERROR]},
@@ -295,6 +307,24 @@ FIXTURES = {
     ),
     "intel-igfx-off": (
         _iommu_fixture("intel", booted="intel_iommu=igfx_off"),
+        {"iommu-params": [ERROR]},
+        None,
+    ),
+    "intel-empty-grub-restart": (
+        _iommu_fixture("intel", etc="intel_iommu=on", grub=None, entry="intel_iommu=on"),
+        {"iommu-params": [WARNING]},
+        None,
+    ),
+    "intel-empty-grub-active": (
+        _iommu_fixture("intel", booted="intel_iommu=on", grub=None, groups=True),
+        {},
+        None,
+    ),
+    "amd-only-grub-argument": (
+        lambda builder: (
+            _iommu(builder, "amd", booted="iommu=off", etc="iommu=off"),
+            builder.grub_defaults(GRUB_CMDLINE_LINUX="iommu=off"),
+        ),
         {"iommu-params": [ERROR]},
         None,
     ),
@@ -495,7 +525,7 @@ def test_bluevm_setupcheck_container_evidence(tmp_path):
             "GRUB",
         ),
         (
-            lambda builder: _grubby_owner(builder, "sdubby"),
+            FIXTURES["systemd-boot-layout"][0],
             "sdubby: the kernels are installed for systemd-boot or another boot loader, not for "
             "GRUB",
         ),
@@ -511,8 +541,8 @@ def test_bluevm_setupcheck_container_evidence(tmp_path):
         ),
         (
             FIXTURES["no-bls"][0],
-            "no-bls: /etc/default/grub does not set GRUB_ENABLE_BLSCFG=true, so GRUB may not use "
-            "the BLS entries",
+            "no-bls: GRUB_ENABLE_BLSCFG in /etc/default/grub is not true, or the file cannot be "
+            "read, so GRUB may not use the BLS entries",
         ),
         (FIXTURES["no-grubby"][0], "no-grubby: grubby is missing or not trusted"),
         (
@@ -538,7 +568,7 @@ def test_bluevm_setupcheck_boot_backend_reasons(tmp_path):
     def prepare(builder):
         builder.write("/etc/kernel/install.conf", "layout=uki\n")
         builder.write("/run/ostree-booted", "")
-        builder.remove("/etc/default/grub")
+        builder.grub_defaults(GRUB_ENABLE_BLSCFG="false")
         _grubby_owner(builder, None)
 
     env, _builder = _host(tmp_path / "root", prepare)
@@ -564,8 +594,33 @@ def test_bluevm_setupcheck_boot_backend_default_entry(tmp_path, failing):
     assert _facts(_one(env, "boot-backend")) == (OK, BACKEND_OK, None, None)
     fakes.FakeGrubby(env).script(fail=[])
     builder.default_entry("6.1.0-1.fc45.x86_64")
-    assert hostinspect.boot_snapshot(env).default_error == "index -1 names no entry"
+    error = "the saved default entry names no boot entry"
+    assert hostinspect.boot_snapshot(env).default_error == error
     assert _facts(_one(env, "boot-backend")) == (OK, BACKEND_OK, None, None)
+    builder.grub_defaults(GRUB_DEFAULT="0")
+    assert "GRUB_DEFAULT is '0'" in hostinspect.boot_snapshot(env).default_error
+    assert _facts(_one(env, "boot-backend")) == (OK, BACKEND_OK, None, None)
+
+
+def test_bluevm_setupcheck_boot_backend_savedefault(tmp_path):
+    # As root a complete answer, so a note; without root something is open
+    text = (
+        "GRUB_SAVEDEFAULT is true in /etc/default/grub: an entry that is started by hand in the "
+        "boot menu becomes the default entry."
+    )
+    env, builder = _host(tmp_path / "root", FIXTURES["savedefault"][0])
+    result = _one(env, "boot-backend")
+    assert _facts(result) == (INFO, BACKEND_OK + "\n" + text, None, None)
+    assert result.note
+    # A reason lists the notes too
+    builder.write("/run/ostree-booted", "")
+    result = _one(env, "boot-backend")
+    assert (result.status, result.detail.split("\n")[-1]) == (WARNING, text)
+    env, _builder = _host(tmp_path / "user", FIXTURES["savedefault"][0], euid=1000)
+    result = _one(env, "boot-backend")
+    lines = [BACKEND_OK, NEEDS_ROOT_UKI, NEEDS_ROOT_ENTRIES, text]
+    assert _facts(result) == (INFO, "\n".join(lines), None, None)
+    assert not result.note
 
 
 def test_bluevm_setupcheck_boot_backend_unreadable(tmp_path):
@@ -611,6 +666,14 @@ THEN_SETUP_IOMMU = (
     "setup-iommu'."
 )
 BY_TOOL = "%s with the tool of the distribution, then restart the computer."
+LAST_GRUB_ARGUMENT = (
+    "bluevm-host does not change this, because GRUB_CMDLINE_LINUX in /etc/default/grub would have "
+    "no argument left, and grubby adds none to an empty value, so the change could not be undone."
+)
+MKCONFIG = (
+    "GRUB_CMDLINE_LINUX in /etc/default/grub is empty or not set, and grubby leaves it that way, "
+    "so a later grub2-mkconfig writes the boot entries without %s."
+)
 IGFX_OFF_STAYS = (
     " igfx_off stays: it keeps VT-d off for the integrated graphics, and some computers show no "
     "picture without it."
@@ -634,7 +697,8 @@ ON_IGFX_OFF = "intel_iommu=on,igfx_off"
 # The rules of the check, which are those of setup-iommu (section 6.1).
 # name: (the CPU, (the extra arguments of this boot, of /etc/kernel/cmdline
 # and of GRUB_CMDLINE_LINUX), the finding, (what grubby has to remove, what
-# it has to set)). None: there is no such file. The findings:
+# it has to set)). None: there is no such file, or the variable is empty,
+# which is no place then (R-04). The findings:
 # active: the kernel made IOMMU groups. firmware: the ACPI table is missing.
 # inactive: no argument explains that there are no groups.
 # setup: setup-iommu makes the change. refused: it does not.
@@ -821,11 +885,53 @@ IOMMU_RULES = {
         "refused",
         ("iommu=off iommu=off", ON_IGFX_OFF),
     ),
+    # Without a place GRUB_CMDLINE_LINUX the other two decide
+    "amd-no-grub": ("amd", ("iommu=off", "iommu=off", None), "setup", ("iommu=off", "")),
+    "amd-no-grub-restart": ("amd", ("iommu=off", "", None), "restart", ("iommu=off", "")),
+    "amd-no-grub-restart-pt": (
+        "amd",
+        ("amd_iommu=off", "iommu=pt", None),
+        "restart",
+        ("amd_iommu=off", ""),
+    ),
+    "amd-no-grub-active": ("amd", ("iommu=pt", "", None), "active", ("", "")),
+    # intel_iommu= means nothing there, so nobody added it
+    "amd-no-grub-active-other": ("amd", (ON, ON, None), "active", ("", "")),
+    "intel-no-grub": ("intel", ("", "", None), "setup", ("", ON)),
+    "intel-no-grub-off": ("intel", (OFF, OFF, None), "setup", ("", ON)),
+    "intel-no-grub-restart": ("intel", ("", ON, None), "restart", ("", ON)),
+    "intel-no-grub-igfx-off": (
+        "intel",
+        (IGFX_OFF, "iommu=pt " + ON_IGFX_OFF, None),
+        "restart",
+        ("", ON_IGFX_OFF),
+    ),
+    "intel-no-grub-active": ("intel", (ON, None, None), "active", ("", "")),
+    "intel-no-grub-active-other": ("intel", ("intel_iommu=on,sm_on", "", None), "active", ("", "")),
+    "intel-no-grub-inactive": ("intel", (ON, ON, None), "inactive", ("", "")),
+    "intel-no-grub-refused": ("intel", (OFF, ON + " " + OFF, None), "refused", ("intel_iommu", ON)),
+    "other-no-grub": ("other", ("iommu=pt", None, None), "other", ("", "")),
+    # No file is a place then, so no file can have the change already (R-01)
+    "amd-no-files": ("amd", ("iommu=off", None, None), "setup", ("iommu=off", "")),
+    "intel-no-files": ("intel", ("", None, None), "setup", ("", ON)),
+}
+
+# The arguments that a later grub2-mkconfig drops, for the rows of
+# IOMMU_RULES where setup-iommu can have added them. No other row says it.
+MKCONFIG_DROPS = {
+    "amd-no-grub-restart-pt": "iommu=pt",
+    "amd-no-grub-active": "iommu=pt",
+    "intel-no-grub-restart": ON,
+    "intel-no-grub-igfx-off": ON_IGFX_OFF + " iommu=pt",
+    "intel-no-grub-active": ON,
+    "intel-no-grub-inactive": ON,
+    "intel-no-grub-refused": ON,
 }
 
 # What only root knows. name: (the CPU, the places, (the extra arguments of
 # the default boot entry, of the other entries), the finding as root, the
-# change), as in IOMMU_RULES, with one more finding:
+# change, what of the change only the other entries have), as in
+# IOMMU_RULES, with one more finding:
 # stale: the files are right, but the default boot entry is not
 ENTRY_RULES = {
     "amd-other-argument": (
@@ -834,6 +940,15 @@ ENTRY_RULES = {
         ("amd_iommu=off", ""),
         "stale",
         ("amd_iommu=off iommu=off", ""),
+        "",
+    ),
+    "amd-stale-older-entries": (
+        "amd",
+        ("iommu=off", None, ""),
+        ("iommu=off", "iommu=pt amd_iommu=off iommu=off"),
+        "stale",
+        ("amd_iommu=off iommu=off", ""),
+        "amd_iommu=off",
     ),
     "amd-more-copies": (
         "amd",
@@ -841,6 +956,7 @@ ENTRY_RULES = {
         ("iommu=off iommu=off", ""),
         "stale",
         ("iommu=off iommu=off", ""),
+        "",
     ),
     "amd-older-entries": (
         "amd",
@@ -848,6 +964,7 @@ ENTRY_RULES = {
         ("iommu=off", "amd_iommu=off"),
         "refused",
         ("amd_iommu=off iommu=off iommu=off", ""),
+        "amd_iommu=off",
     ),
     "amd-default-entry-right": (
         "amd",
@@ -855,6 +972,7 @@ ENTRY_RULES = {
         ("", "iommu=off iommu=off"),
         "restart",
         ("iommu=off iommu=off", ""),
+        "",
     ),
     "intel-iommu-off": (
         "intel",
@@ -862,6 +980,7 @@ ENTRY_RULES = {
         (ON + " iommu=off", ""),
         "stale",
         ("iommu=off", ON),
+        "",
     ),
     # A restart would turn VT-d on, but without the igfx_off of this boot
     "intel-igfx-off-dropped": (
@@ -870,14 +989,24 @@ ENTRY_RULES = {
         (ON, ""),
         "stale",
         ("", ON_IGFX_OFF),
+        "",
     ),
-    "intel-igfx-off": ("intel", ("", None, ON), (IGFX_OFF, ""), "stale", ("", ON_IGFX_OFF)),
+    "intel-igfx-off": ("intel", ("", None, ON), (IGFX_OFF, ""), "stale", ("", ON_IGFX_OFF), ""),
+    "intel-stale-older-entries": (
+        "intel",
+        ("", None, ON),
+        ("", "quiet iommu=off iommu.strict=1 " + IGFX_OFF),
+        "stale",
+        ("iommu=off", ON_IGFX_OFF),
+        "iommu=off " + IGFX_OFF,
+    ),
     "intel-igfx-off-older-entries": (
         "intel",
         (OFF, None, ""),
         (OFF, IGFX_OFF),
         "refused",
         ("", ON_IGFX_OFF),
+        IGFX_OFF,
     ),
     "intel-other-value-older-entries": (
         "intel",
@@ -885,6 +1014,7 @@ ENTRY_RULES = {
         ("", "intel_iommu=sm_on"),
         "refused",
         ("intel_iommu iommu=off", ON),
+        "intel_iommu=sm_on",
     ),
     "intel-default-entry-right": (
         "intel",
@@ -892,16 +1022,18 @@ ENTRY_RULES = {
         (ON, IGFX_OFF + " iommu=off"),
         "restart",
         ("iommu=off", ON_IGFX_OFF),
+        "",
     ),
 }
 
 
-def _iommu_answers(vendor, places, finding, change, entry=None):
+def _iommu_answers(vendor, places, finding, change, entry=None, others=""):
     """
     What the check says about a row of IOMMU_RULES or ENTRY_RULES, as
     _facts(): on a host that bluevm-host can change, without root ("user")
     and as "root", and on an "ostree" host. ``entry``: the extra arguments
-    of the default boot entry, for the finding "stale".
+    of the default boot entry, for the finding "stale". ``others``: what
+    only other boot entries have.
     """
     remove, add = change
     tokens = " ".join(dict.fromkeys(arg for arg in remove.split() if "=" in arg))
@@ -916,13 +1048,15 @@ def _iommu_answers(vendor, places, finding, change, entry=None):
     what += ["remove " + tokens if add else "Remove " + tokens] if tokens else []
     by_tool = BY_TOOL % " and ".join(what) + kept
 
-    def settings(header, default_entry=None):
+    def settings(header, default_entry=None, only_others=""):
         names = ("/proc/cmdline", "/etc/kernel/cmdline", "GRUB_CMDLINE_LINUX")
         lines = [header]
         for name, args in (*zip(names, places), ("default boot entry", default_entry)):
             if args is not None:
                 found = [arg for arg in args.split() if arg.partition("=")[0] in keys]
                 lines.append("%s: %s" % (name, " ".join(found) or "none"))
+        if only_others:
+            lines.append("boot entries: " + only_others)
         return "\n".join(lines)
 
     ostree = "\n" + NOT_ON_THIS_HOST % "ostree"
@@ -931,16 +1065,19 @@ def _iommu_answers(vendor, places, finding, change, entry=None):
         answer = (ERROR, detail, RUN_SETUP_IOMMU, "setup-iommu")
         return {"user": answer, "root": answer, "ostree": (ERROR, detail + ostree, by_tool, None)}
     if finding == "refused":
-        detail = settings(AMD_REFUSED if vendor == "amd" else INTEL_REFUSED)
-        answer = (ERROR, detail, by_command, None)
-        return {"user": answer, "root": answer, "ostree": (ERROR, detail + ostree, by_tool, None)}
+        header = AMD_REFUSED if vendor == "amd" else INTEL_REFUSED
+        return {
+            "user": (ERROR, settings(header), by_command, None),
+            "root": (ERROR, settings(header, only_others=others), by_command, None),
+            "ostree": (ERROR, settings(header) + ostree, by_tool, None),
+        }
     if finding in ("restart", "stale"):
         detail = AMD_RESTART % tokens if vendor == "amd" else INTEL_RESTART
         restart = "Restart the computer."
         user = (WARNING, detail, "%s If the IOMMU stays off: %s" % (restart, by_command), None)
         root = (WARNING, detail, restart, None)
         if finding == "stale":
-            root = (ERROR, settings(ENTRY_DIFFERS, entry), by_command, None)
+            root = (ERROR, settings(ENTRY_DIFFERS, entry, others), by_command, None)
         other = (WARNING, detail, "%s If the IOMMU stays off: %s" % (restart, by_tool), None)
         return {"user": user, "root": root, "ostree": other}
     if finding == "inactive":
@@ -963,6 +1100,19 @@ def _iommu_answers(vendor, places, finding, change, entry=None):
     return dict.fromkeys(("user", "root", "ostree"), answer)
 
 
+def _with_mkconfig(answers, dropped):
+    """
+    ``answers`` when a later grub2-mkconfig drops the arguments
+    ``dropped``, which nothing says on an ostree host
+    """
+    answers = dict(answers)
+    if dropped:
+        for who in ("user", "root"):
+            status, detail, *rest = answers[who]
+            answers[who] = (status, detail + "\n" + MKCONFIG % dropped, *rest)
+    return answers
+
+
 def _iommu_host(tmp_path, vendor, places, finding):
     """The host of a row, as root and without root: (root, user, builder)"""
     facts = dict(zip(("booted", "etc", "grub"), places))
@@ -974,16 +1124,18 @@ def _iommu_host(tmp_path, vendor, places, finding):
 @pytest.mark.parametrize("name", sorted(IOMMU_RULES))
 def test_bluevm_setupcheck_iommu_rules(tmp_path, name):
     vendor, places, finding, change = IOMMU_RULES[name]
-    answers = _iommu_answers(vendor, places, finding, change)
+    dropped = MKCONFIG_DROPS.get(name)
+    answers = _with_mkconfig(_iommu_answers(vendor, places, finding, change), dropped)
     root, user, builder = _iommu_host(tmp_path, vendor, places, finding)
     # The arguments of this boot are still those of its boot entry
     _boot_entries(builder, places[0], places[0])
     assert _facts(_one(user, "iommu-params")) == answers["user"]
     if finding == "restart":
         stale = _iommu_answers(vendor, places, "stale", change, places[0])
+        stale = _with_mkconfig(stale, dropped)
         assert _facts(_one(root, "iommu-params")) == stale["root"]
         # Then those of the default entry are changed too
-        _boot_entries(builder, places[2], places[0])
+        _boot_entries(builder, places[1] if places[2] is None else places[2], places[0])
     assert _facts(_one(root, "iommu-params")) == answers["root"]
     # Root that cannot read the default entry is told what the user is told
     for call in ("default-index", "info"):
@@ -996,8 +1148,8 @@ def test_bluevm_setupcheck_iommu_rules(tmp_path, name):
 
 @pytest.mark.parametrize("name", sorted(ENTRY_RULES))
 def test_bluevm_setupcheck_iommu_entries(tmp_path, name):
-    vendor, places, entries, finding, change = ENTRY_RULES[name]
-    answers = _iommu_answers(vendor, places, finding, change, entries[0])
+    vendor, places, entries, finding, change, others = ENTRY_RULES[name]
+    answers = _iommu_answers(vendor, places, finding, change, entries[0], others)
     root, _user, builder = _iommu_host(tmp_path, vendor, places, finding)
     _boot_entries(builder, *entries)
     assert _facts(_one(root, "iommu-params")) == answers["root"]
@@ -1009,7 +1161,8 @@ def test_bluevm_setupcheck_iommu_entries(tmp_path, name):
     # GRUB may not use the entries of a host with unified kernel images
     _uki(builder)
     result = _one(root, "iommu-params")
-    assert "default boot entry" not in result.detail
+    assert "boot entry" not in result.detail
+    assert "boot entries" not in result.detail
     assert "grubby" not in result.advice
 
 
@@ -1018,7 +1171,13 @@ def test_bluevm_setupcheck_iommu_entries(tmp_path, name):
     [
         (lambda b: b.write("/etc/kernel/install.conf", "layout=bls\n"), "sdubby", True),
         (lambda b: b.write("/etc/kernel/install.conf", "layout=uki\n"), "uki", True),
-        (lambda b: b.remove("/etc/default/grub"), "no-bls", True),
+        (
+            lambda b: b.grub_defaults(
+                GRUB_CMDLINE_LINUX='"rhgb iommu=off"', GRUB_ENABLE_BLSCFG="false"
+            ),
+            "no-bls",
+            True,
+        ),
         (lambda b: _remove_tools(b, "grubby"), "no-grubby", True),
         (lambda b: _grubby_owner(b, None), "not-rpm", True),
         # Without root nothing shows these two, and setup-iommu refuses
@@ -1073,14 +1232,20 @@ def _grubby(args, remove, add):
     return args
 
 
-def _setup_iommu_plan(vendor, places):
+def _grubby_defaults(args, remove, add):
+    """The same for GRUB_CMDLINE_LINUX, which grubby leaves alone when it is empty"""
+    return _grubby(args, remove, add) if args else args
+
+
+def _setup_iommu_plan(vendor, booted, etc, grub, entries=()):
     """
     What setup-iommu changes on a host whose IOMMU is off, (remove, add),
     or None. This is section 6.1 seen from its undo: the plan holds only
     arguments of the fixed sets, and the inverse grubby call must give every
     place what it had.
     """
-    present = list(dict.fromkeys(arg for args in places for arg in args))
+    others = [args for args in (booted, etc, *entries) if args is not None]
+    present = list(dict.fromkeys(arg for args in (*others, grub) for arg in args))
     remove = [arg for arg in present if arg in ("iommu=off", vendor + "_iommu=off")]
     add = []
     if vendor == "intel":
@@ -1088,8 +1253,9 @@ def _setup_iommu_plan(vendor, places):
         add = [ON_IGFX_OFF if IGFX_OFF in present else ON]
         if any(arg.startswith("intel_iommu=") for arg in set(present) - set(remove)):
             return None
-    for args in places:
-        if sorted(_grubby(_grubby(args, remove, add), add, remove)) != sorted(args):
+    calls = [(_grubby, args) for args in others] + [(_grubby_defaults, grub)]
+    for call, args in calls:
+        if sorted(call(call(args, remove, add), add, remove)) != sorted(args):
             return None
     return (remove, add) if remove or add else None
 
@@ -1106,6 +1272,7 @@ def _iommu_in_memory(monkeypatch, vendor):
     monkeypatch.setattr(hostinspect, "kernel_cmdline", lambda _hostfs: facts["booted"])
     monkeypatch.setattr(hostinspect, "etc_cmdline", lambda _hostfs: facts["etc"])
     monkeypatch.setattr(hostinspect, "grub_cmdline", lambda _hostfs: facts["grub"])
+    monkeypatch.setattr(hostinspect, "mkconfig_cmdline", lambda _hostfs: facts["grub"])
     monkeypatch.setattr(hostinspect, "boot_snapshot", lambda _env: facts["boot"])
     env = SimpleNamespace(hostfs=None)
 
@@ -1129,11 +1296,14 @@ def test_bluevm_setupcheck_iommu_action(monkeypatch, vendor):
     # The check offers setup-iommu exactly when that has something to change
     check = _iommu_in_memory(monkeypatch, vendor)
     lists = [text.split() for text in IOMMU_ARGUMENTS[vendor]]
+    added = {"iommu=pt"} if vendor == "amd" else {"iommu=pt", ON, ON_IGFX_OFF}
     offered = 0
-    for booted, etc, grub in itertools.product(lists, [None, *lists], lists):
-        places = [args for args in (booted, etc, grub) if args is not None]
-        action = "setup-iommu" if _setup_iommu_plan(vendor, places) else None
+    for places in itertools.product(lists, [None, *lists], [[], *filter(None, lists)]):
+        booted, etc, grub = places
+        action = "setup-iommu" if _setup_iommu_plan(vendor, *places) else None
         offered += action is not None
+        # A grub2-mkconfig drops what grubby could not write into its file
+        dropped = not grub and added & {*booted, *(etc or [])}
         # What only root can see changes no plan (SEC-10)
         for entries in (None, [booted], lists):
             result = check(booted, etc, grub, entries)
@@ -1142,10 +1312,11 @@ def test_bluevm_setupcheck_iommu_action(monkeypatch, vendor):
             # Nothing is said about this boot that is not true for it
             claim = re.search("(?:turn the IOMMU off: |boot still uses )([^.,]*)", result.detail)
             assert claim is None or set(claim.group(1).split()) <= set(booted), places
+            assert ("grub2-mkconfig" in result.detail) == bool(dropped), places
         # Elsewhere the status is the same, and no command of grubby helps
         other = check(booted, etc, grub, None, ["ostree"])
         assert (other.status, other.action) == (check(booted, etc, grub).status, None), places
-        assert "grubby" not in other.advice, places
+        assert "grubby" not in other.advice + other.detail, places
     assert offered
 
 
@@ -1166,8 +1337,7 @@ def _follow_advice(result, vendor, host):
     remove = add = ()
     command = re.search(r"Run '(sudo grubby [^']*)'", result.advice)
     if result.action:
-        lists = [host["booted"], host["etc"], host["grub"], *host["entries"]]
-        plan = _setup_iommu_plan(vendor, [args for args in lists if args is not None])
+        plan = _setup_iommu_plan(vendor, **host)
         if plan is None:
             return False
         remove, add = plan
@@ -1180,10 +1350,10 @@ def _follow_advice(result, vendor, host):
         host["booted"] = host["entries"][0]
         if _turned_on(vendor, host["booted"]):
             return True
-    # An update of ALL entries first creates a missing /etc/kernel/cmdline
-    # from the first one (F2.1)
-    host["etc"] = _grubby(host["entries"][0] if host["etc"] is None else host["etc"], remove, add)
-    host["grub"] = _grubby(host["grub"], remove, add)
+    # An update of ALL entries creates a missing /etc/kernel/cmdline from
+    # the last one (F2.1)
+    host["etc"] = _grubby(host["entries"][-1] if host["etc"] is None else host["etc"], remove, add)
+    host["grub"] = _grubby_defaults(host["grub"], remove, add)
     host["entries"] = [_grubby(args, remove, add) for args in host["entries"]]
     host["booted"] = host["entries"][0]
     return True
@@ -1198,7 +1368,8 @@ def test_bluevm_setupcheck_iommu_advice_ends(monkeypatch, vendor, euid):
     rounds = 3 if euid else {"amd": 1, "intel": 2}[vendor]
     check = _iommu_in_memory(monkeypatch, vendor)
     lists = [text.split() for text in IOMMU_ARGUMENTS[vendor]]
-    for booted, entry, etc, grub in itertools.product(lists, lists, [None, *lists], lists):
+    grub_lists = [[], *filter(None, lists)]
+    for booted, entry, etc, grub in itertools.product(lists, lists, [None, *lists], grub_lists):
         if _turned_on(vendor, booted):
             continue
         host = {"booted": booted, "entries": [entry, booted], "etc": etc, "grub": grub}
@@ -1215,12 +1386,118 @@ def test_bluevm_setupcheck_iommu_advice_ends(monkeypatch, vendor, euid):
             continue
         readable = " ".join([*booted, *(etc or []), *grub])
         for place in ("etc", "grub"):
-            if before[place] is not None:
+            # An empty GRUB_CMDLINE_LINUX stays empty
+            if before[place] is not None and (place == "etc" or before[place]):
                 assert host[place].count("iommu=pt") == before[place].count("iommu=pt"), before
                 assert "igfx_off" not in readable or ON_IGFX_OFF in host[place], before
+        assert bool(host["grub"]) <= bool(grub), before
         # Without root nobody sees that the default entry has no igfx_off
         if euid == 0 and "igfx_off" in readable + " ".join(entry):
             assert ON_IGFX_OFF in host["booted"], before
+
+
+def _update_all(env, *options):
+    """Change every boot entry with the simulator of grubby"""
+    argv = ["/usr/bin/grubby", "--update-kernel=ALL", *options]
+    assert fakes.FakeGrubby(env)(argv, None).returncode == 0
+
+
+def _iommu_starts(env, builder):
+    """Start the default boot entry, and with it the IOMMU"""
+    grubby = fakes.FakeGrubby(env)
+    entries = grubby.entries()
+    builder.cmdline(entries[grubby.default_index(entries)]["options"])
+    builder.iommu_group(0, [])
+
+
+@pytest.mark.parametrize("form", ["empty", "blank", "no-line", "no-file"])
+@pytest.mark.parametrize("vendor", ["amd", "intel"])
+def test_bluevm_setupcheck_iommu_no_grub_arguments(tmp_path, vendor, form):
+    # grubby changes no GRUB_CMDLINE_LINUX without an argument, so the check
+    # must not wait for a change there (R-04)
+    old, change, added = {
+        "amd": ("iommu=off", "--remove-args=iommu=off", None),
+        "intel": ("", "--args=" + ON, ON),
+    }[vendor]
+    root, builder = _host(tmp_path, _iommu_fixture(vendor, booted=old, etc=old))
+    user = fakes.make_env(tmp_path, euid=1000)
+    _boot_entries(builder, old, old)
+    if form == "no-file":
+        builder.remove("/etc/default/grub")
+    else:
+        value = {"empty": '""', "blank": '"  "', "no-line": None}[form]
+        builder.grub_defaults(GRUB_CMDLINE_LINUX=value)
+    grub_defaults = root.hostfs.read_text("/etc/default/grub")
+    detail = AMD_OFF % old if vendor == "amd" else INTEL_OFF
+    for env in (root, user):
+        expected = (ERROR, detail, RUN_SETUP_IOMMU, "setup-iommu")
+        assert _facts(_one(env, "iommu-params")) == expected
+
+    # setup-iommu makes the change, and the restart is still to come
+    _update_all(root, change)
+    assert root.hostfs.read_text("/etc/default/grub") == grub_defaults
+    line = "\n" + MKCONFIG % added if added else ""
+    detail = AMD_RESTART % old if vendor == "amd" else INTEL_RESTART
+    for env in (root, user):
+        result = _one(env, "iommu-params")
+        assert (result.status, result.detail, result.action) == (WARNING, detail + line, None)
+        # Without the file GRUB starts the first entry, not the saved one
+        known = env is root and form != "no-file"
+        assert (result.advice == "Restart the computer.") == known
+
+    _iommu_starts(root, builder)
+    needs = {
+        "amd": "No kernel parameter is needed.",
+        "intel": "The kernel parameters need no change.",
+    }[vendor]
+    types = "Default domain type of the IOMMU groups: DMA-FQ (translated) for 1 group."
+    detail = "The IOMMU is on. %s\n%s" % (needs, types)
+    for env in (root, user):
+        assert _facts(_one(env, "iommu-params")) == (OK, detail + line, None, None)
+    if form == "no-file":
+        return
+    # grub2-mkconfig also writes the arguments of a variable that grubby
+    # does not know
+    for value in ("quiet", "quiet " + (added or "iommu=pt")):
+        builder.grub_defaults(GRUB_CMDLINE_LINUX=None, GRUB_CMDLINE_LINUX_DEFAULT='"%s"' % value)
+        for env in (root, user):
+            expected = detail + (line if value == "quiet" else "")
+            assert _one(env, "iommu-params").detail == expected, value
+
+
+@pytest.mark.parametrize("args", ["iommu=off", "amd_iommu=off", "amd_iommu=off iommu=off"])
+def test_bluevm_setupcheck_iommu_last_grub_argument(tmp_path, args):
+    # grubby takes the last argument out of GRUB_CMDLINE_LINUX but adds none
+    # to an empty value, so setup-iommu could not undo this change
+    root, builder = _host(tmp_path, _iommu_fixture("amd", booted=args, etc=args))
+    user = fakes.make_env(tmp_path, euid=1000)
+    _boot_entries(builder, args, args)
+    detail = AMD_OFF % args
+    # One argument more, and the change can be undone
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='"%s quiet"' % args)
+    for env in (root, user):
+        expected = (ERROR, detail, RUN_SETUP_IOMMU, "setup-iommu")
+        assert _facts(_one(env, "iommu-params")) == expected
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='"%s"' % args)
+    command = BY_COMMAND % (' --remove-args="%s"' % args)
+    for env in (root, user):
+        expected = (ERROR, detail + "\n" + LAST_GRUB_ARGUMENT, command, None)
+        assert _facts(_one(env, "iommu-params")) == expected
+    # Where bluevm-host changes nothing at all, only that is said
+    builder.write("/run/ostree-booted", "")
+    assert _one(root, "iommu-params").detail == detail + "\n" + NOT_ON_THIS_HOST % "ostree"
+    builder.remove("/run/ostree-booted")
+
+    _update_all(root, "--remove-args=" + args)
+    emptied = root.hostfs.read_text("/etc/default/grub")
+    assert 'GRUB_CMDLINE_LINUX=""\n' in emptied
+    for env in (root, user):
+        result = _one(env, "iommu-params")
+        assert (result.status, result.detail) == (WARNING, AMD_RESTART % args)
+    # The inverse call reaches the boot entries, but not this file
+    _update_all(root, "--args=" + args)
+    assert args in fakes.FakeGrubby(root).entries()[0]["options"]
+    assert root.hostfs.read_text("/etc/default/grub") == emptied
 
 
 def test_bluevm_setupcheck_iommu_firmware(tmp_path):
@@ -1251,7 +1528,8 @@ def test_bluevm_setupcheck_iommu_intel_settings(tmp_path):
     # A command holds nothing but the arguments that blueVM knows
     options = ' --remove-args="intel_iommu iommu=off"'
     assert result.advice == THEN_SETUP_IOMMU % options
-    _iommu(builder, "intel", booted="intel_iommu=off\x1b[2J", grub="intel_iommu=on iommu=pt")
+    facts["booted"] = "intel_iommu=off\x1b[2J"
+    _iommu(builder, "intel", **facts)
     assert _one(env, "iommu-params").detail.split("\n")[1:] == [
         "/proc/cmdline: intel_iommu=off\\x1b[2J",
         "/etc/kernel/cmdline: none",
@@ -1516,18 +1794,29 @@ def test_bluevm_setupcheck_tools(tmp_path):
         "rpm": ("rpm", "setup-iommu, setup-vfio, remove-vfio"),
     }
     assert list(lines) == TOOLS
+    # restorecon and modprobe are links, as on Fedora, and fine that way
+    links = {name for name in TOOLS if os.path.islink(builder.local("/usr/bin/" + name))}
+    assert links == {"restorecon", "modprobe"}
+    assert _facts(_one(env, "tools")) == (
+        OK,
+        "Every tool that bluevm-host runs is installed and trusted.",
+        None,
+        None,
+    )
     for tool, (package, commands) in lines.items():
-        # Missing, then a file that others can change
-        path = "/usr/bin/" + tool
-        builder.remove(path)
-        for step in ("missing", "untrusted"):
-            if step == "untrusted":
-                builder.write(path, "", mode=0o777)
-            detail = "%s\n%s, needed by: %s" % (intro, tool, commands)
-            expected = (WARNING, detail, advice % package, None)
-            assert _facts(_one(env, "tools")) == expected, step
-        builder.tool(tool)
-        assert _one(env, "tools").status == OK
+        # The name of the tool, and the program that a link leads to:
+        # missing, then a file that others can change
+        for program in sorted({tool, fakes.TOOL_LINKS.get(tool, tool)}):
+            path = "/usr/bin/" + program
+            builder.remove(path)
+            for step in ("missing", "untrusted"):
+                if step == "untrusted":
+                    builder.write(path, "", mode=0o777)
+                detail = "%s\n%s, needed by: %s" % (intro, tool, commands)
+                expected = (WARNING, detail, advice % package, None)
+                assert _facts(_one(env, "tools")) == expected, (program, step)
+            builder.tool(tool)
+            assert _one(env, "tools").status == OK
     # All of them: one line per tool, each package once
     _remove_tools(builder, *TOOLS)
     result = _one(env, "tools")

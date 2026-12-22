@@ -233,6 +233,7 @@ def test_bluevm_hostfs_path_outside_root(tmp_path):
         hostfs.readlink,
         hostfs.listdir_strict,
         hostfs.resolve,
+        hostfs.walk,
     ]
     for method in methods:
         with pytest.raises(ValueError, match="leaves the HostFS root"):
@@ -326,7 +327,7 @@ def _assert_leaves_root(hostfs, hostpaths, why=""):
     with the reason ``why`` in the message
     """
     methods = [hostfs.exists, hostfs.isdir, hostfs.read_text, hostfs.listdir]
-    methods += [hostfs.read_bytes, hostfs.listdir_strict, hostfs.resolve]
+    methods += [hostfs.read_bytes, hostfs.listdir_strict, hostfs.resolve, hostfs.walk]
     for hostpath in hostpaths:
         for method in methods:
             with pytest.raises(ValueError, match="leaves the HostFS root.*" + why):
@@ -820,7 +821,7 @@ def test_bluevm_hostfs_outside_untouched(tmp_path, monkeypatch):
         methods.append(hostfs.readlink_basename)
         # The strict methods raise the read errors instead
         methods += [hostfs.read_bytes, hostfs.lstat, hostfs.readlink]
-        methods += [hostfs.listdir_strict, hostfs.resolve]
+        methods += [hostfs.listdir_strict, hostfs.resolve, hostfs.walk]
         with monkeypatch.context() as patch:
             calls = _record_fs_calls(patch)
             for hostpath in hostpaths:
@@ -1378,7 +1379,7 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
     # it would turn "denied" into "missing".
     root = _deny_tree(tmp_path)
     hostfs = HostFS(str(root), deny=hostrun.ROOT_ONLY_PATHS)
-    follow = [hostfs.read_bytes, hostfs.listdir_strict, hostfs.resolve]
+    follow = [hostfs.read_bytes, hostfs.listdir_strict, hostfs.resolve, hostfs.walk]
     lenient = [hostfs.exists, hostfs.isdir, hostfs.read_text, hostfs.listdir]
     assert stat.S_ISDIR(hostfs.lstat("/").st_mode)
     assert hostfs.resolve("/") == "/"
@@ -1575,6 +1576,47 @@ def test_bluevm_hostfs_resolve(tmp_path, monkeypatch):
     real._is_host_root = True
     assert real.resolve("/climb") == "/"
     assert real.resolve("/climb/usr/bin") == "/usr/bin"
+    assert real.walk("/climb/usr/bin") == ("/usr/bin", ["/"] * 5 + ["/usr"])
+
+
+def test_bluevm_hostfs_walk(tmp_path):
+    # walk() adds every directory in which the walk looked a name up, in
+    # its order: the directories of the links on the way are among them
+    root = tmp_path / "root"
+    (root / "usr" / "bin").mkdir(parents=True)
+    (root / "usr" / "bin" / "setfiles").write_text("")
+    (root / "srv" / "open").mkdir(parents=True)
+    links = {
+        "usr/sbin": "bin",
+        "usr/bin/restorecon": "setfiles",
+        "srv/open/bin": root / "usr" / "sbin",
+        "far": "srv/open/bin/restorecon",
+        "up": "srv/open/../../usr",
+    }
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+    hostfs = HostFS(str(root))
+    expected = {
+        "/": ("/", []),
+        "/usr": ("/usr", ["/"]),
+        "/usr/bin/setfiles": ("/usr/bin/setfiles", ["/", "/usr", "/usr/bin"]),
+        "/usr/bin/restorecon": ("/usr/bin/setfiles", ["/", "/usr", "/usr/bin", "/usr/bin"]),
+        "/usr/sbin/restorecon": (
+            "/usr/bin/setfiles",
+            ["/", "/usr", "/usr", "/usr/bin", "/usr/bin"],
+        ),
+        "/far": (
+            "/usr/bin/setfiles",
+            ["/", "/", "/srv", "/srv/open", "/", "/usr", "/usr", "/usr/bin", "/usr/bin"],
+        ),
+        "/up": ("/usr", ["/", "/", "/srv", "/srv/open", "/srv", "/"]),
+    }
+    for hostpath, result in expected.items():
+        assert hostfs.walk(hostpath) == result, hostpath
+        assert hostfs.resolve(hostpath) == result[0], hostpath
+    for hostpath in ("/missing", "/usr/bin/setfiles/x"):
+        with pytest.raises(OSError):
+            hostfs.walk(hostpath)
 
 
 #####################

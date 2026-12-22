@@ -29,6 +29,8 @@ import inspect
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import stat
@@ -473,39 +475,102 @@ class _FakeState:
 
 
 class FakeSystemctl:
-    """systemctl is-enabled, is-active, show -p and try-reload-or-restart"""
+    """
+    systemctl is-enabled, is-active, show -p and try-reload-or-restart.
+
+    script() sets what the state file /.fake/systemctl.json holds:
+    units: {name: {"enabled": <UnitFileState>, "active": <ActiveState>}} of
+    all units that exist. The default has a running virtqemud.service; on
+    Fedora it is "inactive" as soon as it had no work for two minutes.
+    failing_reloads: how many coming reloads of a running unit fail with
+    exit 1; the unit stays active.
+    reloads: the units that were reloaded, in this order.
+    """
 
     DEFAULT_UNITS = {
         "virtqemud.socket": {"enabled": "enabled", "active": "active"},
         "virtqemud.service": {"enabled": "enabled", "active": "active"},
-        "libvirtd.service": {"enabled": "disabled", "active": "inactive"},
+    }
+    DEFAULT = {"units": DEFAULT_UNITS, "failing_reloads": 0, "reloads": []}
+    # The states for which is-enabled and is-active exit 0
+    GOOD = {
+        "is-enabled": ("enabled", "static", "alias", "indirect"),
+        "is-active": ("active", "reloading"),
     }
 
     def __init__(self, env):
-        self.state = _FakeState(env, "systemctl", {"units": self.DEFAULT_UNITS, "reloads": []})
+        self.state = _FakeState(env, "systemctl", self.DEFAULT)
+
+    def script(self, **modes):
+        unknown = sorted(set(modes) - set(self.DEFAULT))
+        assert not unknown, "FakeSystemctl.script(): unknown modes %s" % unknown
+        self.state.save(dict(self.state.load(), **modes))
+
+    @staticmethod
+    def _properties(unit):
+        """What show knows of a unit, or of one that does not exist (None), in systemd's order"""
+        state = unit or {"enabled": "", "active": "inactive"}
+        load = "masked" if state["enabled"] == "masked" else "loaded"
+        return [
+            ("LoadState", load if unit else "not-found"),
+            ("ActiveState", state["active"]),
+            ("UnitFileState", state["enabled"]),
+        ]
+
+    def _reload(self, argv, name, data):
+        unit = data["units"].get(name)
+        if unit is None:
+            message = "Failed to reload-or-try-restart %s: Unit %s not found.\n" % (name, name)
+            return command_result(argv, 5, "", message)
+        if unit["active"] not in self.GOOD["is-active"]:
+            return command_result(argv)
+        failing = data.get("failing_reloads", 0)
+        if failing:
+            data["failing_reloads"] = failing - 1
+        else:
+            data["reloads"].append(name)
+        self.state.save(data)
+        if not failing:
+            return command_result(argv)
+        message = (
+            'Job for %s failed.\nSee "systemctl status %s" and "journalctl -xeu %s" for details.\n'
+            % (name, name, name)
+        )
+        return command_result(argv, 1, "", message)
 
     def __call__(self, argv, input_bytes):
         data = self.state.load()
         args = argv[1:]
-        if len(args) == 2 and args[0] in ("is-enabled", "is-active"):
+        if len(args) == 2 and args[0] in self.GOOD:
             unit = data["units"].get(args[1])
-            key = "enabled" if args[0] == "is-enabled" else "active"
-            value = unit[key] if unit else ("not-found" if key == "enabled" else "inactive")
-            good = value in ("enabled", "active")
-            return command_result(argv, 0 if good else (1 if key == "enabled" else 3), value + "\n")
-        if len(args) == 4 and args[0] == "show" and args[1] == "-p":
-            unit = data["units"].get(args[3], {})
-            value = {"ActiveState": unit.get("active", "inactive")}.get(args[2], "")
-            return command_result(argv, 0, "%s=%s\n" % (args[2], value))
+            if unit is None:
+                value = "not-found" if args[0] == "is-enabled" else "inactive"
+                return command_result(argv, 4, value + "\n")
+            value = unit["enabled" if args[0] == "is-enabled" else "active"]
+            bad = 1 if args[0] == "is-enabled" else 3
+            return command_result(argv, 0 if value in self.GOOD[args[0]] else bad, value + "\n")
+        if len(args) >= 4 and args[:2] == ["show", "-p"]:
+            wanted = args[2].split(",")
+            blocks = [
+                "".join(
+                    "%s=%s\n" % item
+                    for item in self._properties(data["units"].get(name))
+                    if item[0] in wanted
+                )
+                for name in args[3:]
+            ]
+            return command_result(argv, 0, "\n".join(blocks))
         if len(args) == 2 and args[0] == "try-reload-or-restart":
-            data["reloads"].append(args[1])
-            self.state.save(data)
-            return command_result(argv)
+            return self._reload(argv, args[1], data)
         return command_result(argv, 1, "", "Unknown fake systemctl call: %s\n" % args)
 
 
 class FakeRpm:
-    """rpm -q, rpm -qf and rpm --eval %{_rpmlock_path}"""
+    """
+    rpm -q, rpm -qf and rpm --eval %{_rpmlock_path}. The state "packages"
+    maps a name to its NEVRA, and "files" a path to the name of its owner,
+    or to a list of names.
+    """
 
     LOCK_PATH = "/usr/lib/sysimage/rpm/.rpm.lock"
     DEFAULT = {
@@ -520,23 +585,36 @@ class FakeRpm:
     }
 
     def __init__(self, env):
+        self.env = env
         self.state = _FakeState(env, "rpm", self.DEFAULT)
 
+    def _owned(self, argv, hostpath, line):
+        """
+        The answer to a query for the owners of ``hostpath``, with
+        ``line(name)`` for each one. rpm looks in its database first, then
+        for the file.
+        """
+        owners = self.state.load()["files"].get(hostpath) or []
+        if owners:
+            names = [owners] if isinstance(owners, str) else owners
+            return command_result(argv, 0, "".join(line(name) for name in names))
+        if os.path.lexists(os.path.join(self.env.root, hostpath.lstrip("/"))):
+            return command_result(argv, 1, "file %s is not owned by any package\n" % hostpath)
+        message = "error: file %s: No such file or directory\n" % hostpath
+        return command_result(argv, 1, "", message)
+
     def __call__(self, argv, input_bytes):
-        data = self.state.load()
+        packages = self.state.load()["packages"]
         args = argv[1:]
         if args == ["--eval", "%{_rpmlock_path}"]:
             return command_result(argv, 0, self.LOCK_PATH + "\n")
-        if len(args) == 2 and args[0] == "-q":
-            nevra = data["packages"].get(args[1])
-            if nevra:
-                return command_result(argv, 0, nevra + "\n")
-            return command_result(argv, 1, "package %s is not installed\n" % args[1])
+        names = args[1:]
+        if args[:1] == ["-q"] and names and not any(name.startswith("-") for name in names):
+            lines = [packages.get(name, "package %s is not installed" % name) for name in names]
+            missing = any(name not in packages for name in names)
+            return command_result(argv, int(missing), "".join(line + "\n" for line in lines))
         if len(args) == 2 and args[0] == "-qf":
-            owner = data["files"].get(args[1])
-            if owner:
-                return command_result(argv, 0, data["packages"].get(owner, owner) + "\n")
-            return command_result(argv, 1, "file %s is not owned by any package\n" % args[1])
+            return self._owned(argv, args[1], lambda name: packages.get(name, name) + "\n")
         return command_result(argv, 1, "", "Unknown fake rpm call: %s\n" % args)
 
 
@@ -1106,6 +1184,9 @@ REBOOT_BOOTTIME_STEP = 3600.0
 # The content of SysfsBuilder.tool() files: an interpreter that does not
 # exist, so a fake tool can never start (only FakeRunner "runs" it)
 FAKE_TOOL_SCRIPT = "#!/nonexistent/bluevm-fake-tool\n# fake %s\nexit 1\n"
+# The tools that are symlinks on Fedora, with the program they lead to. That
+# program looks at argv[0] and does something else under its own name.
+TOOL_LINKS = {"restorecon": "setfiles", "modprobe": "kmod"}
 
 
 class SysfsBuilder:
@@ -1120,6 +1201,19 @@ class SysfsBuilder:
     KERNELS = ("6.17.4-300.fc45.x86_64", "6.17.7-300.fc45.x86_64", "6.18.1-300.fc45.x86_64")
     KERNEL_MTIME = 1765000000
     ROOT_UUID = "5f1d0b8e-0000-4000-8000-00000000b1e0"
+    # The arguments of the boot entries, and /etc/default/grub, as the
+    # installer of Fedora 45 leaves them
+    BOOT_ARGS = "root=UUID=%s ro rootflags=subvol=root rhgb quiet" % ROOT_UUID
+    GRUB_DEFAULTS = {
+        "GRUB_TIMEOUT": "5",
+        "GRUB_DISTRIBUTOR": "\"$(sed 's, release .*$,,g' /etc/system-release)\"",
+        "GRUB_DEFAULT": "saved",
+        "GRUB_DISABLE_SUBMENU": "true",
+        "GRUB_TERMINAL_OUTPUT": '"console"',
+        "GRUB_CMDLINE_LINUX": '"rhgb quiet"',
+        "GRUB_DISABLE_RECOVERY": '"true"',
+        "GRUB_ENABLE_BLSCFG": "true",
+    }
     RTX = "0000:01:00.0"
     RTX_AUDIO = "0000:01:00.1"
     IGPU = "0000:0a:00.0"
@@ -1427,14 +1521,48 @@ class SysfsBuilder:
         return None
 
     def tool(self, name):
-        """A trusted fake tool in /usr/bin; its "#!" line names no interpreter: it cannot start"""
+        """
+        A trusted fake tool in /usr/bin, a link to its program for those of
+        TOOL_LINKS; its "#!" line names no interpreter: it cannot start
+        """
         if not os.path.lexists(self.local("/usr/sbin")):
             self.mkdir("/usr/bin")
             self.symlink("/usr/sbin", "/usr/bin")
-        self.write("/usr/bin/" + name, FAKE_TOOL_SCRIPT % name, mode=0o755)
+        program = TOOL_LINKS.get(name, name)
+        self.write("/usr/bin/" + program, FAKE_TOOL_SCRIPT % program, mode=0o755)
+        if program != name:
+            self.symlink("/usr/bin/" + name, "/usr/bin/" + program)
 
-    def kernel(self, kver, image=True, mtime=None):
-        """An installed kernel with its BLS entry, modules and initramfs image"""
+    def grub_defaults(self, **settings):
+        """
+        /etc/default/grub of Fedora with other or additional ``settings``,
+        written as they stand in the file; None leaves a line out
+        """
+        settings = dict(self.GRUB_DEFAULTS, **settings)
+        lines = ["%s=%s\n" % item for item in settings.items() if item[1] is not None]
+        self.write("/etc/default/grub", "".join(lines))
+
+    def _boot_entry(self, name, kver, options, tuned):
+        """
+        The BLS file of the kernel ``kver`` in the form of kernel-install.
+        Every user may read the file, but only root its directory.
+        """
+        self.mkdir("/boot/loader/entries", 0o700)
+        path = "/boot/loader/entries/%s-%s.conf" % (MACHINE_ID, name)
+        self.write(
+            path,
+            "title Fedora Linux (%s) 45 (Workstation Edition)\nversion %s\nlinux /vmlinuz-%s\n"
+            "initrd /initramfs-%s.img%s\noptions %s\ngrub_users $grub_users\n"
+            "grub_arg --unrestricted\ngrub_class fedora\n\n"
+            % (kver, kver, kver, kver, tuned, options),
+        )
+        return path
+
+    def kernel(self, kver, image=True, mtime=None, options=None):
+        """
+        An installed kernel with its BLS entry, modules and initramfs image;
+        ``options`` is the text of the options line of the entry
+        """
         self._kernel_count += 1
         if mtime is None:
             mtime = self.KERNEL_MTIME + 86400 * self._kernel_count
@@ -1444,17 +1572,9 @@ class SysfsBuilder:
         if image:
             self.write("/boot/initramfs-%s.img" % kver, b"fake initramfs", mode=0o600)
             paths.append("/boot/initramfs-%s.img" % kver)
-        self.mkdir("/boot/loader/entries", 0o700)
-        entry = "/boot/loader/entries/%s-%s.conf" % (MACHINE_ID, kver)
-        self.write(
-            entry,
-            "title Fedora Linux (%s) 45 (Workstation Edition)\nversion %s\nlinux /vmlinuz-%s\n"
-            "initrd /initramfs-%s.img $tuned_initrd\noptions root=UUID=%s ro "
-            "rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\n"
-            "grub_class fedora\n" % (kver, kver, kver, kver, self.ROOT_UUID),
-            mode=0o600,
-        )
-        paths.append(entry)
+        if options is None:
+            options = self.BOOT_ARGS + " "
+        paths.append(self._boot_entry(kver, kver, options, " $tuned_initrd"))
         self.write(
             "/usr/lib/modules/%s/modules.dep" % kver,
             "kernel/drivers/vfio/pci/vfio-pci.ko.xz: kernel/drivers/vfio/vfio.ko.xz\n",
@@ -1468,15 +1588,7 @@ class SysfsBuilder:
         self.write("/boot/vmlinuz-0-rescue-" + MACHINE_ID, b"\x7fELF fake rescue", mode=0o755)
         if image:
             self.write("/boot/initramfs-0-rescue-%s.img" % MACHINE_ID, b"fake rescue", mode=0o600)
-        self.mkdir("/boot/loader/entries", 0o700)
-        self.write(
-            "/boot/loader/entries/%s-0-rescue.conf" % MACHINE_ID,
-            "title Fedora Linux (0-rescue-%s) 45 (Workstation Edition)\nversion 0-rescue-%s\n"
-            "linux /vmlinuz-0-rescue-%s\ninitrd /initramfs-0-rescue-%s.img\n"
-            "options root=UUID=%s ro rootflags=subvol=root rhgb quiet\n"
-            % (MACHINE_ID, MACHINE_ID, MACHINE_ID, MACHINE_ID, self.ROOT_UUID),
-            mode=0o600,
-        )
+        self._boot_entry("0-rescue", "0-rescue-" + MACHINE_ID, self.BOOT_ARGS + " ", "")
 
     def container_marker(self, name):
         self.write(name if name.startswith("/") else "/" + name, "")
@@ -1516,10 +1628,8 @@ class SysfsBuilder:
         self.symlink("/lib", "/usr/lib")
         self.cpu()
         self.acpi_table("IVRS")
-        self.write(
-            "/etc/default/grub",
-            'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="rhgb quiet"\nGRUB_ENABLE_BLSCFG=true\n',
-        )
+        self.grub_defaults()
+        self.write("/etc/kernel/cmdline", self.BOOT_ARGS + " \n")
         self.mkdir("/etc/libvirt", 0o700)
         self.mkdir("/etc/modprobe.d")
         self.mkdir("/etc/dracut.conf.d")
@@ -1908,17 +2018,29 @@ FakeRpm.DEFAULT["packages"][
 FakeRpm.DEFAULT["files"]["/usr/bin/grubby"] = "grubby"
 
 
+def _root_text(env, hostpath):
+    """The text of a file in the fake root, or None when it does not exist"""
+    try:
+        with open(os.path.join(env.root, hostpath.lstrip("/")), encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+
+
 class FakeRpmQueryFormat(FakeRpm):
-    """FakeRpm that also answers rpm -qf --qf %{NAME} <file>, without a newline like rpm"""
+    """
+    FakeRpm that also answers rpm -qf --qf %{NAME}\\n <file>. Without the
+    "\\n" of the format, the names of two owners run together like in rpm.
+    """
+
+    # The known formats, with what each one prints after a name
+    FORMATS = {"%{NAME}": "", "%{NAME}\\n": "\n"}
 
     def __call__(self, argv, input_bytes):
         args = argv[1:]
-        if len(args) != 4 or args[:3] != ["-qf", "--qf", "%{NAME}"]:
+        if len(args) != 4 or args[:2] != ["-qf", "--qf"] or args[2] not in self.FORMATS:
             return super().__call__(argv, input_bytes)
-        owner = self.state.load()["files"].get(args[3])
-        if owner:
-            return command_result(argv, 0, owner)
-        return command_result(argv, 1, "file %s is not owned by any package\n" % args[3])
+        return self._owned(argv, args[3], lambda name: name + self.FORMATS[args[2]])
 
 
 class FakeModprobe:
@@ -1936,6 +2058,7 @@ class FakeModprobe:
     ]
 
     def __init__(self, env):
+        self.env = env
         self.state = _FakeState(env, "modprobe", {"aliases": self.ALIASES})
 
     def __call__(self, argv, input_bytes):
@@ -1945,62 +2068,90 @@ class FakeModprobe:
         aliases = self.state.load()["aliases"]
         modules = [name for pattern, name in aliases if fnmatch.fnmatchcase(args[1], pattern)]
         if not modules:
-            message = "modprobe: FATAL: Module %s not found in directory /lib/modules\n" % args[1]
-            return command_result(argv, 1, "", message)
+            kver = (_root_text(self.env, "/proc/sys/kernel/osrelease") or "").strip()
+            message = "modprobe: FATAL: Module %s not found in directory /lib/modules/%s\n"
+            return command_result(argv, 1, "", message % (args[1], kver))
         return command_result(argv, 0, "".join(name + "\n" for name in modules))
 
 
 def _version_sort_key(name):
-    """The numbers in a BLS file name or a kernel version compare as numbers"""
-    parts = name.replace("-", ".").split(".")
-    return [(1, int(part), "") if part.isdigit() else (0, 0, part) for part in parts]
+    """
+    The order of "sort -V": numbers compare as numbers, "~" comes before
+    the end of the name, and letters come before other characters
+    """
+    return [
+        (
+            [-1 if c == "~" else ord(c) if c.isalpha() else ord(c) + 256 for c in text] + [0],
+            int(number or 0),
+        )
+        for text, number in re.findall(r"([^0-9]*)([0-9]*)", name)
+    ]
 
 
 class FakeGrubby:
     """
     Fedora's grubby (grubby-bls) over the BLS files of the fake root:
     --info=ALL, --default-index, and --update-kernel=ALL|<kernel> with
-    --remove-args and --args. Entry 0 is the newest one and the rescue
-    entry the last one. An update of ALL also changes /etc/kernel/cmdline,
-    which it first creates from entry 0, and GRUB_CMDLINE_LINUX; it skips
-    entries that use $kernelopts. Without root every call fails.
+    --remove-args and --args. test_bluevm_tooltranscripts.py compares it
+    with recorded answers of the real tool. The entries are sorted by file
+    name like "sort -Vr", so the rescue entry is the last one, and entry 0
+    need not be the newest kernel.
+
+    An update of ALL changes GRUB_CMDLINE_LINUX in /etc/default/grub, then
+    the entries except those that use $kernelopts, then /etc/kernel/cmdline.
+    It leaves an empty GRUB_CMDLINE_LINUX alone, creates a missing
+    /etc/kernel/cmdline from the last entry, and keeps only the first line
+    of an existing one. When a file cannot be written it says so, goes on
+    with the others and exits 0. No update changes the default entry.
+    Without root, grubby sees no entries, and only a call that names a
+    kernel exits 1.
 
     script() sets what the state file /.fake/grubby.json holds:
     fail: calls that exit 1 for root too, "info" and "default-index".
-    update_failures: one item per coming update call: None lets it work,
-    0 fails it before any change, N after it changed N entries.
+    update_failures: one item per coming update call: None lets it work, 0
+    fails it with exit 1 before any change, and N lets /boot get full after
+    N entries, so that the others stay as they are.
+    unwritable: patterns of host paths that no update can write.
+    kernelopts: the value that grubenv has for $kernelopts, None without it.
     update_default: what the next update call that works stores as the
-    default entry, like default_entry(); otherwise no update changes it.
+    default entry, like default_entry().
 
     The default entry is the one that SysfsBuilder.default_entry() stored,
-    else entry 0. A stored default that names no entry gives index -1.
+    else entry 0. Like saved_entry it may also be an entry id, an index or
+    a title. For one that names no entry --default-index prints an empty
+    line, and default_index() is -1.
     """
 
-    DEFAULT = {"fail": [], "update_failures": [], "update_default": None}
+    DEFAULT = {
+        "fail": [],
+        "update_failures": [],
+        "unwritable": [],
+        "kernelopts": None,
+        "update_default": None,
+    }
     DEFAULT_ENTRY = "/.fake/grubby/default"
     ENTRIES = "/boot/loader/entries"
+    GRUB_DEFAULTS = "/etc/default/grub"
+    CMDLINE = "/etc/kernel/cmdline"
 
     def __init__(self, env):
         self.env = env
         self.state = _FakeState(env, "grubby", self.DEFAULT)
 
+    def _load(self):
+        return dict(self.DEFAULT, **self.state.load())
+
     def script(self, **modes):
         unknown = sorted(set(modes) - set(self.DEFAULT))
         assert not unknown, "FakeGrubby.script(): unknown modes %s" % unknown
-        data = self.state.load()
-        data.update(modes)
-        self.state.save(data)
+        self.state.save(dict(self._load(), **modes))
 
     def _local(self, hostpath):
         return os.path.join(self.env.root, hostpath.lstrip("/"))
 
     def _read(self, hostpath):
         """The text of a host file, or None when it does not exist"""
-        try:
-            with open(self._local(hostpath), encoding="utf-8") as f:
-                return f.read()
-        except FileNotFoundError:
-            return None
+        return _root_text(self.env, hostpath)
 
     def _write(self, hostpath, text):
         """Write a host file; an existing one keeps its mode"""
@@ -2014,40 +2165,57 @@ class FakeGrubby:
         os.chmod(local, mode)
 
     def entries(self):
-        """The BLS entries in index order: dicts of their keys, plus "path" and "kver" """
-        names = [name for name in os.listdir(self._local(self.ENTRIES)) if name.endswith(".conf")]
+        """
+        The BLS entries in index order: dicts of their keys, plus "path",
+        "id" and "kver". linux, initrd, options and title are "" in a file
+        without them; the values of lines with the same key are joined.
+        """
+        directory = self._local(self.ENTRIES)
+        names = os.listdir(directory) if os.path.isdir(directory) else []
+        ids = [name[: -len(".conf")] for name in names if name.endswith(".conf")]
         entries = []
-        for name in sorted(names, key=_version_sort_key, reverse=True):
-            entry = {"path": self.ENTRIES + "/" + name, "id": name[: -len(".conf")]}
-            for line in self._read(entry["path"]).splitlines():
+        for entry_id in sorted(ids, key=_version_sort_key, reverse=True):
+            entry = {"linux": "", "initrd": "", "options": "", "title": ""}
+            path = "%s/%s.conf" % (self.ENTRIES, entry_id)
+            for line in self._read(path).split("\n"):
                 key, _sep, value = line.partition(" ")
-                entry.setdefault(key, value.strip())
+                entry[key] = " ".join([*entry.get(key, "").split(), *value.split()])
+            entry.update(path=path, id=entry_id)
             entry["kver"] = os.path.basename(entry["linux"])[len("vmlinuz-") :]
             entries.append(entry)
         return entries
 
+    def _args(self, entry):
+        """The arguments of an entry, with the value that grubenv has for $kernelopts"""
+        value = self._load()["kernelopts"] or "$kernelopts"
+        args = entry["options"].split()
+        return " ".join(value if arg == "$kernelopts" else arg for arg in args).split()
+
     def default_index(self, entries):
-        stored = self._read(self.DEFAULT_ENTRY)
-        if stored is None:
-            return 0
-        stored = stored.strip()
+        """The index of the default entry, or -1 when it names none"""
+        stored = (self._read(self.DEFAULT_ENTRY) or "").strip()
         for index, entry in enumerate(entries):
-            rescue = entry["kver"].startswith("0-rescue-")
-            if stored == entry["kver"] or (stored == "rescue" and rescue):
+            names = [entry["kver"], entry["id"], entry["title"], str(index)]
+            if entry["kver"].startswith("0-rescue-"):
+                names.append("rescue")
+            if not stored or stored in names:
                 return index
         return -1
 
     @staticmethod
     def info_text(entries):
-        """What --info=ALL prints: root= has a line of its own and is not in args"""
+        """What --info=ALL prints: the first root= has a line of its own and is not in args"""
         lines = []
         for index, entry in enumerate(entries):
-            args = entry["options"].split()
-            root = [arg[len("root=") :] for arg in args if arg.startswith("root=")]
+            args = " ".join(entry["options"].split())
+            root = re.search(r"(?<!\S)root=(\S*) ?", args)
+            if root:
+                args = args[: root.start()] + args[root.end() :]
             lines.append("index=%d" % index)
             lines.append('kernel="/boot%s"' % entry["linux"])
-            lines.append('args="%s"' % " ".join(a for a in args if not a.startswith("root=")))
-            lines += ['root="%s"' % value for value in root[:1]]
+            lines.append('args="%s"' % args)
+            if root:
+                lines.append('root="%s"' % root.group(1))
             lines.append('initrd="/boot%s"' % entry["initrd"])
             lines.append('title="%s"' % entry["title"])
             lines.append('id="%s"' % entry["id"])
@@ -2058,89 +2226,174 @@ class FakeGrubby:
         """
         update_args() of grubby-bls: removing key=value drops its first
         match only, removing a bare key drops every key and key=...; adding
-        an argument drops every one with its key, then appends it
+        an argument drops every one with its key, then appends it. The real
+        tool uses the arguments as patterns too.
         """
-        args = list(args)
+        text = " ".join(args)
         for item in remove:
             if "=" in item:
-                if item in args:
-                    args.remove(item)
+                text = re.sub(r"(^|\s)%s(\s|$)" % item, " ", text, count=1)
             else:
-                args = [arg for arg in args if arg.partition("=")[0] != item]
-        added = [item.partition("=")[0] for item in add]
-        return [arg for arg in args if arg.partition("=")[0] not in added] + list(add)
+                text = re.sub(r"(^|\s)%s(\s|$|=\S*)" % item, " ", text)
+        for item in add:
+            text = re.sub(r"(^|\s)%s(\s|$|=\S*)" % item.partition("=")[0], " ", text)
+        return text.split() + list(add)
 
     def _set_options(self, entry, args):
-        lines = self._read(entry["path"]).splitlines()
         lines = [
-            "options " + " ".join(args) if line.startswith("options ") else line for line in lines
+            "options " + " ".join(args) if re.match(r"options(\s|$)", line) else line
+            for line in self._read(entry["path"]).split("\n")
         ]
-        self._write(entry["path"], "".join(line + "\n" for line in lines))
+        self._write(entry["path"], "\n".join(lines))
 
-    def _update_files(self, newest, remove, add):
-        """The part of an ALL update outside the entries; ``newest``: its arguments before"""
-        text = self._read("/etc/kernel/cmdline")
-        args = newest if text is None else text.split()
-        self._write("/etc/kernel/cmdline", " ".join(self.update_args(args, remove, add)) + "\n")
-        text = self._read("/etc/default/grub")
-        if text is None:
+    @staticmethod
+    def _sourced(text):
+        """
+        The GRUB_CMDLINE_LINUX that a shell has after it read ``text``. It
+        knows quotes, continued lines, +=, export and a reference to the
+        variable itself, but no other expansion. A line that goes on after
+        an assignment is a command and sets nothing.
+        """
+        value = pending = ""
+        for line in text.replace("\\\n", "").split("\n"):
+            pending += line + "\n"
+            try:
+                words = shlex.split(pending, comments=True)
+            except ValueError:
+                # The quotes end in a later line, or nowhere
+                continue
+            pending = ""
+            if words[:1] == ["export"]:
+                del words[0]
+            name, _sep, new = words[0].partition("=") if len(words) == 1 else ("", "", "")
+            new = new.replace("$GRUB_CMDLINE_LINUX", value)
+            if name == "GRUB_CMDLINE_LINUX":
+                value = new
+            elif name == "GRUB_CMDLINE_LINUX+":
+                value += new
+        return value
+
+    def _update_grub_defaults(self, remove, add):
+        """
+        The new value goes between double quotes as it is, and "&" stands
+        for the old line as in every sed command, so a value with quotes or
+        "&" breaks the file
+        """
+        text = self._read(self.GRUB_DEFAULTS) or ""
+        args = self._sourced(text).split()
+        if not args:
             return
-        key = "GRUB_CMDLINE_LINUX="
-        lines = []
-        for line in text.splitlines():
-            if line.startswith(key):
-                args = self.update_args(line[len(key) :].strip("\"'").split(), remove, add)
-                line = '%s"%s"' % (key, " ".join(args))
-            lines.append(line + "\n")
-        self._write("/etc/default/grub", "".join(lines))
+        new = 'GRUB_CMDLINE_LINUX="%s"' % " ".join(self.update_args(args, remove, add))
+        lines = [
+            new.replace("&", line) if line.startswith("GRUB_CMDLINE_LINUX=") else line
+            for line in text.split("\n")
+        ]
+        self._write(self.GRUB_DEFAULTS, "\n".join(lines))
+
+    def _write_errors(self, hostpath, unwritable, write, *args):
+        """Call ``write(*args)`` unless ``hostpath`` is unwritable; returns the text on stderr"""
+        if not any(fnmatch.fnmatchcase(hostpath, pattern) for pattern in unwritable):
+            write(*args)
+            return ""
+        if hostpath == self.CMDLINE:
+            return "/usr/bin/grubby: line 546: %s: Operation not permitted\n" % hostpath
+        temp = os.path.join(os.path.dirname(hostpath), "sedXXXXXX")
+        return "sed: cannot rename %s to %s: Operation not permitted\n" % (temp, hostpath)
+
+    def _update_all(self, entries, data, remove, add, limit):
+        """An update of ALL with arguments; returns the text on stderr"""
+        errors = self._write_errors(
+            self.GRUB_DEFAULTS, data["unwritable"], self._update_grub_defaults, remove, add
+        )
+        chosen = [entry for entry in entries if "$kernelopts" not in entry["options"].split()]
+        errors += self._update_entries(chosen, data, remove, add, limit)
+        text = self._read(self.CMDLINE)
+        if text is not None:
+            args = text.split("\n")[0].split()
+        elif entries:
+            args = self._args(entries[-1])
+        else:
+            args = []
+            errors += "/usr/bin/grubby: line 234: bls_options: bad array subscript\n"
+        text = " ".join(self.update_args(args, remove, add)) + "\n"
+        errors += self._write_errors(
+            self.CMDLINE, data["unwritable"], self._write, self.CMDLINE, text
+        )
+        if data["kernelopts"] is not None:
+            args = self.update_args(data["kernelopts"].split(), remove, add)
+            data["kernelopts"] = " ".join(args)
+        return errors
+
+    def _update_entries(self, entries, data, remove, add, limit):
+        """Change the options lines of ``entries``, or only of the first ``limit`` ones"""
+        errors = ""
+        for number, entry in enumerate(entries):
+            if limit is not None and number >= limit:
+                errors += "sed: couldn't flush <unknown>: No space left on device\n"
+                continue
+            args = self.update_args(self._args(entry), remove, add)
+            errors += self._write_errors(
+                entry["path"], data["unwritable"], self._set_options, entry, args
+            )
+        return errors
 
     def _update(self, argv, target, remove, add):
-        data = self.state.load()
-        failure = data["update_failures"].pop(0) if data["update_failures"] else None
+        data = self._load()
         entries = self.entries()
-        newest = entries[0]["options"].split() if entries else []
-        chosen = [entry for entry in entries if target in ("ALL", "/boot" + entry["linux"])]
-        if not chosen:
+        chosen = [entry for entry in entries if target == "/boot" + entry["linux"]]
+        if not chosen and target != "ALL":
             return command_result(argv, 1, "", "The param %s is incorrect\n" % target)
-        changed = 0
-        for entry in chosen:
-            if changed == failure:
-                break
-            args = entry["options"].split()
-            if "$kernelopts" not in args:
-                self._set_options(entry, self.update_args(args, remove, add))
-                changed += 1
-        if failure is None:
-            if target == "ALL":
-                self._update_files(newest, remove, add)
-            if data["update_default"] is not None:
-                SysfsBuilder(self.env.root).default_entry(data["update_default"])
-                data["update_default"] = None
+        limit = data["update_failures"].pop(0) if data["update_failures"] else None
+        if limit == 0:
+            self.state.save(data)
+            return command_result(argv, 1, "", "fake grubby: failed before any change\n")
+        errors = ""
+        if (remove or add) and target == "ALL":
+            errors = self._update_all(entries, data, remove, add, limit)
+        elif remove or add:
+            errors = self._update_entries(chosen, data, remove, add, limit)
+        if not errors and data["update_default"] is not None:
+            SysfsBuilder(self.env.root).default_entry(data["update_default"])
+            data["update_default"] = None
         self.state.save(data)
-        if failure is None:
-            return command_result(argv)
-        return command_result(argv, 1, "", "fake grubby: failed after %d entries\n" % changed)
+        return command_result(argv, 0, "", errors)
+
+    def _without_root(self, argv, target):
+        """The answer to a normal user, who can read neither the entries nor grubenv"""
+        errors = "grep: /boot/grub2/grubenv: Permission denied\n"
+        if target == "ALL":
+            errors += (
+                "sed: couldn't open temporary file /etc/default/sedXXXXXX: Permission denied\n"
+                "/usr/bin/grubby: line 546: /etc/kernel/cmdline: Permission denied\n"
+            )
+        elif target:
+            return command_result(argv, 1, "", errors + "The param %s is incorrect\n" % target)
+        return command_result(argv, 0, "\n" if argv[1] == "--default-index" else "", errors)
 
     def __call__(self, argv, input_bytes):
         args = argv[1:]
-        if self.env.euid != 0:
-            message = "grubby: %s: Permission denied\n" % self.ENTRIES
-            return command_result(argv, 1, "", message)
         calls = {"--info=ALL": "info", "--default-index": "default-index"}
-        if len(args) == 1 and args[0] in calls:
-            if calls[args[0]] in self.state.load()["fail"]:
-                return command_result(argv, 1, "", "fake grubby: %s failed\n" % args[0])
-            entries = self.entries()
-            if args[0] == "--info=ALL":
-                return command_result(argv, 0, self.info_text(entries))
-            return command_result(argv, 0, "%d\n" % self.default_index(entries))
         options = dict(arg.split("=", 1) for arg in args if "=" in arg)
         target = options.pop("--update-kernel", None)
-        if target and options and len(options) == len(args) - 1:
-            if set(options) <= {"--remove-args", "--args"}:
-                remove = options.get("--remove-args", "").split()
-                return self._update(argv, target, remove, options.get("--args", "").split())
-        return command_result(argv, 1, "", "Unknown fake grubby call: %s\n" % args)
+        if target:
+            known = len(options) == len(args) - 1 and set(options) <= {"--remove-args", "--args"}
+        else:
+            known = len(args) == 1 and args[0] in calls
+        if not known:
+            return command_result(argv, 1, "", "Unknown fake grubby call: %s\n" % args)
+        if self.env.euid != 0:
+            return self._without_root(argv, target)
+        if target:
+            remove = options.get("--remove-args", "").split()
+            return self._update(argv, target, remove, options.get("--args", "").split())
+        if calls[args[0]] in self._load()["fail"]:
+            return command_result(argv, 1, "", "fake grubby: %s failed\n" % args[0])
+        entries = self.entries()
+        if args[0] == "--info=ALL":
+            entries = [dict(entry, options=" ".join(self._args(entry))) for entry in entries]
+            return command_result(argv, 0, self.info_text(entries))
+        index = self.default_index(entries)
+        return command_result(argv, 0, "\n" if index < 0 else "%d\n" % index)
 
 
 class FakeVirtqemud:
@@ -2173,7 +2426,7 @@ class FakeVirtqemud:
         version = self.state.load()["versions"].get(name) or self.test_driver_version()
         if version == "missing":
             raise FileNotFoundError(2, "No such file or directory", argv[0])
-        return command_result(argv, 0, "%s (libvirt) %s\n" % (name, version))
+        return command_result(argv, 0, "%s (libvirt) %s\n" % (argv[0], version))
 
 
 SIMULATORS["rpm"] = FakeRpmQueryFormat
@@ -2192,4 +2445,31 @@ def _default_entry(self, kver):
     self.write(FakeGrubby.DEFAULT_ENTRY, kver + "\n")
 
 
+def _simulate_kernel_update(self, kver):
+    """
+    SysfsBuilder.simulate_kernel_update(): install the kernel ``kver`` like
+    an update does. Its boot entry gets the arguments of /etc/kernel/cmdline,
+    or without that file those of the running kernel, and becomes the
+    default one. The older entries, but not the rescue entry, get
+    $tuned_params and $tuned_initrd if they do not have them.
+    """
+    text = _root_text(self, FakeGrubby.CMDLINE)
+    if text is None:
+        text = _root_text(self, "/proc/cmdline")
+    args = [arg for arg in text.split() if not arg.startswith(("BOOT_IMAGE=", "initrd="))]
+    mtime = self.KERNEL_MTIME
+    for entry in FakeGrubby(self).entries():
+        if entry["kver"].startswith("0-rescue-"):
+            continue
+        mtime = max(mtime, os.stat(self.local("/boot" + entry["linux"])).st_mtime)
+        text = _root_text(self, entry["path"])
+        for key, variable in (("options", "$tuned_params"), ("initrd", "$tuned_initrd")):
+            if variable not in entry[key].split():
+                text = re.sub(r"(?m)^%s .*$" % key, r"\g<0> " + variable, text)
+        self.write(entry["path"], text)
+    self.kernel(kver, mtime=mtime + 86400, options=" ".join([*args, "$tuned_params"]))
+    self.default_entry(kver)
+
+
 SysfsBuilder.default_entry = _default_entry
+SysfsBuilder.simulate_kernel_update = _simulate_kernel_update
