@@ -22,6 +22,7 @@ import libvirt
 import pytest
 
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from tests.bluevm_testutil import (
     COMPAREDIR,
     EXISTING_DISK,
@@ -2708,6 +2709,32 @@ def test_bluevm_provisioning_discard_stored_record(change, given):
     with pytest.raises(ActionError) as error:
         discard_vm(conn, wrapped, record, delete_volume=True)
     assert error.value.message == _STORED_REFUSAL
+    assert not wrapped.calls
+    assert state_snapshot(conn) == before
+    assert not _gone(conn, vm.uuid)
+    assert _volume_exists(conn, EXISTING_DISK)
+
+
+class _UnreadableRecord(RecordingDomain):
+    """A RecordingDomain whose stored record libvirt cannot read"""
+
+    def metadata(self, *_args):
+        raise libvirt_error(message="cannot read the metadata")
+
+
+@pytest.mark.parametrize("given", ["shown", "none"])
+def test_bluevm_provisioning_discard_record_unreadable(given):
+    """
+    RV-3: a libvirt error while discard_vm() reads the stored record is
+    not "no record": it reaches the caller, and nothing was undefined
+    """
+    conn = wizard_conn()
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    record = vm.read() if given == "shown" else None
+    before = state_snapshot(conn)
+    wrapped = _UnreadableRecord(vm.dom)
+    with pytest.raises(libvirt.libvirtError, match="cannot read the metadata"):
+        discard_vm(conn, wrapped, record, delete_volume=True)
     assert not wrapped.calls
     assert state_snapshot(conn) == before
     assert not _gone(conn, vm.uuid)

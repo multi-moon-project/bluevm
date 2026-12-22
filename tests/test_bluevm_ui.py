@@ -66,6 +66,7 @@ from virtinst.bluevm.hostcheck import CheckResult
 
 from tests import bluevm_gtkstub as gtkstub
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 # Gtk and virtManager only through import_ui_modules(), which keeps GTK away
 # from the display of the machine: this file must not rely on another one
@@ -3024,6 +3025,17 @@ def test_bluevm_ui_stand_in_frame(tmp_path):
     ):
         with pytest.raises(NotImplementedError):
             _FakeBuilder(_write_ui(tmp_path, content))
+    # An internal child is refused as one, also where the class takes an
+    # ordinary child, and "selection" only counts for a tree view
+    for cls, internal in (("Box", "vbox"), ("Frame", "accessible-x"), ("Box", "selection")):
+        content = (
+            '<object class="Gtk%s" id="f"><child internal-child="%s">'
+            '<object class="GtkLabel" id="c"/></child></object>' % (cls, internal)
+        )
+        message = 'No stand-in for <child internal-child="%s"> of %s' % (internal, cls)
+        with pytest.raises(NotImplementedError, match=re.escape(message)):
+            _FakeBuilder(_write_ui(tmp_path, content))
+        load(content.replace(' internal-child="%s"' % internal, ""), "f", "c")
     # The selection of a tree view (ui/manager.ui) is no widget: get_object()
     # gives it, and the stand-in models no tree view method that reads it
     tree, selection = load(
@@ -3901,6 +3913,10 @@ def test_bluevm_ui_stand_in_worker_by_name(monkeypatch):
     def wrapped(*args, **kwargs):
         return real(*args, **kwargs)
 
+    @functools.wraps(wrapped)
+    def rewrapped(*args, **kwargs):
+        return wrapped(*args, **kwargs)
+
     for cls in (Page, Holder, Outer, Outer.Inner):
         cls.__module__ = module.__name__
     for attr, value, where in (
@@ -3919,6 +3935,12 @@ def test_bluevm_ui_stand_in_worker_by_name(monkeypatch):
         ("Holder", Holder, "zz_by_name.Holder.build"),
         ("Outer", Outer, "zz_by_name.Outer.Inner.run"),
         ("WRAPPED", wrapped, "zz_by_name.WRAPPED"),
+        ("REWRAPPED", rewrapped, "zz_by_name.REWRAPPED"),
+        (
+            "NESTED",
+            staticmethod(functools.partial(types.MethodType(rewrapped, object()), None)),
+            "zz_by_name.NESTED",
+        ),
     ):
         monkeypatch.setattr(module, attr, value, raising=False)
         expected = ["virtManager.bluevm.%s keeps the real %s" % (where, worker)]

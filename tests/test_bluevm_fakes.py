@@ -1009,6 +1009,9 @@ def test_bluevm_fakes_fake_root_refused(tmp_path, monkeypatch):
         str(tmp_path / "dir") + "/.." * 64,
         str(tmp_path / "made-later") + "/.." * 64,
         str(tmp_path) + "/",
+        # Above the test's directory, where its cache_home() lies too
+        str(tmp_path.parent),
+        str(tmp_path.parent.parent),
         "hostroot",
         "relative/root",
         "",
@@ -1023,8 +1026,21 @@ def test_bluevm_fakes_fake_root_refused(tmp_path, monkeypatch):
                     with pytest.raises(hostrun.HostAccessForbidden, match="fake root"):
                         build(root)
     assert not touched
-    # A directory of the test is fine
+    # A directory of the test is fine, and so are its own directory and a
+    # sibling whose name merely starts like a directory above it
     assert fakes.SysfsBuilder(tmp_path / "fine").root == str(tmp_path / "fine")
+    assert fakes.fake_root(tmp_path) == str(tmp_path)
+    assert fakes.fake_root(fakes.cache_home(tmp_path)) == fakes.cache_home(tmp_path)
+    # Each nested block has its own directory, the outer one comes back
+    active = getattr(fakes, "_ACTIVE")
+    assert active["tmp_path"] == str(tmp_path)
+    with fakes.isolated(tmp_path / "dir"):
+        assert active["tmp_path"] == str(tmp_path / "dir")
+        with fakes.expect_violations("HostAccessForbidden"):
+            with pytest.raises(hostrun.HostAccessForbidden, match="above the directory"):
+                fakes.fake_root(tmp_path)
+    assert active["tmp_path"] == str(tmp_path)
+    assert fakes.fake_root(tmp_path) == str(tmp_path)
     assert os.path.isdir(tmp_path / "fine")
 
 
@@ -1129,6 +1145,12 @@ def test_bluevm_fakes_isolation_environment_restored(tmp_path, monkeypatch):
             with fakes.isolated(inner):
                 assert os.environ["VIRTINST_TEST_SUITE"] == "1"
                 assert os.environ["XDG_CACHE_HOME"] == fakes.cache_home(inner)
+            assert tuple(os.environ.get(name) for name in _ISOLATION_VARIABLES) == before
+            # Also when the body raises, as a failing test does
+            with pytest.raises(RuntimeError, match="^left early$"):
+                with fakes.isolated(inner):
+                    assert os.environ["XDG_CACHE_HOME"] == fakes.cache_home(inner)
+                    raise RuntimeError("left early")
             assert tuple(os.environ.get(name) for name in _ISOLATION_VARIABLES) == before
     assert tuple(os.environ[name] for name in _ISOLATION_VARIABLES) == outer
 

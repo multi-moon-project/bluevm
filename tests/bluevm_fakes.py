@@ -76,8 +76,8 @@ _VIOLATIONS = []
 # Classes whose every instance is a violation (S6 appends qemuhook.HookTripwire)
 VIOLATION_CLASSES = [hostfs.RootOnlyRead, hostfs.HostAccessForbidden]
 
-# The MonkeyPatch of the running test's isolation fixture
-_ACTIVE = {"patch": None}
+# The MonkeyPatch and the tmp_path of the running test's isolation fixture
+_ACTIVE = {"patch": None, "tmp_path": None}
 
 
 def _stack_text(depth=14):
@@ -259,9 +259,9 @@ def isolated(tmp_path):
     Both are restored at the end.
     """
     patch = pytest.MonkeyPatch()
-    outer = _ACTIVE["patch"]
+    outer = dict(_ACTIVE)
     start = len(_VIOLATIONS)
-    _ACTIVE["patch"] = patch
+    _ACTIVE.update(patch=patch, tmp_path=os.path.realpath(tmp_path))
     cwd = os.getcwd()
     umask = _current_umask()
     handlers = {signum: signal.getsignal(signum) for signum in WATCHED_SIGNALS}
@@ -301,7 +301,7 @@ def isolated(tmp_path):
         yield
     finally:
         patch.undo()
-        _ACTIVE["patch"] = outer
+        _ACTIVE.update(outer)
     problems = []
     if os.getcwd() != cwd:
         problems.append("the cwd changed to %s" % os.getcwd())
@@ -868,13 +868,19 @@ def fake_root(root):
     make_env() would chmod and fill with a copy of the code, and it must
     be absolute and canonical: os.path.realpath() gives it back, so no
     symlink, "..", "//" or cwd can take os.makedirs() and os.chmod()
-    somewhere else. Raises HostAccessForbidden, which the isolation
-    fixture records.
+    somewhere else. A directory above the tmp_path of the running test is
+    refused too: it holds other tests' files and this test's cache_home().
+    Raises HostAccessForbidden, which the isolation fixture records.
     """
     root = os.fspath(root)
     if not os.path.isabs(root) or HostFS.leads_to_host_root(root) or os.path.realpath(root) != root:
         raise hostrun.HostAccessForbidden(
             "fake root %r: not a canonical absolute directory of the test" % root
+        )
+    top = _ACTIVE["tmp_path"]
+    if top is not None and top.startswith(root + os.sep):
+        raise hostrun.HostAccessForbidden(
+            "fake root %r: above the directory %r of the test" % (root, top)
         )
     return root
 

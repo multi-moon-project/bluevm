@@ -21,6 +21,7 @@ import zipfile
 import pytest
 
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 from virtinst import DeviceInterface, Guest, StoragePool, StorageVolume, xmlbuilder
 from virtinst.bluevm.detect import GPU_NVIDIA, IOMMU_READY, PCIAddress, find_gpus

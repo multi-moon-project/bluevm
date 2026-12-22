@@ -10,6 +10,7 @@ import xml.etree.ElementTree as ET
 import pytest
 
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 from virtinst.bluevm import hostfs as hostfsmod
 from virtinst.bluevm import topology as topomod

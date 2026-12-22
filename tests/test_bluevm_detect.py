@@ -16,6 +16,7 @@ from virtinst.bluevm.hostfs import HostFS
 from virtinst.domcapabilities import DomainCapabilities
 
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 # Options that make a test-driver URI look like a local KVM host, as in
 # utils.URIs.kvm_x86

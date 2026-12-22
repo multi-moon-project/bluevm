@@ -516,18 +516,6 @@ def test_bluevm_registration_no_skips():
     assert not {relpath: uses for relpath, uses in found.items() if uses}
 
 
-def _uses_bluevm_host(relpath):
-    """True when the test module imports the bluevm-host modules or the fakes"""
-    for module, names in _imported_modules(relpath):
-        if module in ("tests.bluevm_fakes", "virtinst.bluevm.hostcli", "virtinst.bluevm.hostrun"):
-            return True
-        if module == "tests" and "bluevm_fakes" in names:
-            return True
-        if module == "virtinst.bluevm" and {"hostcli", "hostrun"} & set(names):
-            return True
-    return False
-
-
 def _imports_isolation(relpath):
     """True when the module imports the autouse fixture at module level"""
     for node in _tree(relpath).body:
@@ -538,18 +526,14 @@ def _imports_isolation(relpath):
 
 
 def test_bluevm_registration_isolation_fixture():
-    # The test modules of bluevm-host import the autouse fixture, so
-    # tests/conftest.py stays unchanged (section 12.1); S1 also added it to
-    # the HostFS and host check tests
+    # Every blueVM test module imports the autouse fixture, so
+    # tests/conftest.py stays unchanged (section 12.1)
     modules = _maintained(_relpaths("tests/test_bluevm_*.py"))
-    required = {relpath for relpath in modules if _uses_bluevm_host(relpath)}
-    required |= {"tests/test_bluevm_util.py", "tests/test_bluevm_hostcheck.py"}
-    for name in ("fakes", "hostcli", "hostrun", "registration"):
-        assert "tests/test_bluevm_%s.py" % name in required
-    assert not [relpath for relpath in sorted(required) if not _imports_isolation(relpath)]
+    for name in ("detect", "gtkguard", "hostcli", "provisioning", "registration", "ui"):
+        assert "tests/test_bluevm_%s.py" % name in modules
+    assert not [relpath for relpath in modules if not _imports_isolation(relpath)]
     # The rule itself
     assert not _imports_isolation("tests/bluevm_propcheck.py")
-    assert not _uses_bluevm_host("tests/bluevm_propcheck.py")
 
 
 def test_bluevm_registration_skip_scan():

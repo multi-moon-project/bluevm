@@ -929,8 +929,12 @@ def test_vfio_module_zst(tmp_path):
     host.remove("/sys/module/vfio_pci")
     result = _run(_kvm_conn(), host.hostfs)["vfio"]
     assert result.status == OK
-    assert "available for the running kernel %s" % _RELEASE in result.detail
-    assert "libvirt loads it" in result.detail
+    # Nothing about who loads it: the GPU of a blueVM VM is managed='no', so
+    # libvirt neither loads vfio-pci nor binds the card to it (D-01)
+    assert result.detail == (
+        "The vfio-pci module is available for the running kernel %s." % _RELEASE
+    )
+    assert result.advice is None
 
 
 def test_vfio_builtin(tmp_path):

@@ -427,13 +427,7 @@ def _check_vfio(ctx):
             return STATUS_OK, detail, None
     for moddir in moddirs:
         if _module_listed(hostfs, moddir + "/modules.dep", "vfio_pci"):
-            detail = (
-                _(
-                    "The vfio-pci module is available for the running kernel %s. libvirt "
-                    "loads it when the VM starts."
-                )
-                % release
-            )
+            detail = _("The vfio-pci module is available for the running kernel %s.") % release
             return STATUS_OK, detail, None
     detail = _("The vfio-pci module is not available for the running kernel %s.") % release
     return STATUS_ERROR, detail, advice

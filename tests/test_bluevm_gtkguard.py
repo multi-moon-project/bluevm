@@ -48,6 +48,7 @@ import pytest
 
 from tests import conftest
 from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 # The modules that no virtManager/bluevm module imports at module level
 # (FASE3-WIZARD 5.2 rule 1), with their submodules
