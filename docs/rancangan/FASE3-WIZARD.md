@@ -436,7 +436,7 @@ class CPUOption:
     strategy: str; plan: CPUPlan; recommended: bool; label: str   # translated label
 
 class DiskUsers:              # defined in diskusers.py, importable here
-    names: list[str]          # VMs whose disks use the path, under any of its names
+    names: list[str]          # VMs that use the path, under any of its names
     running: list[str]        # those of them that are active
     is_backing_file: bool     # backing file of a pool volume, or of a VM's disk
 
@@ -506,7 +506,9 @@ since slice W1b, because Start Over (section 4.8) needs the same search and
 `provisioning.py` cannot import `wizard.py`. `wizard.disk_users` and
 `wizard.DiskUsers` are the same objects. It fills its three fields as follows:
 - `names = DeviceDisk.path_in_use_by(conn, path)`, which follows backing
-  chains;
+  chains, and the VMs with `path` in an argument of `<qemu:commandline>`. For
+  libvirt that is no disk. The argument can have any form, so only its text is
+  searched, and a longer path that contains this one counts too;
 - `running` = the names whose `conn.lookupByName(name).isActive()` is true.
   A name that no longer resolves is skipped;
 - `is_backing_file` = `path` is in `DeviceDisk.get_volmap(conn)`, or libvirt
@@ -526,6 +528,13 @@ file: with extra slashes, and on a local connection also through a link. It
 adds the VMs that name the image by pool and volume, because such a disk has
 no path while the volume is missing or the pool is inactive.
 
+The images that are built on `path` can lead back to one of them: a broken
+image can do that, and so can the old and the new lists of `fresh` together
+(see below). Upstream's search never ends then, because its guard looks for a
+volume in a list of paths ([S] virtinst/devices/disk.py:345-350). `disk_users`
+follows the chain itself first, and leaves `path_in_use_by` out for such a loop.
+`is_backing_file` is true then, so no caller uses or deletes the image.
+
 A libvirtError of the search is raised: no answer does not mean that nobody
 uses the image. `storageVolLookupByPath` in `volume_at()` hides its error, so it
 is asked only about a path whose form depends on the answer, never about one
@@ -540,11 +549,22 @@ those of the static fixture (T-11). They have two gaps:
 - Upstream only logs a libvirt error while it makes them, and leaves out what it
   could not read.
 
-The wizard uses these lists, because it searches at every page check. A deletion
-must not rely on them. With `fresh=True`, for Start Over (section 4.8), the
-search also asks libvirt for all VMs, pools and volumes at that moment, and
-raises every error. Who is in either list counts. A running VM is read twice:
-as it runs, and as it is stored for its next start.
+The page checks and the preview use these lists, because the wizard searches at
+every page check. The last check of Create (section 3.10) and Start Over
+(section 4.8) must not rely on them. With `fresh=True` the search also asks
+libvirt for all VMs, pools and volumes at that moment, and raises every error.
+Who is in either list counts. A running VM is read twice: as it runs, and as it
+is stored for its next start. The VMs are read last: there can be many volumes,
+and a VM that another program defines while they are read is still found.
+
+One volume that libvirt lists but cannot describe ends the search with
+`fresh=True`. A file that was deleted by hand does that until its pool is
+refreshed ([S] libvirt 12.6.0 has the error "no storage vol with matching path";
+[U] with a real storage driver, section 9 item 21). It can easily happen:
+upstream makes an autostarted pool of the folder of a chosen ISO ([S]
+virtinst/diskbackend.py:138-166), and that can be the download folder. The
+search does not pass over such a volume, because it can also be an overlay on an
+unplugged disk. So the texts of Create and Start Over say how to go on.
 
 **`check_page` rules.** Every page check is also re-run by `build_preview`,
 so the acknowledgements are enforced without GTK (W-D20).
@@ -640,7 +660,7 @@ a path that became a block device in between.
 **At every start**, the start gate's `start-disk` items apply the same rule
 to the stored XML (section 4.7).
 
-**Documented limits.** The first two hold for Start Over too (section 4.8):
+**Documented limits.** The first three hold for Start Over too (section 4.8):
 - An overlay outside the active pools that uses an image as its backing file is
   detected only through the XML of its VM, so normally only while that VM runs
   (section 3.4). The same goes for an overlay that another program put into the
@@ -648,9 +668,14 @@ to the stored XML (section 4.7).
 - Links on a remote host cannot be followed, so a VM that names an image
   through one is not detected there. The same goes on this computer for a link
   in a folder that the user who runs virt-manager may not search.
-- A disk that a running VM has only in its stored definition, for its next
-  start, is not detected. Nor is what the lists of the connection miss
-  (section 3.4).
+- An argument of `<qemu:commandline>` is searched only for the path itself and
+  for the names that a disk or a backing file has for the image. Any other link
+  or spelling in it, such as a doubled comma or slash inside the path, is not
+  detected.
+- The media page and the preview do not detect a disk that a running VM has only
+  in its stored definition, for its next start, nor what the lists of the
+  connection miss (section 3.4). Create finds both before it makes anything
+  (section 3.10).
 - An image file can hold data that Windows Setup erases. The summary and the
   Create confirmation say so for every existing disk.
 
@@ -894,18 +919,28 @@ confirmation.
 
 1. **Problems.** If `preview.problems` is not empty, it raises `CreateError`
    before any write (T-08 f).
-2. **Existing disk re-check.** For DISK_EXISTING it runs `disk_users()` again.
-   It raises when a user VM now runs, the path is now a backing file, or new
-   users have appeared that the tick did not cover.
+2. **Existing disk re-check.** For DISK_EXISTING it runs `disk_users()` again,
+   with `fresh=True` (section 3.4): this last check must not rest on lists that
+   can be old. It raises when a user VM now runs, the path is now a backing
+   file, or new users have appeared that the tick did not cover. Any exception
+   of the search, here and in step 3.1, stops Create before it makes anything:
+   "blueVM could not check whether another VM uses %(path)s. Nothing was created
+   or changed. If the details name a missing file, refresh its storage pool in
+   Connection Details > Storage. Then create again." The details have the text
+   of libvirt.
 3. **New volume** (if any):
    1. Look the pool up by name. Refuse when `UUIDString()` differs from
       `preview.new_volume.pool_uuid` (SAF-24) or when `not pool.isActive()`.
       The active check comes before sub-step 3.2, because assigning an
       inactive pool to a `StorageVolume` starts it (T-13). A pool stopped
       exactly between this check and sub-step 3.2 would be started; that
-      window is documented. Refuse also when the free space of now needs the
-      growth tick and it is not set (SAF-05), and when `disk_users()` finds a
-      VM or an overlay that names the planned path.
+      window is documented. Refuse when the pool got another folder and kept
+      its UUID, because the user confirmed the path of the preview, and the
+      checks are for it: "The storage pool '%(pool)s' has another folder now.
+      Review the choices and create again." Refuse also when the free space of
+      now needs the growth tick and it is not set (SAF-05), and when
+      `disk_users(fresh=True)` finds a VM or an overlay that names the planned
+      path.
    2. `vol_install = DeviceDisk.build_vol_install(conn, name, pool, gib,
       sparse=True, fmt="qcow2")`, then `vol_install.validate()`. validate()
       raises "Name ... already in use" when the name was taken meanwhile
@@ -1634,13 +1669,15 @@ else None)`. It refuses when the VM is not active, and otherwise calls
    - the disk sources read in step 4 include `created_volume.path`, under any
      of its names (`diskusers.same_file()`; T-15; read from the parsed guest,
      not from the search below);
-   - `conn.lookupByName(name)` fails with `VIR_ERR_NO_DOMAIN`;
+   - `conn.lookupByName(name)` fails with `VIR_ERR_NO_DOMAIN`, before the
+     search and again after it. Another program can define a VM of that name in
+     between, and the next check would take it for the discarded VM;
    - `disk_users(conn, path, fresh=True)`, the search of the media page with
      the lists that libvirt has at that moment (section 3.4), finds no other VM
      (SAF-06): neither one with the same text of the path, nor one with extra
-     slashes, a link, or the pool and the volume. The discarded VM's own name is
-     removed, because virt-manager's list may still hold it for a moment. Only
-     the exact name is: `win11-nvidia-2` counts;
+     slashes, a link, the pool and the volume, or an argument for QEMU. The
+     discarded VM's own name is removed, because virt-manager's list may still
+     hold it for a moment. Only the exact name is: `win11-nvidia-2` counts;
    - the same search finds no image that is built on the volume
      (`is_backing_file`);
    - the search had every answer. A libvirtError in any of its calls, also in
@@ -1655,11 +1692,15 @@ else None)`. It refuses when the VM is not active, and otherwise calls
    before the delete. Otherwise the volume is kept, with a notice that names
    the reason. The new ones of slice W1b are "blueVM kept the volume %(path)s:
    it is the backing file of another disk image." and "blueVM kept the volume
-   %(path)s: it could not check whether another VM uses it: %(error)s". A
-   failing delete gives a notice. The VM is already gone at that point, so no
-   exception leaves this step: it would hide that the disk is still there.
+   %(path)s: it could not check whether another VM uses it. If none does, you
+   can delete the volume in Connection Details > Storage. The error was:
+   %(error)s". The second one says how to go on, because Start Over cannot be
+   repeated: the VM is gone. For the same reason no exception leaves this step:
+   it would hide that the disk is still there. A failing delete gives a notice.
 
-   The search has the first two limits of section 3.5.
+   The search has the first three limits of section 3.5. It also misses a VM, or
+   an image built on the volume, that another program makes after the search has
+   read the VMs or that pool: no check can close this last moment.
 8. User-chosen storage is never deleted.
 
 **`reset_record`** runs these steps:
@@ -2281,8 +2322,8 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
     - runtime-defined domains are invisible to `fetch_all_domains()` and
       `DeviceDisk.path_in_use_by()`. In-use tests therefore use static
       fixture domains or the parsed guest, or replace the lists of their own
-      connection. Only `disk_users(fresh=True)`, so Start Over, sees runtime
-      objects.
+      connection. Only `disk_users(fresh=True)`, so Start Over and the last
+      check of Create, sees runtime objects.
   - `listAllDomains`, `lookupBy*` and `storageVol*` are live and see
     runtime objects.
 - **Fixture domains (T-03).** Static fixture domains are never mutated. They
@@ -2661,22 +2702,32 @@ All other profile tests pass unchanged.
     path;
   - through a link to the file or to its folder, or when the pool itself has the
     link and the VM the real path (main URI). On the remote URI nothing is
-    looked up on this computer.
+    looked up on this computer;
+  - in an argument for QEMU. The test driver does not store one, so this VM is
+    only in the lists of the connection.
 - **Images built on the volume (W1b).** The volume is kept for an overlay in a
-  pool, and for a VM whose XML names the volume behind its disk, by path or by
-  pool and volume: only while it runs, or in its stored XML.
+  pool, also in one that only libvirt lists yet, and for a VM whose XML names
+  the volume behind its disk, by path or by pool and volume: only while it runs,
+  or in its stored XML.
 - **The next start (W1b).** The volume is kept when a running VM has it only in
   its stored definition: as a disk, by pool and volume, or behind its disk.
 - **Lists (W1b).** The suite caches the lists of the fixture, so all these VMs,
   pools and overlays are missing in the lists that the connection has: they
   stand for what another program made a moment ago. The other way round, a VM, a
-  pool or an overlay that only these lists have keeps the volume too.
+  pool or an overlay that only these lists have keeps the volume too. When both
+  have a pool, the folder that libvirt has now counts.
+- **Defined during the search (W1b).** Another program defines a VM with the
+  volume right before libvirt lists the pools, the volumes of a pool, or the
+  VMs. The volume is kept, whether that VM has a name of its own or the name of
+  the deleted VM.
 - **No answer (W1b).** Each libvirt call after the undefine fails once, in turn,
   among them all that list or read the VMs, pools and volumes: the volume is
   still there, with one notice. The same for an exception that is no
-  libvirtError.
+  libvirtError, and for one volume that libvirt lists but does not find: a file
+  that was deleted by hand, or an overlay whose file is away.
 - **The deleted VM is still listed (W1b).** Its own name does not keep the
-  volume. A name that contains it, is contained in it or differs in case does.
+  volume. A name that contains it, is contained in it or differs in case does,
+  and so does an overlay on the volume.
 - **The plain case (W1b).** The volume is deleted, and nothing else changes,
   although another VM has disks with similar names, the same volume name in
   other pools, and the metadata of Unraid.
@@ -2883,8 +2934,9 @@ negative:
   - `existing.qcow2`: only the "can erase everything" warning.
   - The same results for other names of the file: a link, a link of its own for
     each of two VMs, extra slashes in the chosen path or in the XML of the VM
-    (also remote), and a disk by pool and volume. A file behind the disk of a
-    running VM is a backing file, also when the XML names it by pool and volume.
+    (also remote), a disk by pool and volume, and an argument for QEMU. A file
+    behind the disk of a running VM is a backing file, also when the XML names
+    it by pool and volume.
   - A VM with the metadata of Unraid blocks neither the page nor Create, with
     both XML backends.
 - **Size and pool.** A size below 64 GiB gives a warning. A pool UUID that
@@ -2959,10 +3011,22 @@ negative:
     `build_vol_install`. The pool stays inactive (T-13) and is restored
     afterwards.
   - The pool is redefined with another UUID: refused (SAF-24).
+  - The pool is redefined with another folder and the same UUID: refused before
+    `build_vol_install`. The next preview has the new path, and Create takes it
+    (W1b).
   - The volume name is taken: `validate()` raises, and nothing is defined
     (T-15).
   - `busy-vm` is "started" between preview and create, through a
     monkeypatched `disk_users`: refused (SAF-08).
+  - Another program defines a VM with the existing disk or the planned path,
+    shut off or running, or builds an image on it: refused on the main and the
+    remote URI, with both XML backends. The lists of the connection do not show
+    it yet (W1b).
+- **No answer (W1b).** `listAllDomains`, `listAllStoragePools` or
+  `listAllVolumes` fails, libvirt does not find a volume that it lists, or the
+  search has a bug: refused with the text of section 3.10, for a new and for an
+  existing disk. Nothing was created, and the same preview works as soon as
+  libvirt answers.
 
 **No side effects (T-13).** `state_snapshot` is equal before and after each
 of these:
@@ -3227,7 +3291,9 @@ selected pool".
   `provisioning.py` use the one `disk_users()`, and that no other blueVM module
   calls upstream's text-only search (`path_in_use_by`, `paths_in_use_by`,
   `is_conflict_disk`, `get_volmap`). `diskusers.py` itself imports only the
-  standard library, libvirt and upstream's virtinst.
+  standard library, libvirt and upstream's virtinst. It also checks that the
+  search ends when images lead back to each other, in one list or only in the
+  lists of the connection and of libvirt together.
 - **`tests/test_bluevm_gtkguard.py`** (pure; W3) checks two things:
   - **The conftest rule.** `_is_bluevm_gtk_test` matches `test_bluevm_ui.py`,
     `test_bluevm_wizard_ui.py` and `test_bluevm_setup_ui.py`. It does not
@@ -3274,14 +3340,19 @@ make at least one test fail.
   - bind `RECORD_VERSION` in a default argument.
 - **W1b:**
   - ask `DeviceDisk.path_in_use_by()` instead of `disk_users()` in Start Over,
-    or search only the lists that the connection has;
+    or search only the lists that the connection has, there or in the last check
+    of Create;
   - ignore `is_backing_file`, or an exception of the search;
+  - read the VMs before the volumes, or look up the name of the deleted VM only
+    before the search;
+  - pass over a volume that libvirt lists but does not find;
+  - ask `path_in_use_by()` about images that lead back to each other;
   - match the deleted VM's name inside other names;
   - compare the key or the path of the volume only;
   - compare only the text of a path on a local connection, or follow links for a
     remote one;
   - leave out a source of names: VMs, pool volumes, files behind a disk, disks
-    by pool and volume.
+    by pool and volume, arguments for QEMU.
 - **W2:**
   - remove the rollback;
   - delete a volume this run did not create;
@@ -3297,6 +3368,7 @@ make at least one test fail.
   - ignore `disk_shared_ack`;
   - compare paths only by their text on a remote connection;
   - skip `disk_users()` for the planned path, on the page or in `create_vm`;
+  - skip the check of the pool's folder in `create_vm`;
   - check `pool.isActive()` after `build_vol_install`.
 - **W3:** match only `test_bluevm_ui.py` in conftest; allow a module-level
   `from ..vmwindow import`.
@@ -3556,6 +3628,9 @@ shared registration files get sorted insertions only (section 2).
 19. A VM paused by ENOSPC on a full host file system: the paused state text,
     and resuming after freeing space (SAF-05, SAF-16).
 20. The fixture's PCI IDs against `lspci -nn` on the reference host.
+21. An image file that is deleted by hand while its pool is active: what the
+    storage driver of libvirt answers for the volume, and that a refresh of the
+    pool in Connection Details lets Create go on (section 3.4).
 
 ---
 

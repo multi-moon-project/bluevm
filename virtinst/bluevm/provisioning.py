@@ -2754,8 +2754,9 @@ def _delete_created_volume(conn, created, name, disk_paths):
     names = {"path": created.path, "name": name}
     if not any(_same_path(conn, created.path, path) for path in disk_paths):
         return False, _("blueVM kept the volume %(path)s: the VM's disk was another file.") % names
+    name_taken = _("blueVM kept the volume %(path)s: a VM named '%(name)s' exists.") % names
     if not _domain_gone(conn.lookupByName, name):
-        return False, _("blueVM kept the volume %(path)s: a VM named '%(name)s' exists.") % names
+        return False, name_taken
     try:
         found = disk_users(conn, created.path, fresh=True)
     except Exception as e:
@@ -2763,9 +2764,14 @@ def _delete_created_volume(conn, created, name, disk_paths):
         # that the volume was kept
         log.debug("Cannot search the users of %s", created.path, exc_info=True)
         return False, _(
-            "blueVM kept the volume %(path)s: it could not check whether another VM uses it: "
+            "blueVM kept the volume %(path)s: it could not check whether another VM uses it. If "
+            "none does, you can delete the volume in Connection Details > Storage. The error was: "
             "%(error)s"
         ) % {"path": created.path, "error": e}
+    # Another program can have defined a VM of that name during the search,
+    # and the next check takes the name for the deleted VM
+    if not _domain_gone(conn.lookupByName, name):
+        return False, name_taken
     # The list of VMs can still have the deleted one for a moment
     users = [user for user in found.names if user != name]
     if users:

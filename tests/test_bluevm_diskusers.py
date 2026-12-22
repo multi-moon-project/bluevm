@@ -250,8 +250,9 @@ def test_bluevm_diskusers_error_is_no_answer(monkeypatch, variant, call):
 
 def test_bluevm_diskusers_fresh(monkeypatch):
     """
-    Only a deletion asks libvirt for its lists again. The wizard searches at
-    every page check, so it uses the lists that the connection has
+    Start Over and the last check of Create ask libvirt for its lists again.
+    The wizard also searches at every page check, and there it uses the lists
+    that the connection has
     """
     conn = wizard_conn()
     own = {name: getattr(conn, name)() for name in _LISTS}
@@ -272,6 +273,59 @@ def test_bluevm_diskusers_fresh(monkeypatch):
     assert [calls.count for calls in asked] == [1, 1]
     # The lists belong to the connection
     assert own == before
+
+
+_SNAP = IMAGES + "snap.qcow2"
+_TOP = IMAGES + "top.qcow2"
+
+
+class _Volume:
+    """A listed volume. It fails the test when a search does not end"""
+
+    def __init__(self, path, backing_store):
+        self.backing_store = backing_store
+        self._path = path
+        self._reads = 0
+
+    @property
+    def target_path(self):
+        self._reads += 1
+        if self._reads > 50:
+            pytest.fail("the search does not end")
+        return self._path
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize(
+    "vols",
+    [
+        pytest.param([(EXISTING_DISK, EXISTING_DISK)], id="itself"),
+        pytest.param([(_SNAP, EXISTING_DISK), (EXISTING_DISK, _SNAP)], id="each-other"),
+        # An old and a new list can have an image twice
+        pytest.param([(_SNAP, EXISTING_DISK), (_TOP, _SNAP), (_SNAP, _TOP)], id="further-on"),
+    ],
+)
+def test_bluevm_diskusers_backing_loop(monkeypatch, vols, fresh):
+    """W1B-6: the images that are built on the disk lead back to one of them"""
+    conn = wizard_conn()
+    listed = [_Volume(*vol) for vol in vols]
+    monkeypatch.setattr(conn, "fetch_all_vols", lambda: listed)
+    assert disk_users(conn, EXISTING_DISK, fresh=fresh) == diskusers.DiskUsers([], [], True)
+
+
+def test_bluevm_diskusers_backing_loop_of_lists(monkeypatch):
+    """The other image was built on the disk before, and now it is the other way round"""
+    conn = wizard_conn()
+    monkeypatch.setattr(conn, "fetch_all_vols", lambda: [_Volume(_SNAP, EXISTING_DISK)])
+    pool = conn.storagePoolLookupByName("default")
+    pool.storageVolLookupByName("existing.qcow2").delete(0)
+    pool.createXML(
+        "<volume><name>existing.qcow2</name><capacity>1024</capacity>"
+        "<backingStore><path>%s</path><format type='qcow2'/></backingStore></volume>" % _SNAP,
+        0,
+    )
+    for path in (EXISTING_DISK, _SNAP):
+        assert disk_users(conn, path, fresh=True) == diskusers.DiskUsers([], [], True)
 
 
 def test_bluevm_diskusers_one_search():

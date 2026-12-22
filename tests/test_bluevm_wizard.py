@@ -324,26 +324,26 @@ def _host(tmp_path, driver="nouveau", audio_driver="snd_hda_intel", **kwargs):
     return tree
 
 
-def _define_plain(conn, name):
-    """A runtime VM without disks"""
+def _define_plain(conn, name, devices=""):
+    """A runtime VM, without disks unless ``devices`` has some"""
     return conn.defineXML(
         "<domain type='test'><name>%s</name><memory>1024</memory>"
-        "<os><type>hvm</type></os></domain>" % name
+        "<os><type>hvm</type></os><devices>%s</devices></domain>" % (name, devices)
     )
 
 
-def _listed_vm(conn, name, devices="", boot="", metadata=""):
+def _listed_vm(conn, name, devices="", boot="", extra=""):
     """The VM ``name`` with this XML, as libvirt would list it"""
     xml = (
         "<domain type='test'><name>%s</name>%s<os><type>hvm</type>%s</os>"
-        "<devices>%s</devices></domain>" % (name, metadata, boot, devices)
+        "<devices>%s</devices></domain>" % (name, extra, boot, devices)
     )
     return Guest(conn, parsexml=xml)
 
 
-def _only_vm(monkeypatch, conn, devices="", boot="", metadata=""):
+def _only_vm(monkeypatch, conn, devices="", boot="", extra=""):
     """Let libvirt list one VM, the running "busy-vm", with this XML"""
-    guest = _listed_vm(conn, "busy-vm", devices, boot, metadata)
+    guest = _listed_vm(conn, "busy-vm", devices, boot, extra)
     monkeypatch.setattr(conn, "fetch_all_domains", lambda: [guest])
 
 
@@ -1533,7 +1533,7 @@ def test_bluevm_wizard_disk_users_foreign_metadata(monkeypatch, variant):
     session = _Session(variant=variant)
     template = "<metadata><vmtemplate xmlns='unraid' name='Windows 11' icon='w.png'/></metadata>"
     disk = _disk_xml(USED_DISK, after=_BACKING % (SHARED_DISK, ""))
-    _only_vm(monkeypatch, session.conn, disk, metadata=template)
+    _only_vm(monkeypatch, session.conn, disk, extra=template)
     [guest] = session.conn.fetch_all_domains()
     assert "unraid" in guest.get_xml()
     assert disk_users(session.conn, USED_DISK) == DiskUsers(["busy-vm"], ["busy-vm"], False)
@@ -1557,7 +1557,7 @@ _OFFLINE_NAMES = [
 )
 def test_bluevm_wizard_disk_users_volume_disk(monkeypatch, variant, pool, found):
     """
-    A VM can name its disk by pool and volume. That disk has no path while
+    VMs can name their disk by pool and volume. That disk has no path while
     the volume is missing or the pool is stopped
     """
     conn = wizard_conn(variant)
@@ -1565,11 +1565,51 @@ def test_bluevm_wizard_disk_users_volume_disk(monkeypatch, variant, pool, found)
         "<disk type='volume' device='disk'><source pool='%s' volume='old.qcow2'/>"
         "<target dev='vda'/></disk>" % pool
     )
-    _only_vm(monkeypatch, conn, disk)
-    assert conn.fetch_all_domains()[0].devices.disk[0].get_source_path() is None
+    guests = [_listed_vm(conn, name, disk) for name in ("plain-vm", "busy-vm")]
+    monkeypatch.setattr(conn, "fetch_all_domains", lambda: guests)
+    assert guests[0].devices.disk[0].get_source_path() is None
     for path in [IMAGES + "old.qcow2", IMAGES + "other.qcow2"] + _OFFLINE_NAMES:
-        users = ["busy-vm"] if path in found else []
-        assert disk_users(conn, path) == DiskUsers(users, users, False)
+        users = ["plain-vm", "busy-vm"] if path in found else []
+        assert disk_users(conn, path) == DiskUsers(users, users[1:], False)
+
+
+_QEMU_ARG = (
+    "<qemu:commandline xmlns:qemu='http://libvirt.org/schemas/domain/qemu/1.0'>"
+    "<qemu:arg value='-drive'/><qemu:arg %s/></qemu:commandline>"
+)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_wizard_disk_users_command_line(monkeypatch, variant):
+    """
+    W1B-5: a VM can also have the image in an argument for QEMU, which is no
+    disk for libvirt. Only the text is searched: a needless warning does less
+    harm than an erased disk
+    """
+    conn = wizard_conn(variant)
+
+    def users(arg, disk=""):
+        _only_vm(monkeypatch, conn, disk, extra=_QEMU_ARG % arg)
+        return disk_users(conn, EXISTING_DISK)
+
+    for value in (
+        EXISTING_DISK,
+        "file=%s,if=none,id=drive0" % EXISTING_DISK,
+        '{"driver": "file", "filename": "%s"}' % EXISTING_DISK,
+        "/" + EXISTING_DISK,
+        EXISTING_DISK + ".bak",
+    ):
+        assert users("value='%s'" % value) == DiskUsers(["busy-vm"], ["busy-vm"], False), value
+    for arg in ("", "value=''", "value='file=%s'" % SHARED_DISK, "value='existing.qcow2'"):
+        assert users(arg) == DiskUsers([], [], False), arg
+
+    # Another spelling is known only when a disk has it too
+    slashes = IMAGES + "/existing.qcow2"
+    arg = "value='file=%s'" % slashes
+    assert users(arg) == DiskUsers([], [], False)
+    disk = _disk_xml(_TOP, after=_BACKING % (slashes, ""))
+    assert users(arg, disk) == DiskUsers(["busy-vm"], ["busy-vm"], True)
 
 
 ##############
@@ -1707,9 +1747,8 @@ def test_bluevm_wizard_page_media_pool_changed_since():
     ]
 
 
-def test_bluevm_wizard_page_media_pool_moved(monkeypatch):
-    """W2R-4: the pool got another folder since the facts, so the new disk has another path"""
-    session = _Session()
+def _move_isos(session):
+    """Give the pool "isos" the folder /bluevm-moved. Its UUID stays"""
     pool = session.pool("isos")
     xml = pool.XMLDesc(0)
     pool.destroy()
@@ -1718,6 +1757,12 @@ def test_bluevm_wizard_page_media_pool_moved(monkeypatch):
     moved.create(0)
     assert moved.UUIDString() == session.facts.pool("isos").uuid
     assert session.facts.pool("isos").target_path == "/bluevm-isos"
+
+
+def test_bluevm_wizard_page_media_pool_moved(monkeypatch):
+    """W2R-4: the pool got another folder since the facts, so the new disk has another path"""
+    session = _Session()
+    _move_isos(session)
     choices = session.choices(pool_name="isos")
     # The users of the new path count, not those of the old one
     _only_vm(monkeypatch, session.conn, _disk_xml("/bluevm-moved/" + NEW_VOLUME))
@@ -2901,6 +2946,12 @@ def test_bluevm_wizard_access_fix_confirmation_facts():
 ##########
 
 _FAILED = "blueVM could not create the VM 'win11-nvidia'."
+_IN_USE = "The disk image is in use now. Review the choices and create again."
+_NO_ANSWER = (
+    "blueVM could not check whether another VM uses %s. Nothing was created or changed. If the "
+    "details name a missing file, refresh its storage pool in Connection Details > Storage. Then "
+    "create again."
+)
 _STILL_DEFINED = "The VM 'win11-nvidia' is still defined. Delete it in the main window."
 _VOLUME_KEPT = "The disk volume '%s' was kept because the VM still refers to it." % NEW_DISK
 _ACCESS_FIXES = [
@@ -2919,6 +2970,11 @@ def _preview_for(session, disk_mode):
     return preview
 
 
+def _disk_of(preview):
+    """The path of the VM's disk, also of one that Create still has to make"""
+    return preview.new_volume.path if preview.new_volume else preview.options.disk_path
+
+
 def _create(session, preview, **kwargs):
     return create_vm(session.conn, preview, now=NOW, **kwargs)
 
@@ -2930,6 +2986,23 @@ def _create_error(session, preview, **kwargs):
     assert isinstance(error.value.details, str)
     assert str(error.value) == error.value.message
     return error.value
+
+
+def _refused(monkeypatch, session, preview, *patches):
+    """
+    The CreateError when Create stops before it makes a volume or a VM.
+    ``patches``, the arguments of setattr(), hold only during that Create.
+    """
+    before = state_snapshot(session.conn)
+    with monkeypatch.context() as patch:
+        patch.setattr(DeviceDisk, "build_vol_install", _never("build_vol_install"))
+        patch.setattr(session.conn, "defineXML", _never("defineXML"))
+        for target, name, value in patches:
+            patch.setattr(target, name, value)
+        error = _create_error(session, preview)
+    assert error.leftovers == []
+    assert state_snapshot(session.conn) == before
+    return error
 
 
 def _wrap_define(monkeypatch, conn, wrap):
@@ -3491,15 +3564,131 @@ def test_bluevm_wizard_create_path_used(monkeypatch):
     before = state_snapshot(session.conn)
     monkeypatch.setattr(DeviceDisk, "build_vol_install", _never("build_vol_install"))
     error = _create_error(session, preview)
-    assert error.message == "The disk image is in use now. Review the choices and create again."
-    assert (error.details, error.leftovers) == (_PATH_USED, [])
+    assert (error.message, error.details, error.leftovers) == (_IN_USE, _PATH_USED, [])
     assert state_snapshot(session.conn) == before
 
     # Without an answer of libvirt the path is not free
     monkeypatch.setattr(session.conn, "fetch_all_domains", _fail(libvirt_error(message="broken")))
     error = _create_error(session, preview)
-    assert (error.message, error.details, error.leftovers) == (_FAILED, "broken", [])
+    assert (error.message, error.leftovers) == (_NO_ANSWER % USED_DISK, [])
+    assert error.details == "broken"
     assert state_snapshot(session.conn) == before
+
+
+_NEW_USERS = {
+    (DISK_EXISTING, "shut-off"): "The VM 'new-vm' also uses %s. ",
+    (DISK_EXISTING, "running"): "The VM 'new-vm' is running and uses %s. ",
+    (DISK_EXISTING, "overlay"): "%s is the backing file of another disk image. ",
+    (DISK_NEW, "shut-off"): "The VM 'new-vm' already uses %s, ",
+    (DISK_NEW, "running"): "The VM 'new-vm' already uses %s, ",
+    (DISK_NEW, "overlay"): "%s is the backing file of another disk image, ",
+}
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+@pytest.mark.parametrize(("disk_mode", "user"), list(_NEW_USERS))
+def test_bluevm_wizard_create_new_user(monkeypatch, variant, disk_mode, user):
+    """
+    W1B-1: another program gave the disk a user after the preview. The lists
+    of the connection do not show it yet, so Create asks libvirt again
+    """
+    session = _Session(variant=variant)
+    preview = _preview_for(session, disk_mode)
+    path = _disk_of(preview)
+    if user == "overlay":
+        session.pool("default").createXML(
+            "<volume><name>top.qcow2</name><capacity>1024</capacity><allocation>0</allocation>"
+            "<backingStore><path>%s</path><format type='qcow2'/></backingStore></volume>" % path,
+            0,
+        )
+    else:
+        dom = _define_plain(session.conn, "new-vm", _disk_xml(path))
+        if user == "running":
+            dom.create()
+    assert disk_users(session.conn, path) == DiskUsers([], [], False)
+    error = _refused(monkeypatch, session, preview)
+    assert error.message == _IN_USE
+    assert error.details.startswith(_NEW_USERS[disk_mode, user] % path)
+    assert "\n" not in error.details
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_disks
+@pytest.mark.parametrize(
+    ("owner", "call"),
+    [
+        (libvirt.virConnect, "listAllDomains"),
+        (libvirt.virConnect, "listAllStoragePools"),
+        (libvirt.virStoragePool, "listAllVolumes"),
+    ],
+)
+def test_bluevm_wizard_create_no_answer(monkeypatch, disk_mode, owner, call):
+    """
+    W1B-1: no answer does not mean that nobody uses the disk. Upstream only
+    logs an error of these calls, and goes on without the list
+    """
+    session = _Session()
+    preview = _preview_for(session, disk_mode)
+    broken = _fail(libvirt_error(message="broken"))
+    error = _refused(monkeypatch, session, preview, (owner, call, broken))
+    assert error.message == _NO_ANSWER % _disk_of(preview)
+    assert error.details == "broken"
+    # The preview is still good when libvirt answers
+    assert _create(session, preview).name == DEFAULT_VM_NAME
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_disks
+def test_bluevm_wizard_create_missing_file(monkeypatch, disk_mode):
+    """
+    W1B-2: libvirt still lists a file that was deleted by hand, until its
+    pool is refreshed. The error names the file, and the text what to do
+    """
+    session = _Session()
+    preview = _preview_for(session, disk_mode)
+    missing = "no storage vol with matching path '%s'" % OTHER_ISO
+    describe = libvirt.virStorageVol.XMLDesc
+
+    def broken(vol, *args):
+        if vol.path() == OTHER_ISO:
+            raise libvirt_error(libvirt.VIR_ERR_NO_STORAGE_VOL, missing)
+        return describe(vol, *args)
+
+    error = _refused(monkeypatch, session, preview, (libvirt.virStorageVol, "XMLDesc", broken))
+    assert error.message == _NO_ANSWER % _disk_of(preview)
+    assert error.details == missing
+
+
+def test_bluevm_wizard_create_search_bug(monkeypatch):
+    """A bug in the search is no answer either, and its traceback is in the details"""
+    session = _Session()
+    preview = session.preview(session.existing())
+    bug = _fail(TypeError("synthetic bug"))
+    error = _refused(monkeypatch, session, preview, (wizard, "disk_users", bug))
+    assert error.message == _NO_ANSWER % EXISTING_DISK
+    assert error.details.startswith("Traceback (most recent call last):")
+    assert error.details.endswith("TypeError: synthetic bug")
+
+
+@pytest.mark.usefixtures("xml_backend")
+def test_bluevm_wizard_create_pool_moved(monkeypatch):
+    """
+    W1B-7: the pool got another folder since the preview, so the volume would
+    not be at the path that the user confirmed
+    """
+    session = _Session()
+    choices = session.choices(pool_name="isos")
+    preview = session.preview(choices)
+    assert preview.new_volume.path == "/bluevm-isos/" + NEW_VOLUME
+    _move_isos(session)
+    error = _refused(monkeypatch, session, preview)
+    assert error.message == (
+        "The storage pool 'isos' has another folder now. Review the choices and create again."
+    )
+    assert error.details == ""
+    preview = session.preview(choices)
+    assert _create(session, preview).volume.path == "/bluevm-moved/" + NEW_VOLUME
 
 
 def test_bluevm_wizard_create_pool_shrunk(monkeypatch):
@@ -3569,11 +3758,16 @@ def test_bluevm_wizard_create_disk_got_users(monkeypatch, users, texts):
     assert preview.can_create
     before = state_snapshot(session.conn)
     seen = []
-    monkeypatch.setattr(wizard, "disk_users", lambda _conn, path: seen.append(path) or users)
+
+    def found(_conn, path, *, fresh=False):
+        seen.append((path, fresh))
+        return users
+
+    monkeypatch.setattr(wizard, "disk_users", found)
     monkeypatch.setattr(session.conn, "defineXML", _never("defineXML"))
     error = _create_error(session, preview)
-    assert seen == [USED_DISK]
-    assert error.message == "The disk image is in use now. Review the choices and create again."
+    assert seen == [(USED_DISK, True)]
+    assert error.message == _IN_USE
     lines = error.details.split("\n")
     assert len(lines) == len(texts)
     for line, text in zip(lines, texts):
@@ -3586,11 +3780,10 @@ def test_bluevm_wizard_create_disk_users_ticked(monkeypatch):
     session = _Session()
     preview = session.preview(session.existing(USED_DISK, disk_shared_ack=True))
     unticked = session.preview(session.existing(name="second"))
-    monkeypatch.setattr(
-        wizard, "disk_users", lambda _conn, _path: DiskUsers(["plain-vm"], [], False)
-    )
     _create(session, preview)
     assert not _domain_gone(session.conn)
+    users = DiskUsers(["plain-vm"], [], False)
+    monkeypatch.setattr(wizard, "disk_users", lambda _conn, _path, **_kwargs: users)
     error = _create_error(session, unticked)
     assert "The VM 'plain-vm' also uses %s." % EXISTING_DISK in error.details
     # The preview knew no user, so there was nothing to accept

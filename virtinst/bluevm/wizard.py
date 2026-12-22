@@ -758,12 +758,12 @@ def _disk_user_errors(path, users, accepted):
     return errors
 
 
-def _volume_user_errors(conn, path):
+def _volume_user_errors(path, users):
     """
-    Translated reasons not to make a new volume at ``path``. A VM or an
-    overlay can still name a volume that was deleted, and would get this one.
+    Translated reasons not to make a new volume at ``path`` with the
+    DiskUsers ``users``. A VM or an overlay can still name a volume that was
+    deleted, and would get this one.
     """
-    users = disk_users(conn, path)
     names = {"path": path, "names": _quoted(users.names)}
     errors = []
     if users.names:
@@ -929,6 +929,17 @@ def _pool_gone_text(name):
     ) % {"pool": name}
 
 
+def _pool_moved_text(name):
+    return _(
+        "The storage pool '%(pool)s' has another folder now. Review the choices and create again."
+    ) % {"pool": name}
+
+
+def _pool_folder(conn, pool):
+    """The folder that libvirt has now for ``pool``, a virStoragePool"""
+    return StoragePool(conn, parsexml=pool.XMLDesc(0)).target_path
+
+
 def _chosen_pool(conn, choices, facts):
     """
     (PoolInfo, None) of the chosen pool, with the folder and the free space
@@ -955,7 +966,7 @@ def _chosen_pool(conn, choices, facts):
             return None, _pool_changed_text(name)
         if not live.isActive():
             return None, _pool_gone_text(name)
-        folder = StoragePool(conn, parsexml=live.XMLDesc(0)).target_path
+        folder = _pool_folder(conn, live)
         return dataclasses.replace(pool, target_path=folder, available=live.info()[3]), None
     except libvirt.libvirtError as e:
         log.debug("Cannot look up the storage pool %s: %s", name, e)
@@ -1020,9 +1031,8 @@ def _plan_volume(conn, choices, facts):
     if not problems:
         path = os.path.join(pool.target_path, name)
         volume = NewVolume(pool.name, pool.uuid, name, gib, path, pool.available)
-        problems += [
-            _error(PAGE_MEDIA, "volume_name", text) for text in _volume_user_errors(conn, path)
-        ]
+        errors = _volume_user_errors(path, disk_users(conn, path))
+        problems += [_error(PAGE_MEDIA, "volume_name", text) for text in errors]
         problems += _size_problems(choices, pool, gib)
     if pool.is_default:
         problems.append(_warning(PAGE_MEDIA, "pool_name", _default_pool_text()))
@@ -1830,6 +1840,25 @@ class _Creation:
                 _growth_error(volume.pool_name, available, volume.gib),
             )
 
+    def _users_now(self, path):
+        """
+        The DiskUsers of ``path`` right before Create writes anything. The
+        page checks use the lists of the connection, which can be old. Without
+        an answer of libvirt another VM may use the disk, so Create stops.
+        """
+        try:
+            return disk_users(self._conn, path, fresh=True)
+        except Exception as e:
+            raise CreateError(
+                _(
+                    "blueVM could not check whether another VM uses %(path)s. Nothing was created "
+                    "or changed. If the details name a missing file, refresh its storage pool in "
+                    "Connection Details > Storage. Then create again."
+                )
+                % {"path": path},
+                _error_details(e),
+            ) from e
+
     @staticmethod
     def _refuse_users(errors):
         if errors:
@@ -1848,8 +1877,11 @@ class _Creation:
         # pool that stops right after the check would still be started.
         if not pool.isActive():
             raise CreateError(_pool_gone_text(volume.pool_name))
+        # The user confirmed the path of the preview, and the checks are for it
+        if os.path.join(_pool_folder(self._conn, pool), volume.name) != volume.path:
+            raise CreateError(_pool_moved_text(volume.pool_name))
         self._check_growth(pool)
-        self._refuse_users(_volume_user_errors(self._conn, volume.path))
+        self._refuse_users(_volume_user_errors(volume.path, self._users_now(volume.path)))
         vol_install = DeviceDisk.build_vol_install(
             self._conn, volume.name, pool, volume.gib, sparse=True, fmt=_DISK_FORMAT
         )
@@ -1879,7 +1911,7 @@ class _Creation:
         accepted = ()
         if self._preview.choices.disk_shared_ack:
             accepted = self._preview.disk_users.names
-        self._refuse_users(_disk_user_errors(path, disk_users(self._conn, path), accepted))
+        self._refuse_users(_disk_user_errors(path, self._users_now(path), accepted))
 
     def _build(self, options):
         guest = build_guest(self._conn, options)
