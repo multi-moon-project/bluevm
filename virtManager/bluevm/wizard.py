@@ -1185,9 +1185,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
         problems = self._fixable_access()
         # Before the tick adds these folders
         ignored = self.config.get_perms_fix_ignore() or []
-        conf = wizard.access_fix_confirmation(
-            problems, [pool.target_path for pool in self._offered_pools()]
-        )
+        conf = wizard.access_fix_confirmation(problems, self._facts.pools)
         response, dont_ask = self._confirm_dialog.confirm(conf)
         if dont_ask:
             self.config.add_perms_fix_ignore(
