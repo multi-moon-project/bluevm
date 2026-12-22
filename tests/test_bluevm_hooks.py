@@ -1,0 +1,2658 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+Tests of virtinst/bluevm/hooks.py: install-hooks and remove-hooks with
+their crash matrices, the reload of libvirt, and the checks host-devices,
+domain-guard, hook and selinux-hooks (sections 4.2 and 6.3 of
+docs/rancangan/FASE4-BLUEVM-HOST.md).
+
+The self-test runs the copy that install-hooks wrote into the fake root.
+The VMs of domain-guard live on test-driver connections of their own.
+"""
+
+# "== []" also fails for None, and pytest shows what was there instead
+# pylint: disable=use-implicit-booleaness-not-comparison
+
+import ast
+import hashlib
+import json
+import os
+import re
+import shutil
+import tempfile
+
+import libvirt
+import pytest
+
+from tests import bluevm_fakes as fakes
+from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
+from virtinst.bluevm import hooks, hostcli, hostrun, provisioning, qemuhook, setupcheck, txn
+from virtinst.bluevm.profile import BLUEVM_XMLNS
+from virtinst.connection import VirtinstConnection
+
+HOOKS = "/etc/libvirt/hooks"
+QEMU_D = HOOKS + "/qemu.d"
+HOOK = QEMU_D + "/bluevm"
+SOURCE = fakes.CODE_DIR + "/virtinst/bluevm/qemuhook.py"
+STRAY = QEMU_D + "/.bluevm-bluevm.00112233.tmp"
+STATE = "/var/lib/bluevm"
+
+INSTALL = ("install-hooks", "--yes")
+REMOVE = ("remove-hooks", "--yes")
+UNIT = "virtqemud.service"
+OLD_UNIT = "libvirtd.service"
+RELOAD = ["/usr/bin/systemctl", "try-reload-or-restart", UNIT]
+SELF_TEST = [HOOK, "--self-test"]
+
+RTX = fakes.SysfsBuilder.RTX
+RTX_AUDIO = fakes.SysfsBuilder.RTX_AUDIO
+NVME = fakes.SysfsBuilder.NVME
+USB = fakes.SysfsBuilder.USB
+NIC = fakes.SysfsBuilder.NIC
+UUIDS = tuple("0000000%d-1111-2222-3333-444444444444" % number for number in range(1, 4))
+
+OK, NOTE = "ok", "note"
+WARNING, ERROR, INFO = "warning", "error", "info"
+
+PACKAGED = fakes.code_files()[fakes.HOOK_SOURCE]
+SHA256 = hashlib.sha256(PACKAGED).hexdigest()
+# Blue VM's too, and it runs: an older version of the hook
+OLD_HOOK = PACKAGED + b"\n# an older version\n"
+FOREIGN = b"#!/bin/sh\nexit 0\n"
+
+
+#########
+# Hosts #
+#########
+
+
+class Libvirt:
+    """
+    env.connect() and the connection it gives. Each question about the VMs
+    gets the next of ``answers``: the names of the VMs that are starting,
+    or their Domains, or an exception, or a function that gives one of
+    these. After the last one no VM is starting. ``names`` is {uuid: name}.
+    No question may come while a ledger lock is held.
+    """
+
+    def __init__(self, *answers, names=None):
+        self.answers = list(answers)
+        self.names = names or {}
+        self.asked = []
+        self.env = None
+
+    def _ask(self, what):
+        assert self.env is None or not self.env.ledger.held, "libvirt under the ledger lock"
+        self.asked.append(what)
+
+    def __call__(self):
+        self._ask("connect")
+        return self
+
+    def listAllDomains(self, _flags=0):
+        self._ask("list")
+        answer = self.answers.pop(0) if self.answers else ()
+        if callable(answer):
+            answer = answer() or ()  # pylint: disable=not-callable
+        if isinstance(answer, Exception):
+            raise answer
+        paused = [libvirt.VIR_DOMAIN_PAUSED, libvirt.VIR_DOMAIN_PAUSED_USER]
+        starting = [libvirt.VIR_DOMAIN_PAUSED, libvirt.VIR_DOMAIN_PAUSED_STARTING_UP]
+        return [Domain("gone", _error(libvirt.VIR_ERR_NO_DOMAIN)), Domain("paused", paused)] + [
+            item if isinstance(item, Domain) else Domain(item, starting) for item in answer
+        ]
+
+    def lookupByUUIDString(self, uuid):
+        self._ask(uuid)
+        if uuid not in self.names:
+            raise _error(libvirt.VIR_ERR_NO_DOMAIN)
+        return Domain(self.names[uuid])
+
+
+def _error(code):
+    """A libvirtError with an error code, which only libvirt itself can set"""
+    error = libvirt.libvirtError("libvirt error %d" % code)
+    error.get_error_code = lambda: code
+    return error
+
+
+class Domain:
+    """What a connection says of a VM; ``reason`` is its state or an exception"""
+
+    def __init__(self, name, reason=None):
+        self._name = name
+        self.reason = reason
+
+    def name(self):
+        return self._name
+
+    def state(self, _flags=0):
+        if isinstance(self.reason, Exception):
+            raise self.reason
+        return self.reason
+
+
+def _small(path, selinux="enforcing"):
+    """A small host at ``path``/root with all that the two commands read"""
+    build = fakes.SysfsBuilder(path / "root")
+    # Only the hook of the code: make_env() copies the rest otherwise
+    build.write(SOURCE, PACKAGED)
+    build.mkdir("/etc/libvirt", 0o700)
+    build.mkdir("/run")
+    build.mkdir("/var/lib")
+    build.write("/proc/meminfo", "MemTotal: 32000000 kB\nMemAvailable: 30000000 kB\n")
+    build.write("/proc/self/mountinfo", "")
+    build.write("/proc/swaps", "")
+    for name in ("restorecon", "systemctl", "virtqemud"):
+        build.tool(name)
+    build.btime(int(fakes.FIXED_NOW.timestamp()) - 3600)
+    if selinux != "disabled":
+        build.selinux(selinux)
+    return build
+
+
+class Hosts:
+    """
+    Makes hosts, each in a directory of its own. hosts(prepare) gives the
+    env of a small one that prepare(builder) has changed.
+    """
+
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.count = 0
+
+    def _path(self):
+        self.count += 1
+        path = self.tmp_path / ("host%d" % self.count)
+        path.mkdir()
+        return path
+
+    @staticmethod
+    def _env(path, **kwargs):
+        connect = kwargs.setdefault("connect", Libvirt())
+        env = fakes.make_env(path, **kwargs)
+        if isinstance(connect, Libvirt):
+            connect.env = env
+        return env
+
+    def __call__(self, prepare=None, selinux="enforcing", **kwargs):
+        path = self._path()
+        build = _small(path, selinux)
+        if prepare is not None:
+            prepare(build)
+        return self._env(path, **kwargs)
+
+    def reference(self, prepare=None, fresh=True, **kwargs):
+        """The env of a whole reference host"""
+        path = self._path()
+        env = self._env(path, **kwargs)
+        build = fakes.SysfsBuilder(env.root, env)
+        build.reference_host(fresh=fresh)
+        if prepare is not None:
+            prepare(build)
+        return env
+
+
+@pytest.fixture(name="hosts")
+def _hosts(tmp_path, monkeypatch):
+    # A simulated crash copies the files as they are, synced or not
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    yield Hosts(tmp_path)
+    shutil.rmtree(tmp_path)
+
+
+def _installed(build):
+    """The state that install-hooks leaves"""
+    for path in (HOOKS, QEMU_D):
+        build.mkdir(path)
+    build.write(HOOK, PACKAGED, 0o755)
+
+
+def _hook_file(data, mode=0o755):
+    """For Hosts: ``data`` is the hook in qemu.d"""
+
+    def prepare(build):
+        build.write(HOOK, data, mode)
+
+    return prepare
+
+
+def _files(*names, mode=0o755):
+    """For Hosts: the current hook, and small scripts ``names`` beside it"""
+
+    def prepare(build):
+        _installed(build)
+        for name in names:
+            build.write(name, FOREIGN, mode)
+
+    return prepare
+
+
+def _run(env, *argv, wanted=hostcli.EXIT_OK):
+    """Run bluevm-host and return its standard output"""
+    code, out, err = fakes.run_cli(env, argv)
+    assert code == wanted, "%s: exit %s\n%s%s" % (argv, code, out, err)
+    return out
+
+
+def _json(env, *argv, wanted=hostcli.EXIT_OK):
+    return json.loads(_run(env, *argv, "--json", wanted=wanted))
+
+
+def _plan(env, command, wanted=hostcli.EXIT_OK):
+    return _json(env, command, "--dry-run", wanted=wanted)["plan"]
+
+
+def _applied(env, *argv):
+    """Run a command that changes the host: (its result, the transaction id)"""
+    result = _json(env, *argv)["result"]
+    assert result["state"] == "applied"
+    return result, result["txid"]
+
+
+def _local(env, hostpath):
+    return os.path.join(env.root, hostpath[1:])
+
+
+def _read(env, hostpath):
+    with open(_local(env, hostpath), "rb") as f:
+        return f.read()
+
+
+def _mode(env, hostpath):
+    return os.stat(_local(env, hostpath)).st_mode & 0o7777
+
+
+def _names(env, hostpath):
+    """The names in a directory, or None when it is missing"""
+    path = _local(env, hostpath)
+    return sorted(os.listdir(path)) if os.path.isdir(path) else None
+
+
+def _record(env, txid):
+    return json.loads(_read(env, txn.TxStore.txdir(txid) + "/record.json"))
+
+
+def _systemctl(env, active="active", old=None, **modes):
+    """Script the units of libvirt: the state of virtqemud.service and of libvirtd.service"""
+    units = {name: {"enabled": "enabled", "active": "active"} for name in ("virtqemud.socket",)}
+    for name, state in ((UNIT, active), (OLD_UNIT, old)):
+        if state is not None:
+            units[name] = {"enabled": "enabled", "active": state}
+    fake = fakes.FakeSystemctl(env)
+    fake.script(units=units, **modes)
+    return fake
+
+
+def _reloads(env):
+    return fakes.FakeSystemctl(env).state.load()["reloads"]
+
+
+def _calls(env, name):
+    """The command lines of the tool ``name`` so far"""
+    return [argv for argv in env.runner.calls if os.path.basename(argv[0]) == name]
+
+
+def _codes(plan):
+    return [refusal["code"] for refusal in plan["refusals"]]
+
+
+#############
+# Constants #
+#############
+
+
+def test_bluevm_hooks_constants():
+    # The hook file, the allowlist, the runner and the package agree
+    assert (hooks.HOOKS_DIR, hooks.QEMU_D, hostrun.HOOK_PATH) == (HOOKS, QEMU_D, HOOK)
+    assert PACKAGED.startswith(
+        b"#!/usr/bin/python3 -IB\n" + hooks.MARKER.encode() + b" %d\n" % qemuhook.HOOK_FORMAT
+    )
+    assert hooks.UNITS == (UNIT, OLD_UNIT)
+    assert hooks.MIN_LIBVIRT == getattr(setupcheck, "_MIN_LIBVIRT") == (6, 5, 0)
+    # systemd stops a reload after 45 s; all waits together stay below the
+    # time that a user takes for a hang
+    assert (hooks.SETTLE_SECONDS, hooks.QUESTION_SECONDS, hooks.NAMES_SECONDS) == (120, 20, 5)
+    assert hooks.QUESTION_SECONDS < hostrun.LIBVIRT_DEADLINE_SECONDS
+
+
+def test_bluevm_hooks_change_ids():
+    # remove-hooks never reloads libvirt, and each command stays in its class
+    install = {"dir:" + HOOKS, "dir:" + QEMU_D, "strays:" + QEMU_D, "file:" + HOOK}
+    assert set(txn.OPERATION_CHANGE_IDS["remove-hooks"]) == install
+    assert set(txn.OPERATION_CHANGE_IDS["install-hooks"]) == install | {"service-reload"}
+    for command in ("install-hooks", "remove-hooks"):
+        assert txn.MANUAL_REMOVAL[command] == "sudo rm -f " + HOOK
+
+
+#################
+# install-hooks #
+#################
+
+
+@pytest.mark.parametrize("selinux", ["enforcing", "permissive", "disabled"])
+def test_bluevm_hooks_install(hosts, selinux):
+    env = hosts.reference(lambda build: build.selinux(selinux))
+    start = fakes.host_tree(env.root)
+    _systemctl(env)
+    result, txid = _applied(env, *INSTALL)
+    # The packaged bytes, and nothing else
+    assert _read(env, HOOK) == PACKAGED
+    assert (_names(env, HOOKS), _names(env, QEMU_D)) == (["qemu.d"], ["bluevm"])
+    assert [_mode(env, path) for path in (HOOKS, QEMU_D, HOOK)] == [0o755] * 3
+    # The installed copy has tested itself, and libvirt was reloaded once
+    assert _calls(env, "bluevm") == [SELF_TEST] * 2
+    assert [argv for argv in _calls(env, "systemctl") if argv[1] != "show"] == [RELOAD]
+    assert _reloads(env) == [UNIT]
+    label = ["/usr/bin/restorecon", "-n", "-v", HOOK]
+    assert (label in _calls(env, "restorecon")) == (selinux != "disabled")
+    assert "%s was reloaded; libvirt uses the hook from now on." % UNIT in result["messages"]
+    record = _record(env, txid)
+    assert record["from_source"] is False
+    assert [step["kind"] for step in record["steps"]] == ["dir", "dir", "hook", "service-reload"]
+    assert record["steps"][2]["content_sha256"] == SHA256
+    assert record["steps"][3]["reloaded"] == [UNIT]
+    out = _run(env, "history", txid)
+    assert "Reloaded: " + UNIT in out
+    # A second run finds nothing to do, and changes nothing
+    code, out, _err = fakes.assert_read_only(env, INSTALL)
+    assert (code, out) == (0, "Nothing to do.\n")
+    # The rollback leaves a clean host, and libvirt alone
+    calls = len(_calls(env, "systemctl"))
+    preview = _json(env, "rollback", txid, "--dry-run")["plan"]
+    assert [change["action"] for change in preview["changes"]] == ["remove"] * 3
+    assert any("needs no reload" in note for note in preview["notes"])
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == start
+    assert len(_calls(env, "systemctl")) == calls
+
+
+def test_bluevm_hooks_install_text(hosts):
+    # What the user reads before the confirmation: libvirt will be reloaded
+    env = hosts()
+    out = _run(env, "install-hooks", "--dry-run")
+    assert "Do not start a VM until this command has finished" in out
+    assert "waits up to 120 s" in out
+    assert "The hook acts only on VMs with blueVM metadata. Running VMs keep running." in out
+    # A stopped libvirt finds the hook when it starts: no warning, no reload
+    for state in ("inactive", "failed", None):
+        env = hosts()
+        _systemctl(env, active=state)
+        out = _run(env, "install-hooks", "--dry-run")
+        assert "libvirt is not running now; it finds the hook when it starts." in out
+        assert "Do not start a VM" not in out
+    # Nobody can tell without systemctl
+    env = hosts(lambda build: build.remove("/usr/bin/systemctl"))
+    assert "Do not start a VM" in _run(env, "install-hooks", "--dry-run")
+
+
+def test_bluevm_hooks_confirmation(hosts):
+    env = hosts()
+    start = fakes.host_tree(env.root)
+    assert "Refusing to change" in fakes.run_cli(env, ["install-hooks"])[2]
+    env = hosts(tty_answers=["n"])
+    _run(env, "install-hooks", wanted=hostcli.EXIT_NOT_CONFIRMED)
+    assert fakes.host_tree(env.root) == start
+    env = hosts(tty_answers=["y"])
+    _run(env, "install-hooks")
+    assert _read(env, HOOK) == PACKAGED
+    env = hosts(euid=1000)
+    _run(env, *INSTALL, wanted=hostcli.EXIT_NEEDS_ROOT)
+    assert fakes.host_tree(env.root) == start
+
+
+def test_bluevm_hooks_update(hosts):
+    # A hook that libvirt already runs is replaced: used at once, so no
+    # reload, which could only harm a VM that is starting
+    env = hosts(_hook_file(OLD_HOOK))
+    start = fakes.host_tree(env.root)
+    plan = _plan(env, "install-hooks")
+    assert "libvirt uses the new hook from the next VM start on." in plan["notes"]
+    assert not [note for note in plan["notes"] if "Do not start" in note]
+    assert plan["backup_bytes"] == len(OLD_HOOK)
+    details = [change["details"] for change in plan["changes"]]
+    assert details[0] == ["It is there."]
+    assert hashlib.sha256(OLD_HOOK).hexdigest() in details[3][0]
+    assert details[4] == ["Not needed: libvirt knows the hook."]
+    _result, txid = _applied(env, *INSTALL)
+    assert _read(env, HOOK) == PACKAGED
+    assert [step["kind"] for step in _record(env, txid)["steps"]] == ["hook"]
+    assert _reloads(env) == []
+    backup = txn.TxStore.txdir(txid) + "/backup/0-0.bin"
+    assert _read(env, backup) == OLD_HOOK
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == start
+    assert _read(env, HOOK) == OLD_HOOK
+
+
+@pytest.mark.parametrize(
+    ("mode", "reloads"),
+    [(0o644, [UNIT]), (0o600, [UNIT]), (0o744, []), (0o775, []), (0o777, [])],
+)
+def test_bluevm_hooks_install_repairs_mode(hosts, mode, reloads):
+    # A hook that is not executable is a first hook for libvirt
+    env = hosts(_hook_file(PACKAGED, mode))
+    _applied(env, *INSTALL)
+    assert (_mode(env, HOOK), _reloads(env)) == (0o755, reloads)
+
+
+def test_bluevm_hooks_install_repairs_label(hosts):
+    env = hosts(_installed)
+    fakes.FakeRestorecon.mislabel(env, HOOK)
+    _applied(env, *INSTALL)
+    assert _reloads(env) == []
+    assert "Nothing to do." in _run(env, *INSTALL)
+
+
+class _Watch(fakes.FaultPlan):
+    """
+    A FaultPlan that looks at each point at what libvirt would run now.
+    ``failing`` is the arguments of at() for a fault, if any.
+    """
+
+    def __init__(self, failing=None):
+        super().__init__()
+        self.found = set()
+        if failing is not None:
+            self.at(*failing)
+
+    def hit(self, point, path, env):
+        for name in _names(env, QEMU_D) or ():
+            content = _read(env, QEMU_D + "/" + name)
+            self.found.add((name, hashlib.sha256(content).hexdigest(), _mode(env, HOOK)))
+        super().hit(point, path, env)
+
+
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize("failing", [None, "label", "verify"])
+def test_bluevm_hooks_no_other_file(hosts, update, failing):
+    # Never a temp file in qemu.d, nor a file that is written halfway: each
+    # fault point of the commands and of their undos sees only whole hooks
+    old = OLD_HOOK if update else PACKAGED
+    whole = {("bluevm", hashlib.sha256(data).hexdigest(), 0o755) for data in (PACKAGED, old)}
+    env = hosts(_hook_file(OLD_HOOK) if update else None)
+    env.faults = _Watch(failing and (failing, 1, HOOK))
+    if failing:
+        _run(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)
+        assert (_names(env, QEMU_D) or []) == (["bluevm"] if update else [])
+    else:
+        _result, txid = _applied(env, *INSTALL)
+        _run(env, "rollback", txid, "--yes")
+        _applied(env, *INSTALL)
+        _result, txid = _applied(env, *REMOVE)
+        _run(env, "rollback", txid, "--yes")
+    # The watch has seen the new hook and the old one, and nothing else
+    assert env.faults.found == whole
+
+
+@pytest.mark.parametrize("euid", [0, 1000])
+def test_bluevm_hooks_digest(hosts, euid):
+    # Root and an unprivileged user get the same plan on any host, and what
+    # only root can see is not in it
+    preparations = [
+        None,
+        _installed,
+        _hook_file(OLD_HOOK),
+        _hook_file(PACKAGED, 0o644),
+        _files(STRAY, QEMU_D + "/other"),
+    ]
+    for command, digest in (("install-hooks", INSTALL_DIGEST), ("remove-hooks", REMOVE_DIGEST)):
+        plans = [_plan(hosts(prepare, euid=euid), command) for prepare in preparations]
+        plans += [
+            _plan(hosts.reference(fresh=fresh, euid=euid), command) for fresh in (True, False)
+        ]
+        for plan in plans:
+            assert [
+                [change[name] for name in ("id", "kind", "action", "target", "params")]
+                for change in plan["changes"]
+            ] == digest
+            assert plan["complete_view"] is (euid == 0)
+            text = json.dumps(plan)
+            assert (STRAY in text) == (euid == 0 and plan is plans[4])
+            needs_root = "Needs root to check: %s." % HOOKS
+            assert (needs_root in plan["notes"]) == (euid != 0)
+        assert len({plan["digest"] for plan in plans}) == 1
+
+
+# The changes of both commands: facts that everybody can read
+INSTALL_DIGEST = [
+    ["dir:" + HOOKS, "dir", "ensure", HOOKS, {"mode": 0o755}],
+    ["dir:" + QEMU_D, "dir", "ensure", QEMU_D, {"mode": 0o755}],
+    ["strays:" + QEMU_D, "strays", "remove", QEMU_D, {"pattern": ".bluevm-*"}],
+    ["file:" + HOOK, "file", "ensure", HOOK, {"sha256": SHA256, "mode": 0o755}],
+    [
+        "service-reload",
+        "service-reload",
+        "reload",
+        "%s %s" % (UNIT, OLD_UNIT),
+        {"units": [UNIT, OLD_UNIT]},
+    ],
+]
+_WHEN = {"when": "created-by-bluevm-and-empty"}
+REMOVE_DIGEST = [
+    ["file:" + HOOK, "file", "remove", HOOK, {}],
+    ["strays:" + QEMU_D, "strays", "remove", QEMU_D, {"pattern": ".bluevm-*"}],
+    ["dir:" + QEMU_D, "dir", "remove", QEMU_D, _WHEN],
+    ["dir:" + HOOKS, "dir", "remove", HOOKS, _WHEN],
+]
+
+
+@pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
+def test_bluevm_hooks_strays(hosts, command):
+    # Both commands remove the leftovers that libvirt would run, and only them
+    kept = QEMU_D + "/.bluevm-notes"
+    link = QEMU_D + "/.bluevm-link"
+
+    def prepare(build):
+        _files(STRAY, QEMU_D + "/other")(build)
+        build.write(kept, "not executable\n")
+        build.symlink(link, QEMU_D + "/other")
+
+    env = hosts(prepare)
+    plan = _plan(env, command)
+    [strays] = [change for change in plan["changes"] if change["kind"] == "strays"]
+    assert strays["details"] == [STRAY]
+    assert plan["backup_bytes"] == len(FOREIGN) + (len(PACKAGED) if command == REMOVE[0] else 0)
+    _result, txid = _applied(env, command, "--yes")
+    left = [".bluevm-link", ".bluevm-notes", "other"]
+    assert _names(env, QEMU_D) == sorted(left + (["bluevm"] if command == INSTALL[0] else []))
+    assert _reloads(env) == []
+    # The hook goes before them, so that VMs can start as soon as possible
+    kinds = [step["kind"] for step in _record(env, txid)["steps"]]
+    assert kinds == (["hook", "file"] if command == REMOVE[0] else ["file"])
+    # The removal of a leftover is final
+    _run(env, "rollback", txid, "--yes")
+    assert _names(env, QEMU_D) == sorted(left + ["bluevm"])
+
+
+#################
+# The self-test #
+#################
+
+
+def test_bluevm_hooks_tripwire(hosts):
+    # R2-tests-NF-C: the copy has classes of its own, and a copy that reaches
+    # for the real host is a violation like the module that does
+    env = hosts(_installed)
+    copy = fakes.load_hook_copy(_local(env, HOOK))
+    assert copy["HookTripwire"] is not qemuhook.HookTripwire
+    with fakes.expect_violations("HookTripwire"):
+        with pytest.raises(copy["HookTripwire"]):
+            copy["PoolIO"]("/")
+
+
+@pytest.mark.parametrize("update", [False, True])
+@pytest.mark.parametrize(
+    "broken",
+    ["raise RuntimeError('no')", "if:", "def self_test(_io, _out): return 1", "del self_test"],
+)
+def test_bluevm_hooks_broken_copy(hosts, update, broken):
+    # The self-test is the installed copy itself. One that does not run never
+    # stays: no VM of this computer would start with it
+    def prepare(build):
+        build.write(SOURCE, PACKAGED + b"\n%s\n" % broken.encode())
+        if update:
+            build.write(HOOK, OLD_HOOK, 0o755)
+
+    env = hosts(prepare)
+    start = fakes.host_tree(env.root)
+    result = _json(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)["result"]
+    assert result["state"] == "failed-restored"
+    assert "The self-test of the installed hook failed: " in "\n".join(result["messages"])
+    assert fakes.host_tree(env.root) == start
+    assert (_calls(env, "bluevm"), _reloads(env)) == ([SELF_TEST], [])
+
+
+def _answering(name, answer):
+    """The runner= of make_env() whose tool ``name`` gives answer(argv, its simulator)"""
+
+    def factory(env):
+        usual = fakes.SIMULATORS[name](env)
+        return fakes.FakeRunner(env, handlers={name: lambda argv, _input: answer(argv, usual)})
+
+    return factory
+
+
+REPORT = {"hook_format": 1, "page_sizes_kib": [2048], "inventory": {"errors": []}}
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        "",
+        "OK",
+        "null",
+        "[]",
+        "{}",
+        dict(REPORT, hook_format=2),
+        dict(REPORT, page_sizes_kib=None),
+        dict(REPORT, inventory=[]),
+        dict(REPORT, inventory={}),
+        dict(REPORT, inventory={"errors": "none"}),
+    ],
+)
+def test_bluevm_hooks_self_test_output(hosts, report):
+    # Exit status 0 is not enough: the output must be that of this hook
+    output = report if isinstance(report, str) else json.dumps(report)
+    env = hosts(runner=_answering("bluevm", lambda argv, _s: fakes.command_result(argv, 0, output)))
+    start = fakes.host_tree(env.root)
+    out = _run(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)
+    assert "The self-test of the installed hook failed: " in out
+    assert fakes.host_tree(env.root) == start
+
+
+def test_bluevm_hooks_self_test_hangs(hosts):
+    def hang(argv, _simulator):
+        raise hostrun.CommandTimeout(fakes.command_result(argv, -9))
+
+    env = hosts(runner=_answering("bluevm", hang))
+    start = fakes.host_tree(env.root)
+    out = _run(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)
+    assert "The self-test of the installed hook failed: " in out
+    assert "did not finish in time" in out
+    assert fakes.host_tree(env.root) == start
+
+
+def test_bluevm_hooks_self_test_other_file(hosts, monkeypatch):
+    # What another program puts there after bluevm-host is never started
+    apply = hooks.HookStep.apply
+
+    def apply_then_change(step, env, txdir):
+        apply(step, env, txdir)
+        fakes.SysfsBuilder(env.root, env).write(HOOK, FOREIGN, 0o755)
+
+    monkeypatch.setattr(hooks.HookStep, "apply", apply_then_change)
+    env = hosts(_hook_file(OLD_HOOK))
+    out = _run(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)
+    assert "%s does not have the expected content, mode and owner." % HOOK in out
+    assert _calls(env, "bluevm") == []
+    assert _read(env, HOOK) == OLD_HOOK
+
+
+def test_bluevm_hooks_self_test_inventory(hosts):
+    # A disk that the hook cannot find in sysfs is no reason to go without
+    # a hook: it refuses some devices then, and the user is told
+    def prepare(build):
+        build.write("/proc/self/mountinfo", "36 1 8:77 / / rw - ext4 /dev/sdz1 rw\n")
+
+    env = hosts(prepare)
+    result, _txid = _applied(env, *INSTALL)
+    [warning] = [message for message in result["messages"] if message.startswith("Warning: ")]
+    assert "refuses some VM devices (see 'bluevm-host check'): " in warning
+    assert "8:77" in warning
+
+
+############
+# Refusals #
+############
+
+
+def _refusals(env, command):
+    """[(code, message, advice)] of a command that is refused, with --yes too, and writes nothing"""
+    for argv in ((command, "--dry-run"), (command, "--yes")):
+        code, out, err = fakes.assert_read_only(env, [*argv, "--json"])
+        assert code == hostcli.EXIT_REFUSED, out + err
+    return [
+        (item["code"], item["message"], item["advice"] or "")
+        for item in json.loads(out)["plan"]["refusals"]
+    ]
+
+
+def _refusal(env, command, code):
+    """The message and the advice of the only refusal, which must be ``code``"""
+    [(found, message, advice)] = _refusals(env, command)
+    assert found == code, message
+    return message, advice
+
+
+def _link(path, target):
+    """For Hosts: ``path`` is a link to the directory ``target``, which holds a hook of blueVM"""
+
+    def prepare(build):
+        build.mkdir(target)
+        build.symlink(path, target)
+        build.write(path + ("/bluevm" if path == QEMU_D else "/qemu.d/bluevm"), PACKAGED, 0o755)
+
+    return prepare
+
+
+def _unsafe_mode(path, mode):
+    def prepare(build):
+        _installed(build)
+        build.mkdir(path, mode)
+
+    return prepare
+
+
+def _no_directory(build):
+    build.write(QEMU_D, "a file\n")
+
+
+UNSAFE = {
+    "link-hooks": _link(HOOKS, "/srv/hooks"),
+    "link-qemu.d": _link(QEMU_D, "/srv/hooks"),
+    "file": _no_directory,
+    "mode-hooks": _unsafe_mode(HOOKS, 0o775),
+    "mode-qemu.d": _unsafe_mode(QEMU_D, 0o777),
+}
+
+
+@pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
+@pytest.mark.parametrize("name", UNSAFE)
+def test_bluevm_hooks_unsafe_path(hosts, command, name):
+    env = hosts(UNSAFE[name])
+    message, advice = _refusal(env, command, "unsafe-path")
+    assert (HOOKS if name.endswith("-hooks") else QEMU_D) in message
+    assert "%s and %s must be directories, no links" % (QEMU_D, HOOKS) in advice
+    # The hook itself can still be removed by hand
+    assert ("'sudo rm -f %s'" % HOOK in advice) == (command == "remove-hooks")
+
+
+def _foreign_link(build):
+    # Even a link to blueVM's own file: an update of the package would then
+    # change what libvirt runs, without the self-test (O-16)
+    build.write("/srv/hook.py", PACKAGED, 0o755)
+    build.symlink(HOOK, "/srv/hook.py")
+
+
+FOREIGN_FILES = {
+    "script": (_hook_file(FOREIGN), "-f"),
+    "empty": (_hook_file(b""), "-f"),
+    "mentions": (_hook_file(b"#!/bin/sh\n# see # bluevm-hook-format: 1\n"), "-f"),
+    "link": (_foreign_link, "-f"),
+    "directory": (lambda build: build.mkdir(HOOK), "-r"),
+}
+
+
+@pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
+@pytest.mark.parametrize("name", FOREIGN_FILES)
+def test_bluevm_hooks_foreign(hosts, command, name):
+    # Somebody else's file is never written nor removed
+    prepare, option = FOREIGN_FILES[name]
+    message, advice = _refusal(hosts(prepare), command, "foreign-hook")
+    assert message == "%s was not written by bluevm-host; it is left as it is." % HOOK
+    assert "'sudo rm %s %s'" % (option, HOOK) in advice
+
+
+@pytest.mark.parametrize("version", ["missing", "6.4.0", "5.10.0"])
+def test_bluevm_hooks_no_libvirt(hosts, version):
+    env = hosts()
+    fakes.FakeVirtqemud(env).set_version(version)
+    message, advice = _refusal(env, "install-hooks", "no-libvirt")
+    if version == "missing":
+        assert message == "libvirt is not installed, or it does not tell its version."
+    else:
+        text = "libvirt %s does not run hooks in %s; 6.5.0 does."
+        assert message == text % (version, QEMU_D)
+    assert "'bluevm-host check'" in advice
+
+
+def test_bluevm_hooks_oldest_libvirt(hosts):
+    env = hosts()
+    fakes.FakeVirtqemud(env).set_version("6.5.0")
+    _applied(env, *INSTALL)
+
+
+BAD_PACKAGES = {
+    "no-IB": PACKAGED.replace(b"python3 -IB\n", b"python3\n", 1),
+    "format": PACKAGED.replace(hooks.MARKER.encode() + b" 1", hooks.MARKER.encode() + b" 2", 1),
+    "constant": PACKAGED.replace(b"\nHOOK_FORMAT = 1\n", b"\nHOOK_FORMAT = 2\n", 1),
+    "empty": b"",
+}
+
+
+@pytest.mark.parametrize("name", list(BAD_PACKAGES) + ["missing"])
+def test_bluevm_hooks_bad_package(hosts, name):
+    def prepare(build):
+        if name == "missing":
+            build.remove(SOURCE)
+        else:
+            assert BAD_PACKAGES[name] != PACKAGED
+            build.write(SOURCE, BAD_PACKAGES[name])
+
+    message, advice = _refusal(hosts(prepare), "install-hooks", "bad-package")
+    assert message.startswith("The hook of this blueVM cannot be used: %s: " % SOURCE)
+    assert advice == "Install blueVM again."
+
+
+@pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
+def test_bluevm_hooks_container(hosts, command):
+    def prepare(build):
+        _hook_file(OLD_HOOK)(build)
+        build.write("/run/.containerenv", "")
+
+    _refusal(hosts(prepare), command, "container")
+
+
+def _trust_walks(monkeypatch):
+    """The paths that hostrun.code_trusted() looks at from now on"""
+    seen = []
+    walk = hostrun.code_trusted
+    real = os.lstat
+
+    def lstat(path, **kwargs):
+        seen.append(os.path.normpath(path))
+        return real(path, **kwargs)
+
+    def recorded(env, hostpath):
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "lstat", lstat)
+            return walk(env, hostpath)
+
+    monkeypatch.setattr(hostrun, "code_trusted", recorded)
+    return seen
+
+
+def test_bluevm_hooks_from_source(hosts):
+    # A checkout in a home directory: the code that libvirt then runs as
+    # root belongs to somebody else
+    def prepare(build):
+        build.mkdir(fakes.CODE_DIR, 0o775)
+
+    env = hosts(prepare)
+    message, advice = _refusal(env, "install-hooks", "from-source-required")
+    text = "Not only root can change %s, and libvirt runs the hook as root." % SOURCE
+    assert message == text
+    assert "add --from-source if you trust these files" in advice
+    # The choice is in the warnings and in the record
+    assert text in _json(env, "install-hooks", "--from-source", "--dry-run")["plan"]["warnings"]
+    _result, txid = _applied(env, "install-hooks", "--from-source", "--yes")
+    record = _record(env, txid)
+    assert (record["from_source"], record["argv"][1]) == (True, "--from-source")
+    # Files of another user than root; the plan of an ordinary user says so
+    # too. Nobody runs such a virtqemud to ask for its version either.
+    env = hosts(trusted_uid=os.getuid() + 1, euid=1000)
+    refusals = _refusals(env, "install-hooks")
+    assert [code for code, *_rest in refusals] == ["no-libvirt", "from-source-required"]
+    assert refusals[1][1] == text
+
+
+def test_bluevm_hooks_from_source_not_needed(hosts, monkeypatch):
+    env = hosts()
+    seen = _trust_walks(monkeypatch)
+    assert _plan(env, "install-hooks")["warnings"] == []
+    # The hook and all directories above it, up to the fake root
+    assert {_local(env, SOURCE), _local(env, "/usr"), env.root} <= set(seen)
+    assert {path for path in seen if not (path + "/").startswith(env.root + "/")} == set()
+    # An option that is not needed does no harm
+    _result, txid = _applied(env, "install-hooks", "--from-source", "--yes")
+    assert _record(env, txid)["from_source"] is True
+
+
+def test_bluevm_hooks_all_refusals(hosts):
+    # All at once, so that the user does not find them one after the other
+    def prepare(build):
+        _hook_file(FOREIGN)(build)
+        build.write("/run/.containerenv", "")
+        build.write(SOURCE, b"")
+        build.mkdir(fakes.CODE_DIR, 0o777)
+
+    env = hosts(prepare, **_policy(denied={CALLER: ["file:execute"]}))
+    fakes.FakeVirtqemud(env).set_version("missing")
+    assert [code for code, *_rest in _refusals(env, "install-hooks")] == [
+        "container",
+        "no-libvirt",
+        "foreign-hook",
+        "bad-package",
+        "selinux-hook-denied",
+        "from-source-required",
+    ]
+
+
+###########
+# SELinux #
+###########
+
+CALLER = "system_u:system_r:virtqemud_t:s0"
+# A domain of its own for hooks, which Fedora 45 does not have
+HOOK_DOMAIN = "system_u:system_r:virt_hook_exec_t:s0"
+
+
+def _policy(domain=CALLER, denied=None, permissive=()):
+    """
+    The seams of make_env() for a policy: the ``domain`` that a hook runs
+    in, what is ``denied``, {source: ["class:permission"]}, and the
+    ``permissive`` sources. No domain: the policy gives no answer.
+    """
+
+    def access(scon, _tcon, tclass, perms):
+        names = (denied or {}).get(scon, ())
+        missing = [perm for perm in perms if "%s:%s" % (tclass, perm) in names]
+        return hostrun.AccessDecision(missing, permissive=scon in permissive)
+
+    return {"selinux_access": access, "selinux_create": lambda *_args: domain}
+
+
+EXECUTE = ["file:execute", "file:execute_no_trans", "file:map"]
+# As Fedora 45 ships it: the policy has no rule for hooks, and the domain of
+# libvirt is permissive
+FEDORA = _policy(denied={CALLER: EXECUTE}, permissive=[CALLER])
+DENIED = _policy(denied={CALLER: ["file:execute_no_trans"]})
+SILENT = _policy(domain=None)
+
+UNVERIFIED_TEXT = (
+    "libvirt would run the hook in the SELinux domain virt_hook_exec_t, not virtqemud_t; "
+    "bluevm-host cannot verify that the hook works there."
+)
+SILENT_TEXT = "The SELinux policy does not tell whether libvirt may run hooks."
+
+
+def _enforce(value):
+    """For Hosts: the content of the enforce file, None for one that nobody can read"""
+
+    def prepare(build):
+        build.remove("/sys/fs/selinux/enforce")
+        if value is None:
+            build.mkdir("/sys/fs/selinux/enforce")
+        else:
+            build.write("/sys/fs/selinux/enforce", value)
+
+    return prepare
+
+
+@pytest.mark.parametrize(
+    ("policy", "code", "text"),
+    [
+        (DENIED, "denied", "denied: file:execute_no_trans in the domain virtqemud_t"),
+        (_policy(denied={CALLER: ["file:open"]}), "denied", "denied: file:open"),
+        (_policy(HOOK_DOMAIN), "unverified", UNVERIFIED_TEXT),
+        (
+            _policy(HOOK_DOMAIN, denied={CALLER: ["file:getattr"]}, permissive=[CALLER]),
+            "unverified",
+            UNVERIFIED_TEXT,
+        ),
+        (_policy(HOOK_DOMAIN, denied={CALLER: ["file:open"]}), "denied", "denied: file:open"),
+        (
+            _policy(HOOK_DOMAIN, denied={HOOK_DOMAIN: ["file:entrypoint"]}, permissive=[CALLER]),
+            "denied",
+            "denied: file:entrypoint in the domain virt_hook_exec_t",
+        ),
+        (SILENT, "unverified", SILENT_TEXT),
+    ],
+)
+def test_bluevm_hooks_selinux_refusals(hosts, policy, code, text):
+    message, advice = _refusal(hosts(**policy), "install-hooks", "selinux-hook-" + code)
+    assert text in message
+    assert "Look for an update" in advice
+    # Leaving is always possible
+    _applied(hosts(_installed, **policy), *REMOVE)
+
+
+@pytest.mark.parametrize("value", ["1", "0\n", "?", None])
+def test_bluevm_hooks_selinux_silent(hosts, value):
+    # S-R3-01: a loaded policy without an answer is refused, whatever its
+    # mode, and also when nobody can tell the mode
+    env = hosts(_enforce(value), **SILENT)
+    assert _refusal(env, "install-hooks", "selinux-hook-unverified")[0] == SILENT_TEXT
+
+
+def test_bluevm_hooks_selinux_no_refusal(hosts):
+    # Without SELinux there is no policy that could keep libvirt from it
+    env = hosts(selinux="disabled", **SILENT)
+    _applied(env, *INSTALL)
+    # Fedora 45 as it is; "map" is not needed at all
+    for policy in (FEDORA, _policy(denied={CALLER: ["file:map"]})):
+        env = hosts(**policy)
+        _applied(env, *INSTALL)
+
+
+##############
+# The reload #
+##############
+
+
+def _reloading(connect, answer=None):
+    """
+    Seams of make_env(): ``connect``, whose list ``asked`` also gets every
+    reload, and a systemctl; answer(argv) may give another result than it
+    """
+
+    def systemctl(argv, usual):
+        if argv[1] != "show":
+            connect.asked.append("reload")
+        return (answer and answer(argv)) or usual(argv, None)
+
+    return {"connect": connect, "runner": _answering("systemctl", systemctl)}
+
+
+QUESTION = ["connect", "list"]
+NOT_RUNNING = "libvirt is not running now; it finds the hook when it starts."
+
+
+@pytest.mark.parametrize(
+    ("active", "old", "reloads"),
+    [
+        ("inactive", None, []),
+        ("failed", None, []),
+        ("deactivating", None, []),
+        (None, None, []),
+        (None, "active", [OLD_UNIT]),
+        ("active", "inactive", [UNIT]),
+        ("active", "active", [UNIT, OLD_UNIT]),
+    ],
+)
+def test_bluevm_hooks_reload_units(hosts, active, old, reloads):
+    # A libvirt that is not running is left alone: no question, which would
+    # start it, no reload and no warning
+    connect = Libvirt()
+    env = hosts(**_reloading(connect))
+    _systemctl(env, active, old)
+    result, txid = _applied(env, *INSTALL)
+    assert _reloads(env) == reloads
+    assert connect.asked == [*QUESTION, "reload"] * len(reloads)
+    assert (NOT_RUNNING in result["messages"]) == (not reloads)
+    assert _record(env, txid)["steps"][-1]["reloaded"] == reloads
+    out = _run(env, "history", txid)
+    assert ("Reloaded: " + ", ".join(reloads) if reloads else "No unit was reloaded") in out
+
+
+def _unclear():
+    """An answer with a VM whose state libvirt cannot tell, which is no VM that is gone"""
+    return [Domain("unclear", _error(libvirt.VIR_ERR_INTERNAL_ERROR))]
+
+
+@pytest.mark.parametrize(
+    ("answers", "timeouts"),
+    [
+        ([["win11"], ["win11", "other"]], 0),
+        # libvirt says nothing while a prepare hook runs
+        ([], 2),
+        ([ConnectionRefusedError("no"), libvirt.libvirtError("no")], 0),
+        ([_unclear(), ["win11"]], 0),
+    ],
+)
+def test_bluevm_hooks_reload_waits(hosts, answers, timeouts):
+    # A reload while a VM is starting would make that start fail
+    connect = Libvirt(*answers)
+    deadline = fakes.InlineDeadline(timeouts)
+    env = hosts(call_with_deadline=deadline, **_reloading(connect))
+    result, _txid = _applied(env, *INSTALL)
+    assert connect.asked == QUESTION * (3 - timeouts) + ["reload"]
+    assert deadline.calls == [hooks.QUESTION_SECONDS] * 3
+    assert "Waited 4 s until no VM was starting." in result["messages"]
+    assert _reloads(env) == [UNIT]
+
+
+def test_bluevm_hooks_reload_at_once(hosts):
+    result, _txid = _applied(hosts(), *INSTALL)
+    assert not [message for message in result["messages"] if message.startswith("Waited")]
+
+
+def test_bluevm_hooks_reload_while_libvirt_starts(hosts):
+    # systemd drops the reload of a unit that is still starting, with exit
+    # status 0: that would prove nothing
+    connect = Libvirt((), (), lambda: _systemctl(env) and None)
+    env = hosts(**_reloading(connect))
+    _systemctl(env, "activating")
+    _result, txid = _applied(env, *INSTALL)
+    # The third answer comes from a libvirt that is up; the state is asked
+    # before each question, so the fourth is the first that counts
+    assert connect.asked == QUESTION * 4 + ["reload"]
+    assert _record(env, txid)["steps"][-1]["reloaded"] == _reloads(env) == [UNIT]
+
+
+def _undone(env, *asked):
+    """
+    install-hooks fails and leaves the host as it was; the message. ``asked``
+    is what libvirt was asked and told, if given.
+    """
+    start = fakes.host_tree(env.root)
+    result = _json(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)["result"]
+    assert result["state"] == "failed-restored"
+    assert fakes.host_tree(env.root) == start
+    if asked:
+        assert env.connect.asked == list(asked)
+    message, restored, *_rest = result["messages"]
+    assert restored == "The previous state was restored."
+    return message
+
+
+def test_bluevm_hooks_reload_limit(hosts):
+    # Not for ever: then the hook goes away again, and libvirt was never told
+    env = hosts(**_reloading(Libvirt(*[["win11", "a\nb"]] * 100)))
+    begin = env.monotonic()
+    message = _undone(env, *QUESTION * 61)
+    assert env.monotonic() - begin == hooks.SETTLE_SECONDS
+    assert "libvirt could not be reloaded within 120 s" in message
+    assert "(these VMs are starting: a\\x0ab, win11)" in message
+    assert message.endswith("Try again when no VM is starting.")
+    [txid] = fakes.txid_dirs(env.root)
+    assert _record(env, txid)["steps"][-1]["untouched"] is True
+
+
+def test_bluevm_hooks_reload_limit_without_answer(hosts):
+    # Each question may take 20 s itself
+    def slow(_question, seconds):
+        env.sleep(seconds)
+        raise hostrun.LibvirtTimeout("libvirt did not answer.")
+
+    env = hosts(call_with_deadline=slow, **_reloading(Libvirt()))
+    begin = env.monotonic()
+    message = _undone(env)
+    assert "(libvirt gives no answer: libvirt did not answer)" in message
+    assert hooks.SETTLE_SECONDS <= env.monotonic() - begin <= hooks.SETTLE_SECONDS + 22
+
+
+def test_bluevm_hooks_reload_cancelled(hosts):
+    # The user need not wait for the limit
+    def cancel():
+        env.cancel = "SIGTERM"
+        return ["win11"]
+
+    env = hosts(**_reloading(Libvirt(["win11"], cancel)))
+    start = fakes.host_tree(env.root)
+    out = _run(env, *INSTALL, wanted=hostcli.EXIT_FAILED_RESTORED)
+    assert "Cancelled by SIGTERM; the previous state was restored." in out
+    assert fakes.host_tree(env.root) == start
+    assert env.connect.asked == QUESTION * 2
+
+
+def test_bluevm_hooks_reload_fails_once(hosts):
+    # A daemon that has just been started ignores the first reload
+    env = hosts(**_reloading(Libvirt()))
+    _systemctl(env, failing_reloads=1)
+    _applied(env, *INSTALL)
+    assert env.connect.asked == [*QUESTION, "reload"] * 2
+    assert _reloads(env) == [UNIT]
+
+
+@pytest.mark.parametrize("old", [None, "active"])
+def test_bluevm_hooks_reload_fails_twice(hosts, old):
+    env = hosts(**_reloading(Libvirt()))
+    _systemctl(env, old=old, failing_reloads=2)
+    # The undo asks and tells libvirt nothing: a hook that is gone is gone
+    message = _undone(env, *[*QUESTION, "reload"] * 2)
+    assert "systemctl try-reload-or-restart %s exited with status 1" % UNIT in message
+    assert _reloads(env) == []
+
+
+def test_bluevm_hooks_reload_second_unit_fails(hosts):
+    env = hosts(**_reloading(Libvirt(), lambda argv: _broken_unit(argv, OLD_UNIT)))
+    _systemctl(env, old="active")
+    assert OLD_UNIT in _undone(env, *[*QUESTION, "reload"] * 3)
+    [txid] = fakes.txid_dirs(env.root)
+    assert _record(env, txid)["steps"][-1]["reloaded"] == [UNIT]
+
+
+def _broken_unit(argv, unit):
+    """systemctl for a unit whose reload always fails; None for anything else"""
+    return fakes.command_result(argv, 1) if argv[1:] == ["try-reload-or-restart", unit] else None
+
+
+def test_bluevm_hooks_reload_libvirt_ends(hosts):
+    # The daemon ends while it is reloaded: it finds the hook at its start
+    def answer(argv):
+        result = _broken_unit(argv, UNIT)
+        if result is not None:
+            _systemctl(env, "inactive")
+        return result
+
+    env = hosts(**_reloading(Libvirt(), answer))
+    result, _txid = _applied(env, *INSTALL)
+    assert env.connect.asked == [*QUESTION, "reload"]
+    assert NOT_RUNNING in result["messages"]
+
+
+def test_bluevm_hooks_reload_unit_removed(hosts):
+    # Exit status 5: the unit is gone since the question
+    def answer(argv):
+        return fakes.command_result(argv, 5) if argv[1] != "show" else None
+
+    env = hosts(**_reloading(Libvirt(), answer))
+    result, _txid = _applied(env, *INSTALL)
+    assert env.connect.asked == [*QUESTION, "reload"]
+    assert NOT_RUNNING in result["messages"]
+
+
+def test_bluevm_hooks_reload_breaks_libvirt(hosts):
+    # The reload worked, but libvirt did not survive it
+    def answer(argv):
+        if argv[1] == "show":
+            return None
+        _systemctl(env, "failed")
+        return fakes.command_result(argv)
+
+    env = hosts(**_reloading(Libvirt(), answer))
+    assert "%s failed after the reload." % UNIT in _undone(env)
+
+
+def test_bluevm_hooks_reload_keeps_the_connection(hosts):
+    # virtqemud stops after two minutes without a client. An open connection
+    # keeps it until the reload has ended.
+    alive = []
+
+    class Connection(Libvirt):
+        def __call__(self):
+            alive.append(self)
+            return _Closing(alive)
+
+    def answer(argv):
+        if argv[1] != "show":
+            assert alive, "the connection was closed before the reload"
+        return None
+
+    env = hosts(**_reloading(Connection(), answer))
+    _applied(env, *INSTALL)
+    assert alive == []
+
+
+class _Closing:
+    """A connection without VMs that takes itself off the list ``alive`` when it is closed"""
+
+    def __init__(self, alive):
+        self.alive = alive
+
+    @staticmethod
+    def listAllDomains():
+        return []
+
+    def __del__(self):
+        self.alive.pop()
+
+
+@pytest.mark.parametrize("output", ["", "ActiveState=\n", "LoadState=loaded\n", "active\n"])
+def test_bluevm_hooks_reload_unclear_state(hosts, output):
+    def answer(argv):
+        return fakes.command_result(argv, 0, output) if argv[1] == "show" else None
+
+    env = hosts(**_reloading(Libvirt(), answer))
+    # Before, the user is told as if libvirt ran
+    assert "Do not start a VM" in _run(env, "install-hooks", "--dry-run")
+    assert "systemctl does not say whether %s runs: " % UNIT in _undone(env)
+    assert env.connect.asked == []
+
+
+def test_bluevm_hooks_reload_without_systemctl(hosts):
+    env = hosts(lambda build: build.remove("/usr/bin/systemctl"))
+    assert "systemctl" in _undone(env)
+
+
+def test_bluevm_hooks_reload_step_json():
+    step = hooks.ServiceReloadStep()
+    step.reloaded = [UNIT]
+    data = json.loads(json.dumps(step.to_json()))
+    assert (data["kind"], data["units"], data["reloaded"]) == (
+        "service-reload",
+        [UNIT, OLD_UNIT],
+        [UNIT],
+    )
+    again = hooks.ServiceReloadStep.from_json(data)
+    assert again.to_json() == step.to_json()
+    # Names of a record end up on a command line of root
+    for name in ("units", "reloaded"):
+        for value in (None, "virtqemud.service", [UNIT, "sshd.service"], [None], [[]]):
+            with pytest.raises(txn.RecordInvalid):
+                hooks.ServiceReloadStep.from_json(dict(data, **{name: value}))
+
+
+################
+# remove-hooks #
+################
+
+
+def _made_by_bluevm(hosts, prepare=None, **kwargs):
+    """The env of a small host on which install-hooks has made the directories, too"""
+    env = hosts(prepare, **kwargs)
+    _applied(env, *INSTALL)
+    env.runner.calls.clear()
+    return env
+
+
+def _dir_details(plan):
+    """{directory: the detail that says what remove-hooks does with it}"""
+    changes = [change for change in plan["changes"] if change["kind"] == "dir"]
+    return {change["target"]: change["details"][0] for change in changes}
+
+
+OWN = "It is removed."
+NOT_OWN = "It stays: no record says that bluevm-host made it."
+IN_USE = "It stays: there is something else in it."
+MISSING = "It is missing."
+
+
+def test_bluevm_hooks_remove(hosts):
+    env = hosts()
+    start = fakes.host_tree(env.root)
+    _applied(env, *INSTALL)
+    installed = fakes.host_tree(env.root)
+    env.runner.calls.clear()
+    plan = _plan(env, "remove-hooks")
+    assert _dir_details(plan) == {HOOKS: OWN, QEMU_D: OWN}
+    assert plan["backup_bytes"] == len(PACKAGED)
+    assert plan["warnings"] == []
+    text = "libvirt stops using the hook at once, without a reload. Running VMs keep running."
+    assert text in plan["notes"]
+    _result, txid = _applied(env, *REMOVE)
+    assert fakes.host_tree(env.root) == start
+    record = _record(env, txid)
+    # The hook goes first: from then on no VM start runs it
+    assert [step["kind"] for step in record["steps"]] == ["hook", "dir", "dir"]
+    # It is not started, and nothing talks to libvirt: a hook that hangs
+    # keeps it from answering, and a reload would wait for it (H-12)
+    assert {argv[0] for argv in env.runner.calls} == {"/usr/bin/restorecon"}
+    assert env.connect.asked == [*QUESTION]
+    # Once more: nothing to do
+    code, out, _err = fakes.assert_read_only(env, REMOVE)
+    assert (code, out) == (0, "Nothing to do.\n")
+    # The rollback brings it back, and says when libvirt does not know it
+    preview = _json(env, "rollback", txid, "--dry-run")["plan"]
+    [note] = [note for note in preview["notes"] if "try-reload-or-restart" in note]
+    assert "'sudo systemctl try-reload-or-restart %s'" % UNIT in note
+    assert "only while no VM is starting" in note
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == installed
+    assert _calls(env, "systemctl") == []
+
+
+def test_bluevm_hooks_remove_nothing(hosts):
+    # On a host that never had it; an ordinary user cannot see that
+    env = hosts()
+    assert _run(env, *REMOVE) == "Nothing to do.\n"
+    env = hosts(euid=1000)
+    out = _run(env, "remove-hooks", "--dry-run")
+    assert "Needs root to check: %s." % HOOKS in out
+    assert "It is" not in out
+    _run(env, *REMOVE, wanted=hostcli.EXIT_NEEDS_ROOT)
+
+
+def test_bluevm_hooks_remove_keeps_directories(hosts):
+    # Somebody else's: no record tells that bluevm-host made them
+    env = hosts(_installed)
+    assert _dir_details(_plan(env, "remove-hooks")) == {HOOKS: NOT_OWN, QEMU_D: NOT_OWN}
+    _applied(env, *REMOVE)
+    assert (_names(env, HOOKS), _names(env, QEMU_D)) == (["qemu.d"], [])
+    # Only the inner one is blueVM's
+    env = _made_by_bluevm(hosts, lambda build: build.mkdir(HOOKS))
+    assert _dir_details(_plan(env, "remove-hooks")) == {HOOKS: NOT_OWN, QEMU_D: OWN}
+    _applied(env, *REMOVE)
+    assert _names(env, HOOKS) == []
+    # Both are, but something else is in use
+    for name, left in ((QEMU_D + "/other", IN_USE), (HOOKS + "/network", OWN)):
+        env = _made_by_bluevm(hosts)
+        fakes.SysfsBuilder(env.root, env).write(name, FOREIGN, 0o755)
+        plan = _plan(env, "remove-hooks")
+        assert _dir_details(plan) == {HOOKS: IN_USE, QEMU_D: left}
+        _applied(env, *REMOVE)
+        assert _read(env, name) == FOREIGN
+        assert _names(env, QEMU_D) == (["other"] if left == IN_USE else None)
+        # Once it is empty, a second run takes the rest
+        os.unlink(_local(env, name))
+        assert _dir_details(_plan(env, "remove-hooks"))[HOOKS] == OWN
+        _applied(env, *REMOVE)
+        assert _names(env, HOOKS) is None
+        assert _dir_details(_plan(env, "remove-hooks")) == {HOOKS: MISSING, QEMU_D: MISSING}
+
+
+def test_bluevm_hooks_remove_edited(hosts):
+    # What a user changed in it does not make it somebody else's
+    env = _made_by_bluevm(hosts)
+    fakes.SysfsBuilder(env.root, env).write(HOOK, PACKAGED + b"import sys\n", 0o700)
+    _applied(env, *REMOVE)
+    assert _names(env, HOOKS) is None
+
+
+def _dir_step(path, status="applied", **fields):
+    return dict({"kind": "dir", "status": status, "path": path}, **fields)
+
+
+def test_bluevm_hooks_own_directories():
+    made = {"state": "applied", "steps": [_dir_step(HOOKS, created=True)]}
+    inner = {"state": "applied", "steps": [_dir_step(QEMU_D, created=True)]}
+    gone = {"exists": False}
+    removed = _dir_step(HOOKS, remove=True, created=None, after=gone)
+    for records, own in [
+        ([], set()),
+        ([made, inner], {HOOKS, QEMU_D}),
+        # After a repair by hand the directory may still be there
+        ([dict(made, state="abandoned")], {HOOKS}),
+        ([dict(made, state="rolled-back")], set()),
+        ([dict(made, state="failed-restored")], set()),
+        ([dict(made, state="applying")], set()),
+        ([{"state": "invalid", "txid": "x"}], set()),
+        # It was there already, or the step never ran
+        ([{"state": "applied", "steps": [_dir_step(HOOKS, created=False)]}], set()),
+        ([{"state": "abandoned", "steps": [_dir_step(HOOKS, "pending", created=True)]}], set()),
+        ([{"state": "applied", "steps": [{"kind": "file", "status": "applied"}]}], set()),
+        # Removed since, so one that is there now belongs to somebody else
+        ([made, {"state": "applied", "steps": [removed]}], set()),
+        ([made, {"state": "rolled-back", "steps": [removed]}], {HOOKS}),
+        ([made, {"state": "applied", "steps": [removed]}, made], {HOOKS}),
+        # The removal found it in use and left it
+        ([made, {"state": "applied", "steps": [dict(removed, after={"exists": True})]}], {HOOKS}),
+    ]:
+        assert hooks.own_directories(records) == own, records
+
+
+def test_bluevm_hooks_remove_directories_of_others(hosts):
+    # The same, on a host: blueVM's directories are gone, and new ones came
+    env = _made_by_bluevm(hosts)
+    _applied(env, *REMOVE)
+    _installed(fakes.SysfsBuilder(env.root, env))
+    assert _dir_details(_plan(env, "remove-hooks")) == {HOOKS: NOT_OWN, QEMU_D: NOT_OWN}
+
+
+@pytest.mark.parametrize("missing", ["virtqemud", "systemctl", "package", "trust"])
+def test_bluevm_hooks_remove_needs_nothing(hosts, missing):
+    # The way out works also when nothing else does
+    def prepare(build):
+        _installed(build)
+        if missing == "package":
+            build.write(SOURCE, b"")
+        elif missing == "trust":
+            build.mkdir(fakes.CODE_DIR, 0o777)
+        else:
+            build.remove("/usr/bin/" + missing)
+
+    env = hosts(prepare)
+    _applied(env, *REMOVE)
+    assert _names(env, QEMU_D) == []
+
+
+# Records of other commands
+
+
+def _put_record(env, txid, change_id, state="applying", text=None):
+    """A record that another bluevm-host left, or ``text`` in its place"""
+    created = txn.txid_created(txid)
+    data = {
+        "format": 1,
+        "txid": txid,
+        "operation": txn.txid_operation(txid),
+        "argv": [txn.txid_operation(txid), "--yes"],
+        "created": created,
+        "updated": created,
+        "state": state,
+        "applied_at": None,
+        "rolled_back_at": None,
+        "abandoned_at": None,
+        "reboot_required": False,
+        "change_ids": [change_id],
+        "steps": [],
+    }
+    txn.TxStore(env).ensure_layout()
+    directory = _local(env, txn.TxStore.txdir(txid))
+    os.mkdir(directory, 0o700)
+    path = os.path.join(directory, "record.json")
+    with open(path, "w", encoding="ascii") as f:
+        f.write(json.dumps(data) if text is None else text)
+    os.chmod(path, 0o600)
+
+
+@pytest.mark.parametrize(
+    ("operation", "change_id"),
+    [("setup-iommu", "kernel-args"), ("setup-vfio", "initramfs:7.1.3-300.fc45.x86_64")],
+)
+@pytest.mark.parametrize("text", [None, "{"])
+def test_bluevm_hooks_remove_beside_others(hosts, operation, change_id, text):
+    # R1-SEC-NF-02: an unfinished or unreadable change of something else does
+    # not keep the user from the way out; install-hooks waits for it
+    env = hosts(_installed)
+    _put_record(env, "20261220T101500Z-%s-0001" % operation, change_id, text=text)
+    code = "open-transaction" if text is None else "record-invalid"
+    _refusal(env, "install-hooks", code)
+    _applied(env, *REMOVE)
+    assert _names(env, QEMU_D) == []
+
+
+@pytest.mark.parametrize("operation", ["install-hooks", "remove-hooks"])
+@pytest.mark.parametrize("text", [None, "{"])
+def test_bluevm_hooks_remove_beside_its_own(hosts, operation, text):
+    # An unfinished change of the same files: its rollback is the way out, or
+    # the command that --abandon names
+    env = hosts(_installed)
+    txid = "20261220T101500Z-%s-0001" % operation
+    _put_record(env, txid, "file:" + HOOK, text=text)
+    if text is None:
+        _message, advice = _refusal(env, "remove-hooks", "open-transaction")
+        assert "'sudo bluevm-host rollback %s'" % txid in advice
+        return
+    _message, advice = _refusal(env, "remove-hooks", "record-invalid")
+    assert "'sudo bluevm-host rollback %s --abandon'" % txid in advice
+    out = _run(env, "rollback", txid, "--abandon", "--yes")
+    assert "sudo rm -f %s" % HOOK in out
+    assert "systemctl" not in out
+    _applied(env, *REMOVE)
+
+
+# Ledgers
+
+
+def _entry(uuid, state="running", added=8192, **fields):
+    """The ledger entry of a VM for which the hook has added huge pages"""
+    entry = {
+        "format": 1,
+        "kind": "vm",
+        "uuid": uuid,
+        "page_kib": 2048,
+        "needed": 8192,
+        "added": added,
+        "persistent_before": 0,
+        "target": 8192,
+        "pool_at_release": None,
+        "state": state,
+        "created": 900.0,
+        "updated": 900.0,
+    }
+    return dict(entry, **fields)
+
+
+def _add_ledgers(build, *entries):
+    """The ledger files ``entries``: an entry of a VM, or (name, content)"""
+    build.mkdir(qemuhook.RUN_DIR)
+    build.mkdir(qemuhook.LEDGER_DIR, 0o700)
+    for entry in entries:
+        name, data = entry if isinstance(entry, tuple) else (entry["uuid"], entry)
+        build.write("%s/%s.json" % (qemuhook.LEDGER_DIR, name), json.dumps(data), 0o600)
+
+
+def _ledgers(*entries):
+    """For Hosts: the current hook, and _add_ledgers()"""
+
+    def prepare(build):
+        _installed(build)
+        _add_ledgers(build, *entries)
+
+    return prepare
+
+
+STALE = "After the VM has stopped, run 'sudo bluevm-host hugepages free --stale'."
+
+
+def _pages(name, pages=8192):
+    text = "%d huge pages are still reserved for the VM %s, and only the hook gives them back when "
+    return (text + "it stops. ") % (pages, name) + STALE
+
+
+def test_bluevm_hooks_remove_ledgers(hosts):
+    # Not refused: the pages stay reserved, and the user is told how to give
+    # them back. A "running" ledger does not prove that the VM runs.
+    connect = Libvirt(names={UUIDS[0]: "win11\n", UUIDS[2]: "other"})
+    entries = [_entry(UUIDS[0]), _entry(UUIDS[1], added=1), _entry(UUIDS[2], "allocating", 0)]
+    env = hosts(_ledgers(*entries), connect=connect)
+    warnings = [
+        _pages("win11\\x0a"),
+        _pages(UUIDS[1], 1),
+        "Huge pages may still be reserved for the VM other. " + STALE,
+    ]
+    assert _plan(env, "remove-hooks")["warnings"] == warnings
+    # The names come after the ledgers were read, without the ledger lock
+    # (SEC-06, the double tests it), and in one short question
+    assert connect.asked == ["connect", *UUIDS]
+    assert env.call_with_deadline.calls == [hooks.NAMES_SECONDS]
+    assert env.ledger.writes == []
+    _applied(env, *REMOVE)
+    # The second look at the host, under the setup lock, asks nothing
+    assert connect.asked == ["connect", *UUIDS] * 2
+    # The ledgers stay, for "hugepages free"
+    names = ["%s.json" % uuid for uuid in UUIDS]
+    assert _names(env, qemuhook.LEDGER_DIR) == names
+
+
+def test_bluevm_hooks_remove_ledgers_without_pages(hosts):
+    # Nothing of these is left behind when the hook goes, and a file that
+    # cannot be read keeps nobody from the way out
+    manual = _entry(None, "allocated", kind="manual")
+    del manual["uuid"]
+    entries = [_entry(UUIDS[0], added=0), _entry(UUIDS[1], "starting", 0)]
+    env = hosts(_ledgers(*entries, ("manual-2048", manual), (UUIDS[2], "no entry")))
+    assert [item.status for item in env.ledger.files()] == ["valid"] * 2 + ["corrupt", "valid"]
+    assert _plan(env, "remove-hooks")["warnings"] == []
+    assert env.connect.asked == []
+    _applied(env, *REMOVE)
+
+
+@pytest.mark.parametrize("how", ["timeout", "refused"])
+def test_bluevm_hooks_remove_without_names(hosts, how):
+    # SEC-18: a libvirt that hangs in a hook costs 5 s, once, and the UUID
+    # stands for the name
+    seams = {"call_with_deadline": fakes.InlineDeadline(timeouts=5)}
+    if how == "refused":
+        seams = {"connect": fakes.no_connection}
+    env = hosts(_ledgers(_entry(UUIDS[0])), **seams)
+    assert _plan(env, "remove-hooks")["warnings"] == [_pages(UUIDS[0])]
+    calls = env.call_with_deadline.calls
+    del calls[:]
+    _applied(env, *REMOVE)
+    assert calls == [hooks.NAMES_SECONDS]
+    assert _names(env, QEMU_D) == []
+
+
+def test_bluevm_hooks_remove_ledgers_unprivileged(hosts):
+    # Only root may read them, so an ordinary user is told nothing about them
+    env = hosts(_ledgers(_entry(UUIDS[0])), euid=1000)
+    plan = _plan(env, "remove-hooks")
+    assert plan["warnings"] == []
+    assert UUIDS[0] not in json.dumps(plan)
+    assert env.connect.asked == []
+
+
+def test_bluevm_hooks_rollback_ledgers(hosts):
+    # The rollback of an install takes the hook away, too
+    env = hosts()
+    _result, txid = _applied(env, *INSTALL)
+    _add_ledgers(fakes.SysfsBuilder(env.root, env), _entry(UUIDS[0]))
+    preview = _json(env, "rollback", txid, "--dry-run")["plan"]
+    assert _pages(UUIDS[0]) in preview["notes"]
+    # The one of an update leaves a hook that gives them back
+    env = hosts(_hook_file(OLD_HOOK))
+    _result, txid = _applied(env, *INSTALL)
+    _add_ledgers(fakes.SysfsBuilder(env.root, env), _entry(UUIDS[0]))
+    preview = _json(env, "rollback", txid, "--dry-run")["plan"]
+    assert not [note for note in preview["notes"] if "huge pages" in note]
+
+
+###########
+# Crashes #
+###########
+
+
+def _copies(env):
+    """A function that gives an env over a copy of this host as it is now"""
+    frozen = fakes.freeze(env)
+
+    def make():
+        path = os.path.join(tempfile.mkdtemp(dir=os.path.dirname(frozen)), "root")
+        shutil.copytree(frozen, path, symlinks=True)
+        return fakes.recover(path, connect=Libvirt())
+
+    return make
+
+
+MODPROBE_FILE = "/etc/modprobe.d/bluevm-vfio.conf"
+
+
+def operation_other():
+    """A subcommand that changes something else, after any end of the two commands"""
+    step = txn.FileStep(MODPROBE_FILE, b"# another change\n", 0o644)
+    return hostcli.Operation(
+        "test-other",
+        "Another change",
+        inspect=lambda _env, _args: None,
+        plan=lambda _facts, _args: txn.Plan("test-other", [step.change(None)], [step]),
+    )
+
+
+@pytest.fixture(name="other")
+def _other(monkeypatch):
+    monkeypatch.setitem(hostcli.SUBCOMMANDS, "test-other", (__name__, "operation_other"))
+    monkeypatch.setitem(txn.OPERATION_CHANGE_IDS, "test-other", ("file:" + MODPROBE_FILE,))
+    return ["test-other", "--yes"]
+
+
+WINDOWS = {
+    "apply": {"pre-txid", "none", "open", "closed"},
+    "restore": {"open", "closed"},
+    "rollback": {"open", "closed"},
+}
+
+
+@pytest.mark.parametrize("run", fakes.CrashMatrix.RUNS)
+@pytest.mark.parametrize("command", ["install-hooks", "remove-hooks"])
+def test_bluevm_hooks_crash_matrix(hosts, other, command, run):
+    # T-05: a crash at any point of the command, of its restore and of its
+    # rollback. What is left always leads back to the start.
+    def prepare(build):
+        build.mkdir(os.path.dirname(MODPROBE_FILE))
+
+    def make():
+        return hosts(prepare)
+
+    if command == "remove-hooks":
+        make = _copies(_made_by_bluevm(hosts, prepare))
+    matrix = fakes.CrashMatrix(make, [command, "--yes"], other, connect=Libvirt())
+    points = matrix.points(run)
+    assert {point.window for point in points} == WINDOWS[run]
+    # libvirt is only told about a first hook, never while a change is undone
+    reload = " ".join(RELOAD)
+    reloads = [point.point for point in points if (point.path or "").startswith(reload)]
+    first = command == "install-hooks" and run == "apply"
+    assert reloads == (["runner:before", "runner:after"] if first else [])
+    for point in points:
+        matrix.check(run, point)
+
+
+def test_bluevm_hooks_crash_update(hosts):
+    # A crash while the hook is replaced: always a whole one, old or new
+    matrix = fakes.CrashMatrix(
+        lambda: hosts(_hook_file(OLD_HOOK)), INSTALL, REMOVE, connect=Libvirt()
+    )
+    points = [point for point in matrix.points("apply") if point.path == HOOK]
+    assert {point.point for point in points} >= {"create-temp", "rename", "label", "verify"}
+    for point in points:
+        env = matrix.make()
+        env.faults = point.faults()
+        fakes.run_cli(env, INSTALL, expect_crash=True)
+        found = fakes.recover(env.faults.frozen, connect=Libvirt())
+        assert _names(found, QEMU_D) == ["bluevm"]
+        assert _read(found, HOOK) in (OLD_HOOK, PACKAGED)
+        _run(found, "rollback", matrix.txid, "--yes")
+        assert fakes.host_tree(found.root) == matrix.start
+        shutil.rmtree(os.path.dirname(env.root))
+
+
+@pytest.mark.parametrize("path", [HOOKS, QEMU_D])
+def test_bluevm_hooks_crash_new_directory(hosts, path):
+    # T-NF-05: between the mkdir and the "applied" save no record says that
+    # the directory was made, only that it was missing before
+    env = hosts()
+    start = fakes.host_tree(env.root)
+    env.faults = fakes.FaultPlan().at("label", path=path, crash=True)
+    fakes.run_cli(env, INSTALL, expect_crash=True)
+    env = fakes.recover(env.faults.frozen, connect=Libvirt())
+    assert os.path.isdir(_local(env, path))
+    [txid] = fakes.txid_dirs(env.root)
+    step = _record(env, txid)["steps"][[HOOKS, QEMU_D].index(path)]
+    assert (step["status"], step["created"], step["before"]) == (
+        "applying",
+        None,
+        {"exists": False},
+    )
+    _run(env, "rollback", txid, "--yes")
+    assert fakes.host_tree(env.root) == start
+
+
+################
+# host-devices #
+################
+
+
+def _one(results, check_id):
+    """The only result of a check, which must have this id"""
+    [result] = results
+    assert result.check_id == check_id
+    return result
+
+
+def test_bluevm_hooks_check_host_devices(hosts):
+    # The disks and the keyboards of the host, with what makes them so
+    env = hosts.reference(euid=1000)
+    result = _one(hooks.check_host_devices(env, None), "host-devices")
+    assert (result.status, result.note, result.advice) == (INFO, True, None)
+    assert result.detail.splitlines() == [
+        "%s NVMe: /, /home, /boot, /boot/efi, btrfs" % NVME,
+        "%s USB: keyboard on USB device fffe:1001" % USB,
+    ]
+
+
+def test_bluevm_hooks_check_host_devices_usb(hosts):
+    # A USB disk is named itself, beside its controller
+    def prepare(build):
+        stick = build.usb_device(USB, "7", 0xFFFE, 0x2001, [(8, 6, 0x50, "")])
+        build.mkdir(stick + "/block/sdb/sdb1")
+        for name, number, devpath in (("sdb", 16, "/block/sdb"), ("sdb1", 17, "/block/sdb/sdb1")):
+            build.write(stick + devpath + "/dev", "8:%d\n" % number)
+            build.symlink("/sys/class/block/" + name, stick + devpath)
+            build.symlink("/sys/dev/block/8:%d" % number, stick + devpath)
+            build.write("/dev/" + name, "")
+        build.write(stick + "/block/sdb/sdb1/partition", "1\n")
+        build.mountinfo([(60, 1, "8:17", "/", "/media", "ext4", "/dev/sdb1", "rw")])
+
+    env = hosts.reference(prepare)
+    result = _one(hooks.check_host_devices(env, None), "host-devices")
+    controller, disk = result.detail.splitlines()[1:]
+    assert controller == "%s USB: /media, keyboard on USB device fffe:1001" % USB
+    assert disk == "USB fffe:2001: /media"
+
+
+def test_bluevm_hooks_check_host_devices_unclear(hosts):
+    # What the hook cannot classify it refuses, so the user should know why
+    def prepare(build):
+        build.write("/proc/self/mountinfo", "36 1 8:77 / /data rw - ext4 /dev/sdz1 rw\n")
+
+    result = _one(hooks.check_host_devices(hosts(prepare), None), "host-devices")
+    assert (result.status, result.note) == (WARNING, False)
+    [line] = result.detail.splitlines()
+    assert line.startswith("The hook refuses VM devices it cannot classify: ")
+    assert "8:77" in line
+
+
+def test_bluevm_hooks_check_host_devices_none(hosts):
+    result = _one(hooks.check_host_devices(hosts(), None), "host-devices")
+    assert (result.status, result.note) == (INFO, True)
+    assert result.detail == "No disk or keyboard of this host was found."
+
+
+########
+# hook #
+########
+
+
+def _hook_results(env):
+    """[(status, first line of the detail, advice, action, note)] of the check "hook" """
+    results = hooks.check_hook(env, None)
+    assert {result.check_id for result in results} == {"hook"}
+    return [
+        (item.status, item.detail.splitlines()[0], item.advice or "", item.action, item.note)
+        for item in results
+    ]
+
+
+INSTALL_ADVICE = "Run 'sudo bluevm-host install-hooks'."
+
+
+def test_bluevm_hooks_check_hook_ok(hosts):
+    env = hosts(_installed)
+    text = "%s is installed and current (format 1)." % HOOK
+    assert _hook_results(env) == [(OK, text, "", None, False)]
+    # What the command leaves is what the check wants to see
+    env = hosts.reference()
+    _applied(env, *INSTALL)
+    assert _hook_results(env) == [(OK, text, "", None, False)]
+
+
+@pytest.mark.parametrize(
+    ("prepare", "status", "text"),
+    [
+        (None, WARNING, "The hook of blueVM is not installed."),
+        (
+            _hook_file(OLD_HOOK),
+            WARNING,
+            "The installed hook is not that of this version of blueVM.",
+        ),
+        (_hook_file(PACKAGED, 0o644), ERROR, "libvirt does not run the hook of blueVM, because"),
+        (_hook_file(PACKAGED, 0o775), ERROR, "Not only root can change %s, and" % HOOK),
+        (_hook_file(OLD_HOOK, 0o757), ERROR, "Not only root can change %s, and" % HOOK),
+        (_hook_file(PACKAGED, 0o700), WARNING, "The owner or the mode of %s is not that" % HOOK),
+    ],
+)
+def test_bluevm_hooks_check_hook_outdated(hosts, prepare, status, text):
+    # SEC-20, T-NF-10: which hook there is, and the command that repairs it
+    env = hosts(prepare)
+    result = _one(hooks.check_hook(env, None), "hook")
+    assert (result.status, result.advice, result.action) == (
+        status,
+        INSTALL_ADVICE,
+        "install-hooks",
+    )
+    first, installed, packaged = result.detail.splitlines()
+    assert first.startswith(text)
+    assert packaged == "Packaged: format 1, sha256 " + SHA256
+    found = "none"
+    if prepare is not None:
+        found = "format 1, sha256 " + hashlib.sha256(_read(env, HOOK)).hexdigest()
+    assert installed == "Installed: " + found
+    _applied(env, *INSTALL)
+    assert [status for status, *_rest in _hook_results(env)] == [OK]
+
+
+def test_bluevm_hooks_check_hook_format(hosts):
+    # A hook of another format, or one whose number nobody can read
+    for number, text in ((b" 7", "7"), (b"", "unknown"), (b" x", "unknown")):
+        data = PACKAGED.replace(hooks.MARKER.encode() + b" 1", hooks.MARKER.encode() + number, 1)
+        result = _one(hooks.check_hook(hosts(_hook_file(data)), None), "hook")
+        assert "Installed: format %s, sha256 " % text in result.detail
+
+
+def test_bluevm_hooks_check_hook_owner(hosts, monkeypatch):
+    # Another user than root owns it: tests cannot give files away
+    env = hosts(_installed)
+    found = hooks.hook_state(env)
+    found.state.uid = env.trusted_uid + 1
+    monkeypatch.setattr(hooks, "hook_state", lambda _env: found)
+    [(status, text, advice, action, _note)] = _hook_results(env)
+    assert (status, advice, action) == (ERROR, INSTALL_ADVICE, "install-hooks")
+    assert text.startswith("Not only root can change %s, and libvirt runs it as root" % HOOK)
+    # The group of root is no danger, only not that of the package
+    found.state.uid, found.state.gid = env.trusted_uid, env.trusted_gid + 1
+    assert _hook_results(env)[0][0] == WARNING
+
+
+def test_bluevm_hooks_check_hook_label(hosts):
+    env = hosts(_installed)
+    fakes.FakeRestorecon.mislabel(env, HOOK)
+    text = "%s does not have the SELinux label of the policy." % HOOK
+    assert _hook_results(env) == [(WARNING, text, INSTALL_ADVICE, "install-hooks", False)]
+    # restorecon that fails says nothing: neither OK nor wrong
+    env = hosts(_installed)
+    fakes.FakeRestorecon.fail(env, HOOK)
+    text = "The SELinux label of %s is not known." % HOOK
+    assert _hook_results(env) == [(INFO, text, "", None, False)]
+    env = hosts(lambda build: _installed(build) or build.remove("/usr/bin/restorecon"))
+    assert _hook_results(env) == [(INFO, text, "", None, False)]
+    # Without SELinux there is no label
+    env = hosts(_installed, selinux="disabled")
+    fakes.FakeRestorecon.mislabel(env, HOOK)
+    assert _hook_results(env)[0][0] == OK
+
+
+@pytest.mark.parametrize("name", FOREIGN_FILES)
+def test_bluevm_hooks_check_hook_foreign(hosts, name):
+    # install-hooks would refuse it, so no button may offer that
+    prepare, option = FOREIGN_FILES[name]
+    [(status, text, advice, action, _note)] = _hook_results(hosts(prepare))
+    assert (status, action) == (ERROR, None)
+    assert text == (
+        "%s is not the hook of blueVM; libvirt runs it when any VM starts or stops." % HOOK
+    )
+    assert "'sudo rm %s %s'" % (option, HOOK) in advice
+
+
+@pytest.mark.parametrize("name", UNSAFE)
+def test_bluevm_hooks_check_hook_unsafe(hosts, name):
+    [(status, text, advice, action, _note)] = _hook_results(hosts(UNSAFE[name]))
+    assert (status, action) == (ERROR, None)
+    assert (HOOKS if name.endswith("-hooks") else QEMU_D) in text
+    assert "must be directories, no links" in advice
+
+
+def test_bluevm_hooks_check_hook_package(hosts):
+    # Nothing can be compared with a package that is broken itself
+    def prepare(build):
+        _installed(build)
+        build.write(SOURCE, b"")
+
+    [(status, text, advice, action, _note)] = _hook_results(hosts(prepare))
+    assert (status, advice, action) == (WARNING, "Install blueVM again.", None)
+    assert text.startswith("The hook of this blueVM cannot be used: ")
+
+
+def test_bluevm_hooks_check_hook_unprivileged(hosts):
+    env = hosts(_installed, euid=1000)
+    assert _hook_results(env) == [(INFO, "Needs root to check: %s." % HOOKS, "", None, False)]
+
+
+def test_bluevm_hooks_check_hook_strays(hosts):
+    # SEC-13: what a killed bluevm-host left would run at every VM start
+    other = QEMU_D + "/.bluevm-x.0.tmp"
+    env = hosts(_files(STRAY, other))
+    result = _one(hooks.check_hook(env, None), "hook")
+    assert (result.status, result.action) == (ERROR, "install-hooks")
+    assert result.detail.splitlines()[1:] == [STRAY, other]
+    assert result.advice == (
+        "Run 'sudo bluevm-host remove-hooks', then 'sudo bluevm-host install-hooks'."
+    )
+    # A file without the x bit is only litter
+    assert _hook_results(hosts(_files(STRAY, mode=0o644)))[0][0] == OK
+
+
+# Names that a package manager, an editor or a user leaves; libvirt runs
+# hidden ones too, but no directory and nothing without the x bit
+LEFTOVERS = [QEMU_D + "/" + name for name in ("10-own", ".hidden", "bluevm.rpmsave", "bluevm~")]
+
+
+def test_bluevm_hooks_check_hook_others(hosts):
+    def prepare(build):
+        _files(*LEFTOVERS)(build)
+        build.write(QEMU_D + "/README", "text\n")
+        build.mkdir(QEMU_D + "/directory")
+        build.symlink(QEMU_D + "/dangling", "/nowhere")
+        build.symlink(QEMU_D + "/link", "/srv/a\nb")
+        build.write("/srv/a\nb", FOREIGN, 0o755)
+        # libvirt runs it before those in qemu.d
+        build.write(HOOKS + "/qemu", FOREIGN, 0o755)
+        build.write(HOOKS + "/network", FOREIGN, 0o755)
+
+    env = hosts(prepare)
+    results = hooks.check_hook(env, None)
+    assert [result.status for result in results] == [OK, INFO]
+    others = results[1]
+    assert (others.note, others.advice, others.action) == (True, None, None)
+    header, *paths = others.detail.splitlines()
+    assert "only the message of the last one that failed is shown" in header
+    assert paths == [HOOKS + "/qemu"] + sorted([*LEFTOVERS, QEMU_D + "/link"])
+    # They are the user's: no command touches them
+    before = {path: _read(env, path) for path in paths}
+    _applied(env, *REMOVE)
+    _applied(env, *INSTALL)
+    assert {path: _read(env, path) for path in paths} == before
+
+
+def test_bluevm_hooks_check_hook_copies(hosts):
+    # Two copies would reserve the pages twice, or an old one fails
+    copy, odd = QEMU_D + "/bluevm.rpmsave", QEMU_D + "/bluevm copy"
+
+    def prepare(build):
+        _installed(build)
+        build.write(copy, OLD_HOOK, 0o755)
+        build.write(odd, PACKAGED, 0o755)
+
+    env = hosts(prepare)
+    result = _one(hooks.check_hook(env, None), "hook")
+    assert (result.status, result.action, result.note) == (WARNING, None, False)
+    assert result.detail.splitlines()[1:] == [odd, copy]
+    command = "sudo rm -f '%s' %s" % (odd, copy)
+    assert result.advice == "Remove them: '%s'" % command
+    # Both commands name them too, and leave them
+    for command_name in ("install-hooks", "remove-hooks"):
+        notes = _plan(env, command_name)["notes"]
+        assert [note for note in notes if "'%s'" % command in note]
+    _applied(env, *REMOVE)
+    assert _names(env, QEMU_D) == ["bluevm copy", "bluevm.rpmsave"]
+
+
+@pytest.mark.parametrize(
+    ("path", "mode"),
+    [
+        (qemuhook.RUN_DIR, 0o700),
+        (qemuhook.RUN_DIR, None),
+        (qemuhook.LEDGER_DIR, 0o755),
+        (qemuhook.LEDGER_DIR, None),
+    ],
+)
+def test_bluevm_hooks_check_hook_run_dirs(hosts, path, mode):
+    # The hook corrects a mode, but it stops every start at another type or
+    # owner; both show that the tmpfiles entry did not do its work
+    def prepare(build):
+        _installed(build)
+        build.mkdir(qemuhook.RUN_DIR)
+        build.mkdir(qemuhook.LEDGER_DIR, 0o700)
+        if mode is None:
+            build.remove(path)
+            build.write(path, "")
+        else:
+            build.mkdir(path, mode)
+
+    [(status, text, advice, action, _note)] = _hook_results(hosts(prepare))
+    assert (status, action) == (WARNING, None)
+    wanted = "0755" if path == qemuhook.RUN_DIR else "0700"
+    assert text.startswith("%s is not a directory of root with the mode %s;" % (path, wanted))
+    assert advice.startswith("Restart the computer")
+
+
+def test_bluevm_hooks_check_hook_run_dirs_ok(hosts):
+    # As the tmpfiles entry makes them, and as an ordinary user sees them
+    for euid, status in ((0, OK), (1000, INFO)):
+        env = hosts(_ledgers(), euid=euid)
+        assert [item[0] for item in _hook_results(env)] == [status]
+
+
+def test_bluevm_hooks_check_hook_and_the_wizard(hosts):
+    # The engine of the wizard trusts the hook only with an OK (W1)
+    hook_ok = getattr(provisioning, "_hook_ok")
+    assert hook_ok(hooks.check_hook(hosts(_files(QEMU_D + "/10-own")), None))
+    for env in (
+        hosts(),
+        hosts(_hook_file(OLD_HOOK)),
+        hosts(_files(STRAY)),
+        hosts(_installed, euid=1000),
+    ):
+        assert not hook_ok(hooks.check_hook(env, None))
+
+
+#################
+# selinux-hooks #
+#################
+
+ALLOWED_TEXT = "The SELinux policy lets libvirt run hooks in the domain virtqemud_t."
+FEDORA_TEXT = (
+    "The SELinux policy has no rule that lets libvirt run hooks (file:execute, "
+    "file:execute_no_trans). They run because the policy makes the domain virtqemud_t permissive. "
+    "Fedora may change that; then no VM starts while the hook is installed, and 'sudo bluevm-host "
+    "remove-hooks' is the way out."
+)
+BLOCKED_TEXT = "libvirt cannot run hooks; every VM start fails while %s exists" % HOOK
+REFUSES_TEXT = (
+    "The loaded SELinux policy does not let libvirt run hooks, so 'bluevm-host install-hooks' "
+    "refuses (selinux-hook-denied)."
+)
+UNSEEN_TEXT = (
+    "If %s exists, every VM start fails; run 'sudo bluevm-host check' to see whether it does."
+    % HOOK
+)
+DENIED_TEXT = "Denied in the domain virtqemud_t: file:execute_no_trans"
+WAY_OUT_TEXT = "If VM starts fail with a blueVM hook error, run 'sudo bluevm-host remove-hooks'."
+REMOVE_ADVICE = "Run 'sudo bluevm-host remove-hooks'."
+
+
+@pytest.mark.parametrize(
+    ("policy", "installed", "missing", "unseen"),
+    [
+        # Each: status, note, lines, advice. ``unseen`` is what an ordinary
+        # user gets, who cannot see whether the hook is there (R6-T-10).
+        (_policy(), *[(OK, False, [ALLOWED_TEXT], None)] * 3),
+        # Fedora 45 as it is: for ever, so it must not look like a problem
+        (FEDORA, *[(INFO, True, [FEDORA_TEXT], None)] * 3),
+        (
+            DENIED,
+            (ERROR, False, [BLOCKED_TEXT, DENIED_TEXT], REMOVE_ADVICE),
+            (WARNING, False, [REFUSES_TEXT, DENIED_TEXT], None),
+            (WARNING, False, [REFUSES_TEXT, UNSEEN_TEXT, DENIED_TEXT], None),
+        ),
+        (
+            _policy(HOOK_DOMAIN),
+            (INFO, False, [UNVERIFIED_TEXT, WAY_OUT_TEXT], None),
+            (INFO, False, [UNVERIFIED_TEXT], None),
+            (INFO, False, [UNVERIFIED_TEXT, WAY_OUT_TEXT], None),
+        ),
+        # Only a permissive domain denies something, but the hook would run in
+        # one that nobody knows
+        (
+            _policy(HOOK_DOMAIN, denied={CALLER: ["file:getattr"]}, permissive=[CALLER]),
+            (INFO, False, [UNVERIFIED_TEXT, WAY_OUT_TEXT], None),
+            (INFO, False, [UNVERIFIED_TEXT], None),
+            (INFO, False, [UNVERIFIED_TEXT, WAY_OUT_TEXT], None),
+        ),
+        (
+            SILENT,
+            (INFO, False, [SILENT_TEXT, WAY_OUT_TEXT], None),
+            (INFO, False, [SILENT_TEXT], None),
+            (INFO, False, [SILENT_TEXT, WAY_OUT_TEXT], None),
+        ),
+    ],
+    ids=["allowed", "fedora", "denied", "transition", "transition-permissive", "silent"],
+)
+def test_bluevm_hooks_check_selinux(hosts, policy, installed, missing, unseen):
+    for prepare, euid, expected in (
+        (_installed, 0, installed),
+        (None, 0, missing),
+        (_installed, 1000, unseen),
+        (None, 1000, unseen),
+    ):
+        env = hosts(prepare, euid=euid, **policy)
+        result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
+        found = (result.status, result.note, result.detail.splitlines(), result.advice)
+        assert found == expected
+        assert result.action is None
+
+
+def test_bluevm_hooks_check_selinux_disabled(hosts):
+    text = "SELinux is disabled, so it does not keep libvirt from running hooks."
+    for prepare in (_installed, None):
+        env = hosts(prepare, selinux="disabled", **SILENT)
+        result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
+        assert (result.status, result.note, result.detail) == (INFO, True, text)
+
+
+def test_bluevm_hooks_check_selinux_permissive(hosts):
+    # The whole computer is permissive: nothing fails now, but all at once
+    # when that ends
+    env = hosts(_installed, selinux="permissive", **DENIED)
+    result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
+    assert (result.status, result.advice) == (WARNING, REMOVE_ADVICE)
+    assert result.detail.splitlines() == [
+        "libvirt runs hooks only because SELinux is permissive now. When it is enforcing again, "
+        "every VM start fails while %s exists" % HOOK,
+        DENIED_TEXT,
+    ]
+    for euid in (0, 1000):
+        env = hosts(selinux="permissive", euid=euid, **DENIED)
+        result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
+        assert (result.status, result.advice) == (WARNING, None)
+        assert result.detail.splitlines() == [REFUSES_TEXT, DENIED_TEXT]
+
+
+def test_bluevm_hooks_check_selinux_unsafe(hosts):
+    # Directories that nobody can trust tell nothing about the hook
+    env = hosts(UNSAFE["link-hooks"], **SILENT)
+    result = _one(hooks.check_selinux_hooks(env, None), "selinux-hooks")
+    assert result.detail.splitlines() == [SILENT_TEXT, WAY_OUT_TEXT]
+
+
+################
+# domain-guard #
+################
+
+MARKER = "<metadata><bluevm:vm xmlns:bluevm='%s' version='1'/></metadata>" % BLUEVM_XMLNS
+KEYBOARD_KEYS = "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe"
+# A second NVMe drive, which the host does not use
+SPARE_NVME = "0000:06:00.0"
+
+PASSES = "Passes the hook's guard"
+TAKE_OUT = "Take the device out of the VM: 'sudo virsh edit win11'"
+
+
+def _connect(name="testdriver/empty.xml"):
+    """A test-driver connection of its own, unlike test:///default"""
+    return libvirt.open("test://" + os.path.join(utils.DATADIR, name))
+
+
+def _define(conn, *devices, name="win11", metadata=MARKER, extra=""):
+    """Define the VM ``name``, in place of an earlier one of this name"""
+    for dom in conn.listAllDomains():
+        if dom.name() == name:
+            dom.undefine()
+    conn.defineXML(
+        "<domain type='test'><name>%s</name>%s<memory unit='GiB'>8</memory>%s<os><type>hvm</type>"
+        "</os><devices>%s</devices></domain>" % (name, metadata, extra, "".join(devices))
+    )
+
+
+def _pci_address(bdf):
+    names = ("domain", "bus", "slot", "function")
+    values = zip(names, re.split("[:.]", bdf))
+    return "<address %s/>" % " ".join("%s='0x%s'" % item for item in values)
+
+
+def _pci(bdf, managed="no"):
+    text = "<hostdev mode='subsystem' type='pci' managed='%s'><source>%s</source></hostdev>"
+    return text % (managed, _pci_address(bdf))
+
+
+def _interface(bdf, managed="no"):
+    text = "<interface type='hostdev' managed='%s'><source>%s</source></interface>"
+    return text % (managed, _pci_address(bdf).replace("<address", "<address type='pci'"))
+
+
+def _usb(vendor, product):
+    return (
+        "<hostdev mode='subsystem' type='usb'><source><vendor id='0x%04x'/><product id='0x%04x'/>"
+        "</source></hostdev>" % (vendor, product)
+    )
+
+
+def _disk(kind, source, target="vda"):
+    text = "<disk type='%s' device='disk'><source %s</source><target dev='%s' bus='virtio'/></disk>"
+    return text % (kind, source, target)
+
+
+def _nvme(bdf, managed="no"):
+    source = "type='pci' managed='%s' namespace='1'>%s" % (managed, _pci_address(bdf))
+    return _disk("nvme", source, "vdn")
+
+
+def _volume(pool, volume, target="vda"):
+    return _disk("volume", "pool='%s' volume='%s'>" % (pool, volume), target)
+
+
+def _on_vfio(build):
+    """The graphics card as setup-vfio leaves it after a restart"""
+    for bdf in (RTX, RTX_AUDIO):
+        build.bind(bdf, "vfio-pci", "vfio_pci")
+
+
+def _on_host(build):
+    """The graphics card with the drivers of the host"""
+    build.bind(RTX, "nouveau", "nouveau")
+    build.mkdir(build.devpaths[RTX] + "/drm/card1")
+    build.bind(RTX_AUDIO, "snd_hda_intel", "snd_hda_intel")
+
+
+def _spare_nvme(driver="nvme"):
+    def prepare(build):
+        build.pci(SPARE_NVME, 0xFFFE, 0x0006, 0x010802, driver=driver, group=21)
+
+    return prepare
+
+
+def _guard_result(env, conn, name="win11"):
+    """(status, lines, advice lines) of the only result, which must be about the VM ``name``"""
+    result = _one(hooks.check_domain_guard(env, conn), "domain-guard:" + name)
+    assert (result.action, result.note) == (None, False)
+    assert result.title == "Devices of the VM " + name
+    return result.status, result.detail.splitlines(), (result.advice or "").splitlines()
+
+
+def _check_guard(hosts, prepare, *devices, **kwargs):
+    """_guard_result() for a VM with ``devices`` on a reference host"""
+    conn = _connect()
+    _define(conn, *devices, **kwargs)
+    return _guard_result(hosts.reference(prepare, fresh=False), conn)
+
+
+def test_bluevm_hooks_check_guard_ok(hosts):
+    # The profile of blueVM on a host that is set up: both functions of the
+    # card, an image, a mouse, a second network card
+    status, lines, advice = _check_guard(
+        hosts,
+        _on_vfio,
+        _pci(RTX),
+        _pci(RTX_AUDIO),
+        _disk("file", "file='/var/lib/libvirt/images/win11.qcow2'>"),
+        _usb(0xFFFE, 0x1002),
+        _interface(NIC, "yes"),
+    )
+    assert (status, lines, advice) == (OK, [PASSES], [])
+
+
+def test_bluevm_hooks_check_guard_tpm(hosts):
+    # A TPM of the host is no reason to refuse; nothing else is said of it
+    device = "<backend type='passthrough'><device path='/dev/tpm0'/></backend>"
+    found = _check_guard(hosts, None, "<tpm model='tpm-crb'>%s</tpm>" % device)
+    assert found == (OK, [PASSES], [])
+
+
+def _bluetooth_keyboard(build):
+    """A USB Bluetooth adapter with a keyboard, on a controller of its own"""
+    build.pci("0000:07:00.0", 0xFFFE, 0x0007, 0x0C0330, driver="xhci_hcd", group=22)
+    device = build.usb_device("0000:07:00.0", "5", 0xFFFE, 0x3001, [(0xE0, 1, 1, "")])
+    adapter = build.bluetooth_adapter("hci0", device + "/1-5:1.0")
+    build.input_device(adapter + "/hci0:256/0005:05AC:0255.0005", KEYBOARD_KEYS, bustype=0x0005)
+
+
+@pytest.mark.parametrize(
+    ("prepare", "device", "words"),
+    [
+        (None, _pci(NVME, "yes"), ["PCI device " + NVME, "/boot/efi"]),
+        (None, _nvme(NVME), ["PCI device " + NVME, "/boot/efi"]),
+        (None, _disk("block", "dev='/dev/nvme0n1p4'>"), ["/dev/nvme0n1p4", "/boot/efi"]),
+        (None, _disk("vhostuser", "type='unix' path='/run/vhost.sock'>"), ["vhostuser"]),
+        (None, _usb(0xFFFE, 0x1001), ["USB device fffe:1001", "keyboard"]),
+        (None, _pci(USB, "yes"), ["PCI device " + USB, "keyboard"]),
+        (_bluetooth_keyboard, _usb(0xFFFE, 0x3001), ["USB device fffe:3001", "Bluetooth"]),
+    ],
+    ids=["controller", "nvme", "windows", "vhostuser", "keyboard", "usb", "bluetooth"],
+)
+def test_bluevm_hooks_check_guard_refused(hosts, prepare, device, words):
+    # What the hook would refuse is an error here, long before a start; only
+    # that is said of the device
+    status, lines, advice = _check_guard(hosts, prepare, device)
+    assert (status, len(lines), advice) == (ERROR, 1, [TAKE_OUT])
+    for word in words:
+        assert word in lines[0]
+
+
+REFUSES = "libvirt refuses to start win11 until %s is on vfio-pci (driver: %s)"
+SLOT_ADVICE = (
+    "See the gpu-binding result of the graphics card. Do not detach the card by hand ('virsh "
+    "nodedev-detach') while the host runs; that is the runtime detach blueVM avoids. Follow the "
+    "advice above and restart."
+)
+OTHER_ADVICE = (
+    "Set managed='yes' on this device, so that libvirt takes it from its host driver when the VM "
+    "starts, or take it out of the VM: 'sudo virsh edit win11'"
+)
+
+
+def test_bluevm_hooks_check_guard_unbound(hosts):
+    # R4-S-06: the hook lets these pass, but libvirt does not start a VM with
+    # managed='no' for them
+    def audio_on_host(build):
+        build.bind(RTX, "vfio-pci")
+        build.bind(RTX_AUDIO, "snd_hda_intel")
+
+    found = _check_guard(hosts, audio_on_host, _pci(RTX), _pci(RTX_AUDIO))
+    assert found == (ERROR, [REFUSES % (RTX_AUDIO, "snd_hda_intel")], [SLOT_ADVICE])
+    # No driver at all, as fallback of an early binding that failed. The
+    # advice is there once.
+    found = _check_guard(hosts, None, _pci(RTX), _pci(RTX_AUDIO))
+    assert found == (
+        ERROR,
+        [REFUSES % (RTX, "none"), REFUSES % (RTX_AUDIO, "none")],
+        [SLOT_ADVICE],
+    )
+    # Anything else than a graphics card: libvirt may take it when it starts
+    for device in (_pci(NIC), _interface(NIC)):
+        found = _check_guard(hosts, None, device)
+        assert found == (ERROR, [REFUSES % (NIC, "r8169")], [OTHER_ADVICE])
+        assert _check_guard(hosts, None, device.replace("'no'", "'yes'")) == (OK, [PASSES], [])
+
+
+def test_bluevm_hooks_check_guard_vfio_variant(hosts):
+    # A driver of the VFIO family for one kind of device counts like vfio-pci
+    def prepare(build):
+        build.bind(NIC, "mlx5_vfio_pci")
+        build.mkdir(build.devpaths[NIC] + "/vfio-dev/vfio0")
+
+    assert _check_guard(hosts, prepare, _pci(NIC)) == (OK, [PASSES], [])
+
+
+def test_bluevm_hooks_check_guard_missing(hosts):
+    status, lines, advice = _check_guard(hosts, None, _pci("0000:09:00.0", "yes"))
+    text = "libvirt cannot start win11: the PCI device 0000:09:00.0 is not there"
+    assert (status, lines, advice) == (ERROR, [text], [])
+
+
+def test_bluevm_hooks_check_guard_in_use(hosts):
+    # The card is still with nouveau: the hook refuses it and says what to
+    # do; the audio function is the matter of libvirt
+    status, lines, advice = _check_guard(hosts, _on_host, _pci(RTX), _pci(RTX_AUDIO))
+    assert status == ERROR
+    assert "PCI device %s is driven by the host driver nouveau (card1)" % RTX in lines[0]
+    assert "Run 'bluevm-host check'" in lines[0]
+    assert (lines[1:], advice) == ([REFUSES % (RTX_AUDIO, "snd_hda_intel")], [SLOT_ADVICE])
+
+
+@pytest.mark.parametrize("managed", ["yes", "no"])
+@pytest.mark.parametrize("driver", ["nvme", "vfio-pci", None])
+def test_bluevm_hooks_check_guard_nvme(hosts, managed, driver):
+    # S6-R2-2: libvirt 12.6.0 takes the controller of such a disk whatever
+    # "managed" says, so nothing is refused; the user should know
+    found = _check_guard(hosts, _spare_nvme(driver), _nvme(SPARE_NVME, managed))
+    text = (
+        "win11 uses the NVMe controller %s as a disk: libvirt takes this controller from the host "
+        "at every start, also with managed='no'"
+    )
+    assert found == (WARNING, [text % SPARE_NVME], [])
+    # The advice for a graphics card fits no disk, not even one at its address
+    assert _check_guard(hosts, _on_vfio, _nvme(RTX, managed)) == (WARNING, [text % RTX], [])
+
+
+MANAGED_ADVICE = (
+    "Set managed='no' on the VM's GPU hostdevs, as current blueVM profiles do ('sudo virsh edit "
+    "win11')."
+)
+
+
+def _managed_text(*functions):
+    return (
+        "win11 passes %s with managed='yes', so when the VM starts while early binding is not "
+        "active, for example after an escape or fallback boot or after remove-vfio and a restart, "
+        "libvirt can take it from its host driver." % ", ".join(functions)
+    )
+
+
+def test_bluevm_hooks_check_guard_managed(hosts):
+    # R4-S-03: a VM from before slice W0, or one edited by hand
+    found = _check_guard(hosts, _on_vfio, _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes"))
+    assert found == (WARNING, [_managed_text(RTX, RTX_AUDIO)], [MANAGED_ADVICE])
+    # Each function counts, also as an interface; other devices do not
+    found = _check_guard(hosts, _on_vfio, _pci(RTX), _interface(RTX_AUDIO, "yes"), _pci(NIC, "yes"))
+    assert found == (WARNING, [_managed_text(RTX_AUDIO)], [MANAGED_ADVICE])
+    # The worst status counts, and nothing is left out
+    status, lines, advice = _check_guard(hosts, _on_host, _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes"))
+    assert (status, len(lines), advice) == (ERROR, 2, [MANAGED_ADVICE])
+    assert lines[1] == _managed_text(RTX, RTX_AUDIO)
+
+
+def test_bluevm_hooks_check_guard_two_cards(hosts):
+    # One line for each card
+    def prepare(build):
+        _on_vfio(build)
+        build.pci(SPARE_NVME, 0x10DE, 0x2504, 0x030000, driver="vfio-pci", group=21)
+
+    status, lines, _advice = _check_guard(
+        hosts, prepare, _pci(SPARE_NVME, "yes"), _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes")
+    )
+    assert (status, lines) == (WARNING, [_managed_text(SPARE_NVME), _managed_text(RTX, RTX_AUDIO)])
+
+
+def test_bluevm_hooks_check_guard_unreadable(hosts):
+    # A VM that the hook would refuse because of its own XML
+    extra = (
+        "<maxMemory slots='16' unit='GiB'>32</maxMemory><memoryBacking><hugepages/></memoryBacking>"
+        "<cpu><numa><cell id='0' cpus='0' memory='8' unit='GiB'/></numa></cpu>"
+    )
+    status, lines, _advice = _check_guard(hosts, None, extra=extra)
+    assert status == ERROR
+    assert "which blueVM does not support" in lines[0]
+
+
+def test_bluevm_hooks_check_guard_names(hosts):
+    # Every VM of blueVM, by name, and no other; the name is shown safely
+    conn = _connect()
+    _define(conn, name="zz")
+    _define(conn, name="a b\u202e")
+    _define(conn, _pci(NVME), name="not-ours", metadata="")
+    env = hosts.reference(fresh=False)
+    results = hooks.check_domain_guard(env, conn)
+    assert [result.check_id for result in results] == [
+        "domain-guard:a b\u202e",
+        "domain-guard:zz",
+    ]
+    # Without libvirt there is nothing to say; "check" tells that itself
+    assert hooks.check_domain_guard(env, None) == []
+
+
+def test_bluevm_hooks_check_guard_vm_gone(hosts):
+    # Undefined between the list and the question; any other error is told
+    class Gone(Libvirt):
+        code = libvirt.VIR_ERR_NO_DOMAIN
+
+        def listAllDomains(self, _flags=0):
+            return [self]
+
+        def XMLDesc(self, _flags):
+            raise _error(self.code)
+
+    env = hosts.reference(fresh=False)
+    assert hooks.check_domain_guard(env, Gone()) == []
+    Gone.code = libvirt.VIR_ERR_INTERNAL_ERROR
+    with pytest.raises(libvirt.libvirtError):
+        hooks.check_domain_guard(env, Gone())
+
+
+# Volumes: only libvirt knows where they are
+
+LOOK_UP = (
+    "win11 uses the volume %s of pool %s, which check could not look up; the hook does not check "
+    "volumes"
+)
+
+
+@pytest.fixture(name="volumes")
+def _volumes_fixture():
+    """A connection with a disk pool on the system disk and a directory pool"""
+    return _connect("bluevm/hooks/volumes.xml")
+
+
+def test_bluevm_hooks_check_guard_volumes(hosts, volumes):
+    # R6-H-03: the Windows partition of the host as a volume, which the hook
+    # itself never sees
+    env = hosts.reference(fresh=False)
+    _define(volumes, _volume("disk", "nvme0n1p4"))
+    status, lines, advice = _guard_result(env, volumes)
+    assert (status, len(lines), advice) == (ERROR, 1, [TAKE_OUT])
+    assert "/dev/nvme0n1p4" in lines[0]
+    assert "/boot/efi" in lines[0]
+    _define(volumes, _volume("images", "win11.qcow2"))
+    assert _guard_result(env, volumes) == (OK, [PASSES], [])
+
+
+def test_bluevm_hooks_check_guard_volume_link(hosts, volumes):
+    # A link in a directory pool that leads to the disk of the host
+    def prepare(build):
+        build.symlink("/var/lib/libvirt/images/link.raw", "/dev/nvme0n1p4")
+
+    _define(volumes, _volume("images", "link.raw"))
+    status, lines, _advice = _guard_result(hosts.reference(prepare, fresh=False), volumes)
+    assert status == ERROR
+    assert "link.raw" in lines[0]
+
+
+def test_bluevm_hooks_check_guard_volume_unknown(hosts, volumes):
+    env = hosts.reference(fresh=False)
+    _define(volumes, _volume("images", "gone.raw"), _volume("nowhere", "x\u202e", "vdb"))
+    assert _guard_result(env, volumes) == (
+        WARNING,
+        [LOOK_UP % ("gone.raw", "images"), LOOK_UP % ("x\\u202e", "nowhere")],
+        [],
+    )
+    # One that is found is still checked
+    _define(volumes, _volume("images", "gone.raw"), _volume("disk", "nvme0n1p4", "vdb"))
+    status, lines, advice = _guard_result(env, volumes)
+    assert (status, len(lines), advice) == (ERROR, 2, [TAKE_OUT])
+
+
+class _Late(fakes.InlineDeadline):
+    """env.call_with_deadline() whose question number ``late`` has no answer in time"""
+
+    def __init__(self, late):
+        super().__init__()
+        self.late = late
+
+    def __call__(self, fn, seconds=hostrun.LIBVIRT_DEADLINE_SECONDS):
+        self.timeouts = int(len(self.calls) + 1 == self.late)
+        return super().__call__(fn, seconds)
+
+
+NOT_LOOKED_UP = "The volumes of %s were not looked up; the hook does not check volumes"
+LIBVIRT_LATE = (
+    "libvirt",
+    ERROR,
+    "libvirt did not answer within 60 s.",
+    "libvirt is busy; a VM may be starting. Try again later.",
+)
+
+
+def test_bluevm_hooks_check_guard_late_volume(hosts, volumes):
+    # R7-T-11: a volume that libvirt does not know is a warning, a libvirt
+    # that gives no answer an error, told once. Nobody asks it again, and no
+    # VM passes that was not checked completely.
+    for name in ("a", "b"):
+        _define(volumes, _volume("images", "win11.qcow2"), name=name)
+    env = hosts.reference(fresh=False, call_with_deadline=_Late(2))
+    *results, late = hooks.check_domain_guard(env, volumes)
+    assert [(item.check_id, item.status, item.detail, item.note) for item in results] == [
+        ("domain-guard:" + name, INFO, NOT_LOOKED_UP % name, False) for name in ("a", "b")
+    ]
+    assert (late.check_id, late.status, late.detail, late.advice) == LIBVIRT_LATE
+    assert env.call_with_deadline.calls == [60, 60]
+    # The guard itself needs no libvirt
+    _define(volumes, _volume("images", "win11.qcow2"), _pci(NVME, "yes"), name="b")
+    _define(volumes, name="c")
+    env = hosts.reference(fresh=False, call_with_deadline=_Late(2))
+    results = hooks.check_domain_guard(env, volumes)
+    assert [item.status for item in results] == [INFO, ERROR, OK, ERROR]
+
+
+def test_bluevm_hooks_check_guard_late_list(hosts):
+    env = hosts.reference(fresh=False, call_with_deadline=_Late(1))
+    conn = _connect()
+    _define(conn)
+    late = _one(hooks.check_domain_guard(env, conn), "libvirt")
+    assert (late.check_id, late.status, late.detail, late.advice) == LIBVIRT_LATE
+
+
+def test_bluevm_hooks_check_command(hosts):
+    # All four checks in the command itself, in the order of the design
+    conn = _connect()
+    _define(conn, _pci(RTX), _pci(RTX_AUDIO))
+    ids = ["host-devices", "domain-guard:win11", "hook", "selinux-hooks"]
+    for prepare, status, wanted in ((_on_vfio, OK, None), (_on_host, ERROR, 5)):
+        env = hosts.reference(prepare, fresh=False, connect=lambda: conn)
+        code, out, err = fakes.assert_read_only(env, ["check", "--json"])
+        assert wanted in (None, code), out + err
+        results = {result["id"]: result["status"] for result in json.loads(out)["results"]}
+        assert [name for name in results if name in ids] == ids
+        assert [results[name] for name in ids] == [INFO, status, OK, OK]
+    assert "Devices of the VM" not in _run(env, "check", "--setup-only")
+
+
+def test_bluevm_hooks_production_connection(hosts):
+    # env.connect() gives a VirtinstConnection, which is no virConnect
+    conn = VirtinstConnection("test://" + os.path.join(utils.DATADIR, "testdriver/empty.xml"))
+    conn.open(None, None)
+    _define(conn)
+    [vm] = conn.listAllDomains()
+    env = hosts.reference(connect=lambda: conn)
+    _applied(env, *INSTALL)
+    assert _reloads(env) == [UNIT]
+    assert _guard_result(env, conn) == (OK, [PASSES], [])
+    _add_ledgers(fakes.SysfsBuilder(env.root, env), _entry(vm.UUIDString()))
+    assert _plan(env, "remove-hooks")["warnings"] == [_pages("win11")]
+    conn.close()
+
+
+def test_bluevm_hooks_check_fedora(hosts):
+    # After install-hooks on Fedora 45 as it is, nothing is left to be done:
+    # a computer that is set up must not show warnings for ever
+    env = hosts.reference(**FEDORA)
+    _applied(env, *INSTALL)
+    code, out, _err = fakes.run_cli(env, ["check", "--setup-only"])
+    assert (code, out.splitlines()[-1]) == (hostcli.EXIT_OK, "No problems found.")
+
+
+#########
+# Texts #
+#########
+
+
+def test_bluevm_hooks_texts():
+    # What the user reads never offers a weaker host as the way out, and
+    # detaching a card by hand comes up only as what not to do
+    with open(hooks.__file__, encoding="utf-8") as f:
+        calls = [node for node in ast.walk(ast.parse(f.read())) if isinstance(node, ast.Call)]
+    texts = [call.args[0].value for call in calls if getattr(call.func, "id", None) == "_"]
+    assert len(texts) > 80
+    for word in ("setsebool", "setenforce", "semanage", "audit2allow", "amd_iommu", "Secure Boot"):
+        assert not [text for text in texts if word in text]
+    assert [text for text in texts if "detach" in text] == [SLOT_ADVICE]
+    permissive = [text for text in texts if "permissive" in text]
+    assert sorted(text.partition("because ")[2].partition(".")[0] for text in permissive) == [
+        "SELinux is permissive now",
+        "the policy makes the domain %(domain)s permissive",
+    ]

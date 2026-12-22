@@ -92,7 +92,6 @@ _HOOK_IDS = (
     "dir:/etc/libvirt/hooks/qemu.d",
     "strays:/etc/libvirt/hooks/qemu.d",
     "file:/etc/libvirt/hooks/qemu.d/bluevm",
-    "service-reload",
 )
 # The change ids that each operation can have, as fnmatch patterns. A
 # record that cannot be read blocks like one that holds its whole class.
@@ -100,7 +99,7 @@ OPERATION_CHANGE_IDS = {
     "setup-iommu": ("kernel-args",),
     "setup-vfio": _VFIO_IDS,
     "remove-vfio": _VFIO_IDS,
-    "install-hooks": _HOOK_IDS,
+    "install-hooks": _HOOK_IDS + ("service-reload",),
     "remove-hooks": _HOOK_IDS,
 }
 # These run beside an open or invalid record that they do not overlap
@@ -111,7 +110,9 @@ EMERGENCY_EXITS = ("remove-hooks", "remove-vfio")
 STEP_KINDS = {
     "dir": "virtinst.bluevm.txn:DirStep",
     "file": "virtinst.bluevm.txn:FileStep",
+    "hook": "virtinst.bluevm.hooks:HookStep",
     "initramfs": "virtinst.bluevm.vfio:InitramfsStep",
+    "service-reload": "virtinst.bluevm.hooks:ServiceReloadStep",
 }
 # Steps of these kinds change kernel arguments or initramfs images: a
 # package manager and a shutdown must wait for them (section 5.1)
@@ -147,10 +148,7 @@ _REMOVE_VFIO = (
     "sudo rm -f /etc/modprobe.d/bluevm-vfio.conf /etc/dracut.conf.d/bluevm-vfio.conf"
     " && sudo dracut --regenerate-all --force"
 )
-_REMOVE_HOOK = (
-    "sudo rm -f /etc/libvirt/hooks/qemu.d/bluevm"
-    " && sudo systemctl try-reload-or-restart virtqemud.service"
-)
+_REMOVE_HOOK = "sudo rm -f /etc/libvirt/hooks/qemu.d/bluevm"
 MANUAL_REMOVAL = {
     "setup-vfio": _REMOVE_VFIO,
     "remove-vfio": _REMOVE_VFIO,
@@ -361,7 +359,7 @@ class Step:
     """
 
     kind = None
-    # Runs again after all other undos: initramfs, service reload
+    # Runs again after all other undos: initramfs
     derived = False
     # Its change and its undo act only after a restart
     restart_required = False

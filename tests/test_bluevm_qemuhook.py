@@ -4630,7 +4630,8 @@ def test_bluevm_qemuhook_poolio_reads(host):
     assert pool_io.read_text("/etc/odd") == "\ufffd a"
     host.builder.write("/etc/long", "y" * 200000)
     assert pool_io.read_text("/etc/long") == "y" * 200000
-    assert pool_io.listdir("/etc/libvirt") == pool_io.listdir("/none") == []
+    host.builder.mkdir("/etc/empty")
+    assert pool_io.listdir("/etc/empty") == pool_io.listdir("/none") == []
     assert pool_io.listdir("/etc/odd") == []
     assert pool_io.listdir("/sys/kernel/mm/hugepages")[0] == "hugepages-1048576kB"
     assert pool_io.resolve("/usr/sbin/rpm") == "/usr/bin/rpm"

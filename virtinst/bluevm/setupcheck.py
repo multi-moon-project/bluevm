@@ -68,7 +68,7 @@ _TOOL_USES = {
         "policycoreutils",
         ("setup-iommu", "setup-vfio", "remove-vfio", "install-hooks", "remove-hooks"),
     ),
-    "systemctl": ("systemd", ("install-hooks", "remove-hooks")),
+    "systemctl": ("systemd", ("install-hooks",)),
     "rpm": ("rpm", ("setup-iommu", "setup-vfio", "remove-vfio")),
 }
 

@@ -1,0 +1,65 @@
+<!--
+The storage pools of the volume cases of the check "domain-guard", for the
+test driver (tests/test_bluevm_hooks.py). The paths are those of the fake
+reference host of tests/bluevm_fakes.py: its system disk is nvme0n1.
+-->
+<node>
+
+  <cpu>
+    <nodes>1</nodes>
+    <sockets>1</sockets>
+    <cores>6</cores>
+    <threads>2</threads>
+    <active>12</active>
+    <mhz>4000</mhz>
+    <model>x86_64</model>
+  </cpu>
+  <memory unit='GiB'>32</memory>
+
+  <pool type='disk'>
+    <name>disk</name>
+    <uuid>5a0f2ab0-6ad1-4a37-9a0e-6b1a5f7c0001</uuid>
+    <source>
+      <device path='/dev/nvme0n1'/>
+      <format type='gpt'/>
+    </source>
+    <target>
+      <path>/dev</path>
+    </target>
+
+    <volume type='block'>
+      <name>nvme0n1p4</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='GiB'>100</allocation>
+      <target/>
+    </volume>
+  </pool>
+
+  <pool type='dir'>
+    <name>images</name>
+    <uuid>5a0f2ab0-6ad1-4a37-9a0e-6b1a5f7c0002</uuid>
+    <source/>
+    <target>
+      <path>/var/lib/libvirt/images</path>
+    </target>
+
+    <volume type='file'>
+      <name>win11.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='GiB'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+
+    <volume type='file'>
+      <name>link.raw</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='GiB'>0</allocation>
+      <target>
+        <format type='raw'/>
+      </target>
+    </volume>
+  </pool>
+
+</node>

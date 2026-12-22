@@ -32,6 +32,7 @@ import io
 import json
 import os
 import re
+import runpy
 import shlex
 import shutil
 import signal
@@ -3818,3 +3819,84 @@ class SinglePassMatrix(CrashMatrix):
                 getattr(crash, "check_" + point.window.replace("-", "_"))()
             shutil.rmtree(os.path.dirname(root))
         return len(copies)
+
+
+################################
+# Slice S7: the installed hook #
+################################
+
+HOOK_SOURCE = "virtinst/bluevm/qemuhook.py"
+HOOK_DIRS = ("/etc/libvirt/hooks", "/etc/libvirt/hooks/qemu.d")
+# sha256 of a hook copy -> its namespace: a crash matrix runs the same bytes
+# thousands of times
+_HOOK_COPIES = {}
+
+
+def load_hook_copy(path):
+    """
+    The namespace of the hook copy at the local ``path``, never that of the
+    imported module. Its HookTripwire counts as a violation of this test.
+    """
+    with open(path, "rb") as f:
+        digest = hashlib.sha256(f.read()).hexdigest()
+    if digest not in _HOOK_COPIES:
+        _HOOK_COPIES[digest] = runpy.run_path(path)
+    namespace = _HOOK_COPIES[digest]
+    if namespace.get("watched_by") is not _ACTIVE["patch"]:
+        namespace["watched_by"] = _ACTIVE["patch"]
+        watch_hook_namespace(namespace)
+    return namespace
+
+
+class FakeHook:
+    """
+    "/etc/libvirt/hooks/qemu.d/bluevm --self-test": the bytes that are
+    installed in the fake root run on that root, so a damaged copy fails
+    here as it would on a real host
+    """
+
+    def __init__(self, env):
+        self.env = env
+
+    def __call__(self, argv, _input_bytes):
+        assert argv == [hostrun.HOOK_PATH, "--self-test"], argv
+        out = io.StringIO()
+        try:
+            hook = load_hook_copy(os.path.join(self.env.root, argv[0][1:]))
+            reader = hook["PoolIO"](self.env.root, trusted_uid=self.env.trusted_uid)
+            code = hook["self_test"](reader, out)
+        except Exception as e:
+            return command_result(argv, 1, out.getvalue(), "%s: %s\n" % (type(e).__name__, e))
+        return command_result(argv, code, out.getvalue())
+
+
+SIMULATORS[os.path.basename(hostrun.HOOK_PATH)] = FakeHook
+
+
+def _installed_hook(builder):
+    """CONFIGURED_STATE: what install-hooks leaves in /etc/libvirt"""
+    for path in HOOK_DIRS:
+        builder.mkdir(path)
+    builder.write(hostrun.HOOK_PATH, code_files()[HOOK_SOURCE], 0o755)
+
+
+CONFIGURED_STATE.append(_installed_hook)
+
+STEP_SAMPLES["hook"] = {
+    "kind": "hook",
+    "status": "applied",
+    "path": hostrun.HOOK_PATH,
+    "remove": False,
+    "content_sha256": "0" * 64,
+    "mode": 0o755,
+    "marker": "# bluevm-hook-format:",
+    "backup": None,
+    "before": {"exists": False},
+    "after": None,
+}
+STEP_SAMPLES["service-reload"] = {
+    "kind": "service-reload",
+    "status": "applied",
+    "units": ["virtqemud.service", "libvirtd.service"],
+    "reloaded": ["virtqemud.service"],
+}

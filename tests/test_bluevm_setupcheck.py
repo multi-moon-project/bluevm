@@ -1805,7 +1805,7 @@ def test_bluevm_setupcheck_tools(tmp_path):
         "lsinitrd": ("dracut", "setup-vfio, remove-vfio"),
         "modprobe": ("kmod", "setup-vfio"),
         "restorecon": ("policycoreutils", every),
-        "systemctl": ("systemd", "install-hooks, remove-hooks"),
+        "systemctl": ("systemd", "install-hooks"),
         # Every command with a KernelArgsStep or an InitramfsStep locks the
         # rpm database (section 5.1)
         "rpm": ("rpm", "setup-iommu, setup-vfio, remove-vfio"),

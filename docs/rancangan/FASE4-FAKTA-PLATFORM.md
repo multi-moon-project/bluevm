@@ -1252,7 +1252,7 @@ the reloads also with 262-3)
 - Fedora Workstation shows no pop-up, because setroubleshoot is not part of it. To look:
   `sudo ausearch -m AVC -ts recent -c rpc-virtqemud -f bluevm`.
 - Evidence: `hook/vm/01`, `05`, `06`, `07`, `12`, `18` and `20`; `hook/selinux/02` to `04` and `07`.
-- Design: check #9 is a WARNING on Fedora 45, never OK.
+- Design: check #9 is a note on Fedora 45, never OK: the user can do nothing about Fedora's own policy.
 
 **F9.25 If virtqemud_t became enforcing.** (high; shown in a disposable VM with an edited policy)
 - Every VM start fails, also of VMs that are not blueVM's: `unexpected exit status 126: libvirt:  error : cannot execute
