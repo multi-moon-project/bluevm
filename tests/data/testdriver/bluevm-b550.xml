@@ -1,0 +1,987 @@
+<node>
+<!--
+  blueVM test-driver fixture: the PCI devices of the reference PC (ASRock
+  B550 Pro4, BIOS P4.00, Ryzen 5 5500GT, RTX 3070 Ti), read with "virsh -r
+  nodedev-dumpxml" on Fedora 45 (libvirt 12.6.0) on 22 December 2026 with the
+  IOMMU and the iGPU on. IDs, names, tree and IOMMU groups are real. Left
+  out: the changing <pci-express> link state; the system device is made up.
+
+  IOMMU groups:
+    none  00:00.0 root complex, 00:00.2 IOMMU
+    0     00:01.0 dummy host bridge, 00:01.1 GPP bridge, 01:00.0 RTX 3070 Ti,
+          01:00.1 its HD audio => ready
+    1     both NVMe controllers, SATA, Ethernet, the chipset USB controller
+          and their bridges
+    2     07:00.0 iGPU (boot display) with audio, PSP and two USB controllers
+    3     SMBus and LPC bridge
+    4     00:18.x data fabric
+
+  libvirt's test driver drops <driver> when it loads this file.
+-->
+  <cpu>
+    <nodes>1</nodes>
+    <sockets>1</sockets>
+    <cores>6</cores>
+    <threads>2</threads>
+    <active>12</active>
+    <mhz>3600</mhz>
+    <model>x86_64</model>
+  </cpu>
+  <memory>33554432</memory>
+
+  <device>
+    <name>computer</name>
+    <capability type='system'>
+      <hardware>
+        <vendor>Synthetic</vendor>
+        <version>B550 Pro4 (real PCI devices)</version>
+        <uuid>00000000-b1e0-4000-8000-000000000004</uuid>
+      </hardware>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:00.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1630'>Renoir/Cezanne Root Complex</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_00_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:00.2</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x080600</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>0</slot>
+      <function>2</function>
+      <product id='0x1631'>Renoir/Cezanne IOMMU</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>0</function>
+      <product id='0x1632'>Renoir PCIe Dummy Host Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>1</function>
+      <product id='0x1633'>Renoir PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>0</function>
+      <product id='0x1632'>Renoir PCIe Dummy Host Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>1</function>
+      <product id='0x1634'>Renoir/Cezanne PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>2</function>
+      <product id='0x1634'>Renoir/Cezanne PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_08_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>8</slot>
+      <function>0</function>
+      <product id='0x1632'>Renoir PCIe Dummy Host Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_08_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>8</slot>
+      <function>1</function>
+      <product id='0x1635'>Renoir Internal PCIe GPP Bridge to Bus</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_14_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:14.0</path>
+    <parent>computer</parent>
+    <driver>
+      <name>piix4_smbus</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0500</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>20</slot>
+      <function>0</function>
+      <product id='0x790b'>FCH SMBus Controller</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x14' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x14' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_14_3</name>
+    <path>/sys/devices/pci0000:00/0000:00:14.3</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060100</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>20</slot>
+      <function>3</function>
+      <product id='0x790e'>FCH LPC Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x14' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x14' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>0</function>
+      <product id='0x166a'>Cezanne Data Fabric; Function 0</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.1</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>1</function>
+      <product id='0x166b'>Cezanne Data Fabric; Function 1</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.2</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>2</function>
+      <product id='0x166c'>Cezanne Data Fabric; Function 2</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_3</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.3</path>
+    <parent>computer</parent>
+    <driver>
+      <name>k10temp</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>3</function>
+      <product id='0x166d'>Cezanne Data Fabric; Function 3</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_4</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.4</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>4</function>
+      <product id='0x166e'>Cezanne Data Fabric; Function 4</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_5</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.5</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>5</function>
+      <product id='0x166f'>Cezanne Data Fabric; Function 5</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_6</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.6</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>6</function>
+      <product id='0x1670'>Cezanne Data Fabric; Function 6</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_18_7</name>
+    <path>/sys/devices/pci0000:00/0000:00:18.7</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>24</slot>
+      <function>7</function>
+      <product id='0x1671'>Cezanne Data Fabric; Function 7</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x3'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x1'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x6'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x4'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x2'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x7'/>
+        <address domain='0x0000' bus='0x00' slot='0x18' function='0x5'/>
+      </iommuGroup>
+      <pci-express/>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>nouveau</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2482'>GA104 [GeForce RTX 3070 Ti]</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x228b'>GA104 High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_02_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.0</path>
+    <parent>pci_0000_00_02_1</parent>
+    <driver>
+      <name>xhci_hcd</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0330</class>
+      <domain>0</domain>
+      <bus>2</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x43ee'>500 Series Chipset USB 3.1 XHCI Controller</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_02_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.1</path>
+    <parent>pci_0000_00_02_1</parent>
+    <driver>
+      <name>ahci</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x010601</class>
+      <domain>0</domain>
+      <bus>2</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x43eb'>500 Series Chipset SATA Controller</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_02_00_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.2</path>
+    <parent>pci_0000_00_02_1</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>2</bus>
+      <slot>0</slot>
+      <function>2</function>
+      <product id='0x43e9'>500 Series Chipset Switch Upstream Port</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_03_04_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.2/0000:03:04.0</path>
+    <parent>pci_0000_02_00_2</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>3</bus>
+      <slot>4</slot>
+      <function>0</function>
+      <product id='0x43ea'>500 Series Chipset Switch Downstream Port</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_03_07_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.2/0000:03:07.0</path>
+    <parent>pci_0000_02_00_2</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>3</bus>
+      <slot>7</slot>
+      <function>0</function>
+      <product id='0x43ea'>500 Series Chipset Switch Downstream Port</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_04_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.2/0000:03:04.0/0000:04:00.0</path>
+    <parent>pci_0000_03_04_0</parent>
+    <driver>
+      <name>nvme</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x010802</class>
+      <domain>0</domain>
+      <bus>4</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2261'>SM2261XT x2 NVMe SSD Controller (DRAM-less)</product>
+      <vendor id='0x126f'>Silicon Motion, Inc.</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_05_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.2/0000:03:07.0/0000:05:00.0</path>
+    <parent>pci_0000_03_07_0</parent>
+    <driver>
+      <name>r8169</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x020000</class>
+      <domain>0</domain>
+      <bus>5</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x8161'>RTL8111/8168/8411 PCI Express Gigabit Ethernet Controller</product>
+      <vendor id='0x10ec'>Realtek Semiconductor Co., Ltd.</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_06_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2/0000:06:00.0</path>
+    <parent>pci_0000_00_02_2</parent>
+    <driver>
+      <name>nvme</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x010802</class>
+      <domain>0</domain>
+      <bus>6</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1602'>NVMe SSD Controller MAP1602 (DRAM-less)</product>
+      <vendor id='0x1e4b'>MAXIO Technology (Hangzhou) Ltd.</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x06' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x03' slot='0x04' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+        <address domain='0x0000' bus='0x03' slot='0x07' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.0</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>amdgpu</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1638'>Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]</product>
+      <vendor id='0x1002'>Advanced Micro Devices, Inc. [AMD/ATI]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.1</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x1637'>Renoir/Cezanne HDMI/DP Audio Controller</product>
+      <vendor id='0x1002'>Advanced Micro Devices, Inc. [AMD/ATI]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.2</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>ccp</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x108000</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>2</function>
+      <product id='0x15df'>Raven/Raven2/FireFlight/Renoir/Cezanne Platform Security Processor</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_3</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.3</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>xhci_hcd</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0330</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>3</function>
+      <product id='0x1639'>Renoir/Cezanne USB 3.1</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_4</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.4</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>xhci_hcd</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0330</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>4</function>
+      <product id='0x1639'>Renoir/Cezanne USB 3.1</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_07_00_6</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:07:00.6</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>7</bus>
+      <slot>0</slot>
+      <function>6</function>
+      <product id='0x15e3'>Ryzen HD Audio Controller</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x0'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x6'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x4'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x2'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x3'/>
+        <address domain='0x0000' bus='0x07' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+</node>

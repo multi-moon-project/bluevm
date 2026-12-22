@@ -1,10 +1,10 @@
 # Progress blueVM
 
-Checkpoint terakhir: **21 Desember 2026**. Dokumen ini adalah **queue kerja yang wajib dijalankan**, bukan hanya riwayat. Gunakan [Jadwal aktif T0–T5](#jadwal-aktif-t0t5) sebagai urutan kerja harian; proyek tidak berhenti setelah penulisan rancangan. Rencana lengkapnya ada di [ROADMAP.md](ROADMAP.md), spesifikasi teknisnya di [TEKNIK-DESKTOP.md](TEKNIK-DESKTOP.md), dan alasannya di [ARSITEKTUR.md](ARSITEKTUR.md).
+Checkpoint terakhir: **22 Desember 2026**. Dokumen ini adalah **queue kerja yang wajib dijalankan**, bukan hanya riwayat. Gunakan [Jadwal aktif T0–T5](#jadwal-aktif-t0t5) sebagai urutan kerja harian; proyek tidak berhenti setelah penulisan rancangan. Rencana lengkapnya ada di [ROADMAP.md](ROADMAP.md), spesifikasi teknisnya di [TEKNIK-DESKTOP.md](TEKNIK-DESKTOP.md), dan alasannya di [ARSITEKTUR.md](ARSITEKTUR.md).
 
 **Eksekusi dimulai 20 Desember 2026:** T0 ditandai `[~]` dan langsung dikerjakan: audit domain read-only, normalisasi artifak, serta redaction dan laporan terukur memakai test driver. Lihat hasil verifikasi per item; jangan mengganti statusnya dari rencana ke selesai tanpa bukti. *Koreksi status (21 Desember 2026): T0 tidak dikerjakan di jalur ini dan T0-A berstatus `[-]` (lihat catatan di [Jadwal aktif T0–T5](#jadwal-aktif-t0t5)). File `virtinst/bluevm/artifacts.py` yang sudah ada belum punya tes dan tidak dirawat di sini.*
 
-**Titik beku Windows (21 Desember 2026):** semua yang bisa dikerjakan di Windows/WSL selesai sampai gelombang 2a dan Fase 4 S1, dan lolos verifikasi penuh koordinator. Setelah laporan akhir koordinator hari ini, folder blueVM di Windows tidak diubah lagi, termasuk dokumen ini. Pengembangan berlanjut di Fedora: lihat [PINDAH-KE-FEDORA 2.3](PINDAH-KE-FEDORA.md#23-titik-beku-folder-bluevm-di-windows-tidak-diubah-lagi) dan [urutan pekerjaan di Fedora](PINDAH-KE-FEDORA.md#5-urutan-pekerjaan-di-fedora).
+**Pengembangan berlanjut di Fedora sejak 22 Desember 2026.** Folder ini hasil clone dari GitHub (Cara 1), commit `49d87bb62`. Titik beku Windows 21 Desember 2026 sudah berakhir. Pemilik belum menyebut perubahan di Windows setelah commit itu, jadi GitHub dianggap salinan terbaru. Urutan kerja ada di [PINDAH-KE-FEDORA bagian 5](PINDAH-KE-FEDORA.md#5-urutan-pekerjaan-di-fedora).
 
 Legenda: `[x]` selesai dan sudah diverifikasi · `[~]` sedang dikerjakan atau baru sebagian · `[ ]` belum dikerjakan
 
@@ -12,9 +12,9 @@ Legenda: `[x]` selesai dan sudah diverifikasi · `[~]` sedang dikerjakan atau ba
 
 | Fase | Status | Keterangan |
 |---|---|---|
-| 0. Persiapan | Sebagian | Fork dan lingkungan uji siap; repo `origin` sudah dibuat pemilik, belum di-push (menunggu identitas git) |
+| 0. Persiapan | Selesai | Repo `origin` berisi commit pertama blueVM; lingkungan uji Fedora siap dan baseline-nya tercatat |
 | 1. Kerangka kode | Selesai | Paket, menu, jendela, dan tes sudah jalan. Hasil seluruh tes upstream sama dengan baseline |
-| 2. Deteksi + Host Check | Selesai di test driver | Logika dan halaman UI Host Check selesai; verifikasi akhir butuh hardware baru |
+| 2. Deteksi + Host Check | Hampir selesai | `bluevm-host check` terverifikasi di hardware nyata (11 dari 11 OK, 22 Desember 2026); halaman Host Check di GUI belum dicoba di Fedora |
 | 3. Wizard dan profil terpadu | Sebagian | Perencana RAM/CPU, XML profil (GPU `managed='no'`), inti provisioning (W1), dan infrastruktur tes GTK (W3) lulus tes sintetis; W2 dan W4–W6 dikerjakan di Fedora; Desktop Hardware belum |
 | 4. `bluevm-host` + hook | Sebagian | Rancangan final; S1 (`bluevm-host check`, wrapper root, polkit, tmpfiles) lulus tes sintetis; S2–S13 dikerjakan di Fedora |
 | 5. Looking Glass | Belum | Rumus ukuran shared memory sudah dipakai pembuat XML profil |
@@ -54,7 +54,7 @@ ang independen hanya jika file owner berbeda dan kontrak datanya stabil.
 
 ## Hardware acuan
 
-Pekerjaan awal difokuskan ke satu mesin: PC pemilik setelah CPU dan GPU-nya diganti pada 21 Desember 2026. Data di tabel ini diperiksa langsung di PC tersebut secara read-only pada 20 Desember 2026, atas izin pemilik.
+Pekerjaan awal difokuskan ke satu mesin: PC pemilik setelah CPU dan GPU-nya diganti pada 21 Desember 2026. Data di tabel ini diperiksa langsung di PC tersebut secara read-only pada 20 Desember 2026, atas izin pemilik. Kolom kanan adalah rencana saat itu; keadaan sebenarnya sejak 22 Desember 2026 ada di [daftar pekerjaan Fedora](#rencana-kerja-sampai-pindah-ke-fedora).
 
 | Komponen | Sekarang | Mulai 21 Desember 2026 (target blueVM) |
 |---|---|---|
@@ -92,16 +92,27 @@ Diselesaikan di Windows/WSL sebelum pindah:
 - [x] Putaran rancangan Fase 4 untuk 6 temuan minor terakhir: selesai tanpa blocker atau major tersisa. Sisa 5 minor dan 19 nit dibawa ke bagian implementasinya di Fedora ([bagian 19.6 rancangan](rancangan/FASE4-BLUEVM-HOST.md#196-open-after-the-seventh-verification)).
 - [x] Verifikasi penuh koordinator setelah semuanya digabung, lalu PROGRESS dan ARSITEKTUR diperbarui (`managed='no'`, kontrak HostFS, lokasi file `bluevm-host`). Selesai 21 Desember 2026. Gerbang pertama menemukan HERM-1-LOG (lihat [Bug dan temuan review](#bug-dan-temuan-review)); setelah perbaikannya, gerbang ulang lolos (lihat tabel hasil verifikasi).
 - [x] Dokumen serah-terima [PINDAH-KE-FEDORA.md](PINDAH-KE-FEDORA.md): cara memindahkan repo, paket yang perlu dipasang, perintah tes, catatan untuk sesi Claude berikutnya, dan urutan uji hardware pertama. Ditulis dari dua riset bersumber (100 fakta), lalu direview untuk akurasi (5 major, 8 minor, 11 nit) dan kejelasan (3 major, 16 minor, 15 nit). Semua temuan diterapkan lewat penulisan ulang. Yang paling penting: push pertama butuh login GitHub pemilik dan izin `workflow`, perintah `sudo` dijalankan pemilik sendiri di terminal, ada titik beku setelah laporan akhir di Windows, dan butir checklist §19.6 diperbaiki sebelum uji hardware. Verifikasi ulang (21 Desember 2026): dari 32 temuan lama tingkat major dan minor, 31 terbukti beres dan 1 baru sebagian lalu ditutup, tidak ada blocker atau major baru, dan 10 minor baru serta nit-nitnya diperbaiki (dokumen 950 baris). Tiga butir di file lain diterapkan koordinator: panduan dual boot (Tahap 1.1 langkah 6, 6B.2 langkah 1, Tahap 9 langkah 2) dan README (push ke `bluevm`, catatan CB-7 sebelum merge upstream). Ditautkan dari README dan panduan dual boot.
-- [ ] Commit ke branch `bluevm` dan push ke GitHub, kalau semua tes lolos dan identitas git (nama dan email) sudah diberikan pemilik. Semua tes lolos 21 Desember 2026; commit belum dibuat karena identitas git belum diberikan. Tanpa push, folder repo dibawa lewat hard disk backup ([PINDAH-KE-FEDORA 2.2](PINDAH-KE-FEDORA.md#22-yang-kamu-kerjakan) langkah 4 dan [3.6](PINDAH-KE-FEDORA.md#36-ambil-folder-bluevm) Cara 2); partisi Windows hanya cadangan di Jalur A.
+- [x] Commit ke branch `bluevm` dan push ke GitHub. Commit `49d87bb62` (22 Desember 2026) ada di `origin/bluevm`, dipastikan dari Fedora dengan `git fetch`.
 - [x] Catatan titik beku (21 Desember 2026) di bagian atas dokumen ini: setelah laporan akhir koordinator, folder blueVM di Windows tidak diubah lagi ([PINDAH-KE-FEDORA 2.3](PINDAH-KE-FEDORA.md#23-titik-beku-folder-bluevm-di-windows-tidak-diubah-lagi)).
 
 Dikerjakan di Fedora (setelah pindah):
 
-- [ ] Menyiapkan lingkungan pengembangan dan menjalankan semua tes untuk mencatat baseline Fedora (kegagalan lingkungan di WSL bisa berbeda di Fedora).
-- [ ] Data uji hardware acuan dari XML node device asli (ID PCI dan IOMMU group sungguhan), menggantikan fixture dengan ID karangan.
+- [x] Menyiapkan lingkungan pengembangan dan menjalankan semua tes untuk mencatat baseline Fedora. Selesai 22 Desember 2026 sebagai pengguna biasa, tanpa sudo (Python 3.15.0, libvirt 12.6.0, pytest 9.1.1): seluruh pytest **1804 lolos, 0 gagal, 3 dilewati**; 1191 tes blueVM lolos di backend libxml2 dan etree. Kelima kegagalan lingkungan di WSL tidak muncul di sini.
+  - `tests/test_dist.py`: 4 lolos (termasuk appstream), 1 gagal. `test_validate_pot_strings` gagal karena gettext 1.0 memperingatkan URL di dalam teks terjemahan `ui/createvm.ui` dan `virtinst/virtinstall.py`. Keduanya file upstream yang tidak diubah; tidak ada peringatan untuk file blueVM.
+  - `meson test`: codespell dan pytest lolos. pylint 4.0.10 gagal hanya di `tests/uitests/lib/_node.py` (3) dan `virtManager/lib/testmock.py` (2), keduanya file upstream.
+  - Uji isolasi HERM-1 dengan `HOME` sementara: tidak ada file yang ditulis ke home. `meson install`: `bluevm-host` mode 755, kebijakan polkit dan tmpfiles 644.
+  - Black 25.1.0 dan ruff 0.12.0 berjalan di Python 3.15.
+- [x] Pengaturan BIOS PC acuan, diperbaiki pemilik dan **terverifikasi di hardware nyata** 22 Desember 2026 (BIOS P4.00, kernel 7.2.11, libvirt 12.6.0, QEMU 11.1.2). Sebelumnya IOMMU, iGPU, dan Secure Boot mati. Sekarang:
+  - IOMMU aktif dengan 5 group, Secure Boot aktif, SELinux enforcing.
+  - iGPU `07:00.0` (1002:1638, `amdgpu`) menjadi `boot_vga` dan memegang monitor, dengan memori 512 MB. MemTotal 32.201.008 KiB.
+  - RTX 3070 Ti `01:00.0` (10de:2482, `nouveau`) dan audionya `01:00.1` (10de:228b) satu group hanya dengan dummy host bridge dan GPP bridge.
+  - Kedua SSD NVMe, SATA, LAN, dan USB chipset berada dalam satu IOMMU group; dua kontroler USB dari CPU segroup dengan iGPU. Jadi tidak ada SSD, LAN, atau kontroler USB yang bisa diserahkan ke VM sendiri-sendiri. USB untuk VM harus lewat passthrough per perangkat.
+  - Berbeda dari rencana: Fedora terpasang di SSD NVMe terpisah berukuran 119 GB (sisa sekitar 107 GB). SSD 512 GB berisi satu partisi yang formatnya tidak dikenali Fedora, dan tidak disentuh.
+- [x] Data uji hardware acuan dari XML node device asli: `tests/data/testdriver/bluevm-b550.xml` (35 perangkat PCI, tanpa nomor seri) dan `test_reference_pc_real_devices`. Capabilities CPU asli memberi rencana pin yang sama dengan fixture `amd-6c12t-apu.xml`. `bluevm-ref.xml` dan `reference_host()` masih memakai placeholder untuk NVMe, USB, dan LAN; `bluevm-amd.xml` tetap dipakai sebagai kasus sintetis.
 - [ ] Fase 3: W2 (model pembuatan VM), W4 (jendela wizard), W5 (tab Setup), W6 (panduan wizard).
 - [ ] Fase 4: S2–S12 sesuai urutan rancangan, lalu S13 dari rekaman alat asli.
-- [ ] Verifikasi Host Check dan `bluevm-host` di host asli, lalu uji passthrough pertama (lihat [panduan dual boot, Tahap 9](PANDUAN-DUALBOOT.md#jangan-pasang-driver-nvidia-di-fedora)). Sebelum uji hardware, perbaiki dulu butir checklist di bagian 19.6 rancangan Fase 4 (R7-H-03 untuk F.3, R7-H-04, R7-H-05, R7-H-10).
+- [~] `./bluevm-host check` di host asli, 22 Desember 2026, sebagai pengguna biasa lewat polkit: **11 dari 11 OK, exit 0, terverifikasi di hardware nyata**. Halaman Host Check di GUI belum dicoba. Temuan: hasilnya "No problems found" padahal RTX masih dipegang `nouveau`, sehingga VM `managed='no'` belum bisa menyala (cek `gpu-binding` menyusul di S5), dan teks "libvirt loads it when the VM starts" pada cek vfio-pci tidak lagi tepat sejak W0.
+- [ ] Verifikasi sisa `bluevm-host` di host asli, lalu uji passthrough pertama (lihat [panduan dual boot, Tahap 9](PANDUAN-DUALBOOT.md#jangan-pasang-driver-nvidia-di-fedora)). Sebelum uji hardware, perbaiki dulu butir checklist di bagian 19.6 rancangan Fase 4 (R7-H-03 untuk F.3, R7-H-04, R7-H-05, R7-H-10).
 - [ ] Fase 5 (Looking Glass), bagian Fase 6 yang bisa dites, dan Fase 7 (paket RPM, dokumentasi pengguna).
 - [ ] Instalasi Windows 11 lewat wizard, driver resmi NVIDIA, Looking Glass, dan validasi Secure Boot/TPM/VBS/HVCI.
 
@@ -155,7 +166,7 @@ Dimulai 20 Desember 2026. Semua tes memakai test driver libvirt dan data sinteti
   - [x] Bagian CPU: `tests/data/bluevm/caps/amd-6c12t-apu.xml` dan `test_bluevm_plan_reference_cpu`. Hasilnya: VM di CPU 1–5 dan 7–11 (5 core/10 thread), host dan `emulatorpin` di CPU 0 dan 6, RAM VM 24 GiB tanpa peringatan. Fixture ini mengasumsikan UMA sekitar 512 MB (MemTotal 32.559.108 KiB). Kalau `UMA_AUTO` ternyata 2 GB, host tinggal sekitar 5,5 GiB dan perencana memberi peringatan.
   - [~] Bagian GPU: susunan IOMMU group platform AMD diuji dengan `tests/data/testdriver/bluevm-amd.xml`. Isinya dummy host bridge tanpa driver, GPP bridge, dan dua fungsi GPU NVIDIA dalam satu group, ditambah iGPU AMD. Host Check menilai GPU itu siap. Fixture ini memakai ID produk karangan. Data uji dengan ID asli 5500GT dan RTX 3070 Ti belum ada.
 - [x] Catat penyimpangan desain di ARSITEKTUR.md: bagian baru [Penyimpangan dari ROADMAP](ARSITEKTUR.md#penyimpangan-dari-roadmap), aturan IOMMU group di [Catatan GPU NVIDIA](ARSITEKTUR.md#catatan-gpu-nvidia), aturan pembuat XML profil di [Konfigurasi VM target](ARSITEKTUR.md#konfigurasi-vm-target), dan baris `tests/data/bluevm/<jenis>/` di tabel lokasi file (CB-6). Checkbox ROADMAP.md sengaja tidak dicentang, karena ROADMAP menyatakan checkbox-nya rencana, bukan status.
-- [ ] Commit ke branch `bluevm` dan push ke [repo GitHub pemilik](https://github.com/multi-moon-project/bluevm). Disetujui pemilik 21 Desember 2026, dijalankan setelah semua tes lolos (lihat [Butuh keputusan pemilik](#butuh-keputusan-pemilik)). Semua tes lolos 21 Desember 2026; menunggu identitas git dari pemilik.
+- [x] Commit ke branch `bluevm` dan push ke [repo GitHub pemilik](https://github.com/multi-moon-project/bluevm): commit `49d87bb62`, 22 Desember 2026.
 
 Hasil verifikasi terakhir (21 Desember 2026, setelah gelombang 2a dan Fase 4 S1 digabung dan HERM-1-LOG diperbaiki). Semua baris dijalankan ulang sendiri oleh koordinator, kecuali baris yang diberi tanggal lain atau keterangan lain.
 
@@ -188,10 +199,10 @@ Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah 
 ## Fase 0: Persiapan
 
 - [x] Fork virt-manager dengan remote `upstream` (basis commit `12909e1ef`, setelah v5.1.0).
-- [ ] Buat repo blueVM sendiri dan push sebagai `origin`. Repo sudah dibuat pemilik: https://github.com/multi-moon-project/bluevm (masih kosong saat dicek 21 Desember 2026). Semua tes lolos di gerbang koordinator 21 Desember 2026 (hanya 5 kegagalan lingkungan yang sudah dikenal); push menunggu identitas git (nama dan email) dari pemilik.
+- [x] Buat repo blueVM sendiri dan push sebagai `origin`: https://github.com/multi-moon-project/bluevm, commit pertama `49d87bb62` (22 Desember 2026). Repo itu publik: bisa di-clone tanpa login.
 - [x] Siapkan Linux untuk pengembangan: dipakai WSL2 Ubuntu 26.04 di Windows (bukan Fedora), dengan Python 3.14, libvirt 12.0.0, pytest, pylint, meson, dan xvfb. Ini cukup untuk tes dengan test driver.
 - [x] Baseline tes upstream:
-  - [x] pytest: 607 lolos, 5 gagal karena lingkungan (4 tes butuh program `cpio`, 1 tes tidak cocok dengan versi osinfo-db), 4 dilewati.
+  - [x] pytest: 607 lolos, 5 gagal karena lingkungan (4 tes butuh program `cpio`, dan `test_debian`, karena symlink tersimpan sebagai file teks di checkout Windows; dibuktikan di Fedora 22 Desember 2026 dengan clone `core.symlinks=false`), 4 dilewati.
   - [x] `meson test`, dijalankan 20 Desember 2026 di tree blueVM: codespell lolos. pytest gagal karena 5 kegagalan lingkungan yang sama. pylint gagal hanya di file upstream yang tidak diubah blueVM: modul dogtail dan pyatspi tidak terpasang, plus 2 peringatan di `tests/uitests/lib/_node.py` dan `virtManager/lib/testmock.py`.
   - [x] Menjalankan aplikasi dari source dengan test driver, lewat smoke test UI di xvfb.
 - [~] Pelajari kode upstream: sudah ada peta kode untuk node device, capabilities, pembuatan XML guest, infrastruktur tes, dan UI (jendela utama dan host). Alur `createvm.py` dan `addhardware.py` belum dipelajari secara mendalam.
@@ -447,16 +458,21 @@ Temuan minor dari review adversarial (kode ID dipakai di catatan review):
 
 ## Lingkungan pengembangan dan cara membatalkannya
 
-- Tes dijalankan di WSL2 Ubuntu 26.04, karena `virtinst` tidak bisa diimpor di Windows.
-- Paket WSL yang dipasang untuk tes: `virt-manager python3-libvirt gir1.2-libosinfo-1.0 osinfo-db python3-libxml2 python3-requests python3-argcomplete python3-pytest pylint pycodestyle codespell meson ninja-build gettext python3-docutils xvfb xauth python3-venv` beserta dependensinya. Untuk membatalkan: `sudo apt-get remove <paket-paket itu> && sudo apt-get autoremove`.
-- Memasang `python3-venv` ikut memperbarui paket python3.14 ke pembaruan resmi Ubuntu `3.14.4-1ubuntu0.2`.
-- black 25.1.0 dan ruff 0.12.0 (versi yang sama dengan `.pre-commit-config.yaml`) dipasang di venv `~/.local/share/bluevm-lint` di WSL. Untuk membatalkan: hapus folder itu.
+Sejak 22 Desember 2026 pengembangan berjalan langsung di Fedora 45, sebagai pengguna biasa:
+
+- Paket dari langkah 3.2 dan 3.7 [PINDAH-KE-FEDORA](PINDAH-KE-FEDORA.md#37-pasang-paket-pengembangan-butuh-sudo), dipasang pemilik. Untuk membatalkan: cari nomornya di `dnf history list`, lalu `sudo dnf history undo <id>`. Keadaan sebelumnya ada di `~/bluevm-sebelum-pasang.txt`: git, cpio, dan paket libvirt, QEMU, OVMF, dan swtpm sudah terpasang, sedangkan virt-manager dan python3-libvirt belum.
+- black 25.1.0 dan ruff 0.12.0 di `~/.local/share/bluevm-lint`. Untuk membatalkan: hapus folder itu.
+- Identitas git khusus repo ini. Untuk membatalkan: `git config --unset user.name` dan `git config --unset user.email`.
+- Data perangkat mentah di `~/.local/share/bluevm-hostfacts`, di luar repo. Boleh dihapus.
+
+Lingkungan WSL yang lama tidak dipakai lagi.
 
 ## Butuh keputusan pemilik
 
 - [x] Buat repo `origin`: https://github.com/multi-moon-project/bluevm.
 - [x] Commit dan push. Disetujui 21 Desember 2026: push ke `origin` kalau semua tes lolos. Artinya semua tes blueVM lolos, dan seluruh pytest hanya gagal pada 5 kegagalan lingkungan WSL yang sudah dikenal (sama dengan baseline upstream). Commit dibuat di branch `bluevm`, bukan di `main` upstream, supaya merge dari upstream tetap bersih. Sebelum push, isi repo dicek dulu supaya tidak ada data pribadi.
-- [ ] Nama dan email untuk commit. `git config user.name` dan `user.email` belum diatur di PC ini, jadi commit belum bisa dibuat. Bisa memakai email noreply GitHub supaya email pribadi tidak ikut terbit.
+- [x] Nama dan email untuk commit: identitas noreply GitHub yang sama dengan commit pertama, dengan jam UTC. Dipastikan pemilik 22 Desember 2026.
+- [ ] Sumber paket `rpmfusion-nonfree-nvidia-driver` aktif di Fedora. Driver NVIDIA belum terpasang. Disarankan dimatikan pemilik supaya driver itu tidak terpasang tanpa sengaja.
 - [ ] Namespace metadata blueVM dan awalan aksi polkit, saat ini sementara: `urn:bluevm:libvirt:domain:1.0` (penanda VM), `urn:bluevm:libvirt:provisioning:1.0` (status provisioning wizard), dan `org.bluevm.host.*` (polkit). Pastikan sebelum rilis pertama, karena namespace tersimpan di XML setiap VM dan hook mengenali VM blueVM lewat namespace itu (O-1, O-W1).
 - [x] Hostdev GPU `managed='no'` (O-W17, bersama Fase 4; bagian W0). **Disetujui pemilik 21 Desember 2026.** Sejak W0 profil memakai `managed='no'` untuk semua fungsi GPU: libvirt tidak melepas GPU dari driver Fedora (nouveau) saat VM menyala dan tidak mengembalikannya saat VM mati. Pada kartu Ampere seperti RTX 3070 Ti, pelepasan driver saat sistem berjalan dilaporkan bisa membekukan GNOME atau membuat kernel crash, dan libvirt tidak lagi melakukannya. GPU harus sudah diikat ke `vfio-pci` sejak boot (`bluevm-host setup-vfio`, D-01). Kalau belum, libvirt menolak menyalakan VM dengan pesan "Unmanaged PCI device ... must be manually detached from the host" (belum diverifikasi di hardware, H-10). VM yang dibuat sebelum W0 masih `managed='yes'` dan tidak diubah otomatis. Hanya untuk VM seperti itu, selama Host Check belum melaporkan hook terpasang, tab Setup memberi peringatan agar VM dinyalakan lewat tombol Start blueVM.
 - [ ] Keputusan rancangan lainnya: [bagian 17 rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md#17-decisions-only-the-owner-can-make) dan [bagian 11 rancangan wizard](rancangan/FASE3-WIZARD.md#11-owner-decisions). Implementasi memakai usulan default yang tertulis di sana sampai pemilik memutuskan lain. Usulan itu umumnya pilihan yang paling hati-hati: menolak kasus yang belum didukung, atau hanya menampilkan perintah tanpa menjalankannya.
@@ -472,7 +488,7 @@ Temuan minor dari review adversarial (kode ID dipakai di catatan review):
 - [ ] Nama file README. `README.md` upstream dipindah ke `README.virt-manager.md`, dan `README.md` diisi README blueVM. Perubahan ini sudah ada sebelum batch Fase 1–3. Akibatnya, setiap perubahan README dari upstream akan konflik saat merge (CB-7). Pilihannya:
   - Kembalikan `README.md` upstream dan pindahkan README blueVM ke `README.bluevm.md` atau `docs/README.md`. Merge jadi bersih.
   - Pertahankan seperti sekarang, dan catat `README.md` di ARSITEKTUR sebagai titik konflik yang diselesaikan manual.
-- [ ] Pasang Ryzen 5 5500GT dan RTX 3070 Ti (direncanakan 21 Desember 2026). Langkah ini dibutuhkan untuk verifikasi akhir Fase 2–3 dan untuk Fase 4–6.
+- [x] Pasang Ryzen 5 5500GT dan RTX 3070 Ti (terpasang, dipastikan 22 Desember 2026). Langkah ini dibutuhkan untuk verifikasi akhir Fase 2–3 dan untuk Fase 4–6.
 - [ ] Jalur instalasi Fedora native, karena SSD dalam mode AMD RAID. Kedua jalur sudah ditulis di [panduan dual boot](PANDUAN-DUALBOOT.md):
   - Jalur A, bila SSD berupa disk *legacy*: Windows 10 dipindah ke mode biasa lewat Safe Mode.
   - Jalur B, bila Windows berada di dalam *array*: Windows 11 dipasang ulang.

@@ -891,6 +891,31 @@ def test_find_gpus_amd_dummy_host_bridge(tmp_path):
     assert nvidia.group_peers[0].driver_known
 
 
+def test_reference_pc_real_devices():
+    # The real PCI devices of the reference PC (22 December 2026)
+    conn = utils.URIs.openconn(_uri("bluevm-b550.xml"))
+    devices = detect.read_pci_devices(conn)
+    assert len(devices) == 35
+    gpus = detect.find_gpus(conn)
+    assert len(gpus) == 2
+    nvidia = gpus[0]
+    igpu = gpus[1]
+    assert (nvidia.device.vendor_id, nvidia.device.product_id) == (0x10DE, 0x2482)
+    assert detect.classify_gpu(nvidia.device) == detect.GPU_NVIDIA
+    assert nvidia.iommu_status == detect.IOMMU_READY
+    assert nvidia.problems == []
+    assert nvidia.passthrough_addresses == _addrs("01:00.0", "01:00.1")
+    assert [info.address for info in nvidia.group_peers] == _addrs("00:01.0", "00:01.1")
+
+    assert (str(igpu.device.address), igpu.device.product_id) == ("0000:07:00.0", 0x1638)
+    assert detect.classify_gpu(igpu.device) == detect.GPU_IGPU
+
+    # Both NVMe controllers, SATA, Ethernet and the chipset USB controller
+    # share one group: none of them can go to a VM without the others
+    shared = _addrs("02:00.0", "02:00.1", "04:00.0", "05:00.0", "06:00.0")
+    assert {devices[address].iommu_group for address in shared} == {1}
+
+
 def test_gpus_from_devices():
     assert not detect.gpus_from_devices({})
     gpu = _info("0000:01:00.0", group=1, members=["01:00.0", "01:00.1"])
