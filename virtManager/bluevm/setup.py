@@ -42,7 +42,7 @@ from ..asyncjob import vmmAsyncJob
 from ..baseclass import vmmGObjectUI
 from ..engine import vmmEngine
 from .hostcheck import status_icon_name
-from .wizard import _build_row, _wrap_label, vmmBlueVMConfirm
+from .wizard import _build_row, _ignore_scroll_cb, _wrap_label, vmmBlueVMConfirm
 
 _MIB = 1024 * 1024
 # vmmErrorDialog cuts a text after this many characters
@@ -409,15 +409,6 @@ def _small_label(text):
     label.set_markup("<small>%s</small>" % xmlutil.xml_escape(text))
     _wrap_label(label)
     return label
-
-
-def _ignore_scroll_cb(src, event_ignore):
-    """
-    GTK changes a combo box when the mouse wheel passes over it. Somebody
-    who scrolls the page must not change an answer.
-    """
-    src.stop_emission_by_name("scroll-event")
-    return False
 
 
 def _leave_list_cb(src, direction):

@@ -150,6 +150,15 @@ def _function_text(function):
     return _("%(address)s %(name)s, host driver %(driver)s") % names
 
 
+def _ignore_scroll_cb(src, event_ignore):
+    """
+    GTK changes a combo box when the mouse wheel passes over it. Somebody
+    who scrolls the page must not change an answer.
+    """
+    src.stop_emission_by_name("scroll-event")
+    return False
+
+
 def _wrap_label(label):
     label.set_xalign(0)
     label.set_line_wrap(True)
@@ -351,7 +360,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
                 "on_bluevm_wizard_gpu_activated": self._gpu_activated_cb,
                 "on_bluevm_wizard_display_changed": self._gpu_changed_cb,
                 "on_bluevm_wizard_fix_access_clicked": self._fix_access_clicked_cb,
-                "on_bluevm_wizard_scroll": self._scroll_cb,
+                "on_bluevm_wizard_scroll": _ignore_scroll_cb,
             }
         )
         self.conn.connect("state-changed", self._conn_state_changed_cb)
@@ -877,11 +886,6 @@ class vmmBlueVMWizard(vmmGObjectUI):
     def _back_clicked_cb(self, src_ignore):
         self._stop_worker()
         self._set_page(wizard.PAGES[wizard.PAGES.index(self._page()) - 1])
-
-    def _scroll_cb(self, src, event_ignore):
-        """The wheel scrolls the page, also over a field: it never changes a choice"""
-        src.stop_emission_by_name("scroll-event")
-        return False
 
     #################
     # Resource page #
