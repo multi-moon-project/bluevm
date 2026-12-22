@@ -74,15 +74,18 @@ class CheckResult:
     nothing to do. detail can have several lines.
     action: the bluevm-host command that fixes it, such as "setup-iommu",
     or None. Never translated.
+    note: True for a STATUS_INFO result that is a complete answer; every
+    other one stands for a check that could not be completed.
     """
 
-    def __init__(self, check_id, status, title, detail, advice=None, action=None):
+    def __init__(self, check_id, status, title, detail, advice=None, action=None, note=False):
         self.check_id = check_id
         self.status = status
         self.title = title
         self.detail = detail
         self.advice = advice
         self.action = action
+        self.note = note
 
     def __repr__(self):
         return "<CheckResult %s %s>" % (self.check_id, self.status)
@@ -963,7 +966,7 @@ def summarize(results):
     status line of the Host Check page. The status is the worst one:
     STATUS_ERROR, STATUS_WARNING, then STATUS_INFO when a check could not
     be completed (it was not run, or its value is unknown). STATUS_OK and
-    "No problems found." only when every check passed.
+    "No problems found." only when every check passed or is a note.
     """
     errors = warnings = incomplete = 0
     for res in results:
@@ -971,7 +974,7 @@ def summarize(results):
             errors += 1
         elif res.status == STATUS_WARNING:
             warnings += 1
-        elif res.status != STATUS_OK:
+        elif res.status != STATUS_OK and not res.note:
             incomplete += 1
 
     sentences = []

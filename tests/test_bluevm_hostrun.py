@@ -399,7 +399,11 @@ def test_bluevm_hostrun_command_errors():
     error = hostrun.CommandError(result)
     assert error.result is result
     assert str(error) == "/usr/bin/x a\\x1bb exited with status 3: bad\\x07"
-    assert isinstance(hostrun.CommandTimeout(result), hostrun.CommandError)
+    # A timeout has only the status of the signal that ended the command
+    timeout = hostrun.CommandTimeout(result)
+    assert isinstance(timeout, hostrun.CommandError)
+    assert timeout.result is result
+    assert str(timeout) == "/usr/bin/x a\\x1bb did not finish in time: bad\\x07"
     cancelled = hostrun.Cancelled(signal.SIGHUP)
     assert cancelled.signum == signal.SIGHUP
     assert str(cancelled) == "SIGHUP"
@@ -408,6 +412,7 @@ def test_bluevm_hostrun_command_errors():
     # Empty stderr
     result = hostrun.CommandResult(["/usr/bin/x"], 1, "", None, None)
     assert str(hostrun.CommandError(result)) == "/usr/bin/x exited with status 1: "
+    assert str(hostrun.CommandTimeout(result)) == "/usr/bin/x did not finish in time"
 
 
 ##############

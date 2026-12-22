@@ -204,6 +204,14 @@ class CommandError(Exception):
 class CommandTimeout(CommandError):
     """A command ran out of time; its process group was killed"""
 
+    def __str__(self):
+        # The exit status is that of the signal, which explains nothing
+        text = _("%(command)s did not finish in time") % {
+            "command": printable(" ".join(self.result.argv))
+        }
+        stderr = printable((self.result.stderr or "").strip())
+        return "%s: %s" % (text, stderr) if stderr else text
+
 
 class ToolMissing(Exception):
     """A command line that is not allowed, or a tool that is missing or not trusted"""

@@ -107,6 +107,7 @@ _CONTAINER_MARKERS = (
     "/.dockerenv",
     "/run/systemd/container",
 )
+_INIT_ENVIRON = "/proc/1/environ"
 # What the kernel command line and the shell split at; str.split() would
 # also split at spaces that are not ASCII
 _SPACES = " \t\n\r\x0b\x0c"
@@ -282,8 +283,16 @@ def _shell_variables(hostfs, hostpath):
     except ValueError as e:
         log.warning("Could not parse %s: %s", hostpath, e)
         return None
-    pairs = [word.partition("=") for word in words]
-    return {name: value for name, sep, value in pairs if sep}
+    variables = {}
+    for word in words:
+        name, sep, value = word.partition("=")
+        if name.endswith("+"):
+            # NAME+=value appends
+            name = name[:-1]
+            value = variables.get(name, "") + value
+        if sep:
+            variables[name] = value
+    return variables
 
 
 def _grub_defaults(hostfs):
@@ -1083,30 +1092,41 @@ class ContainerState:
     """
     inside: True when this process runs in a container. evidence: the
     marker files, and as root the environment of process 1, that show it.
+    notes: translated sentences that say what could not be checked.
     """
 
-    __slots__ = ("inside", "evidence")
+    __slots__ = ("inside", "evidence", "notes")
 
-    def __init__(self, inside, evidence):
+    def __init__(self, inside, evidence, notes=()):
         self.inside = inside
         self.evidence = evidence
+        self.notes = list(notes)
 
 
 def container_state(env):
     """The ContainerState of this process"""
     evidence = [path for path in _CONTAINER_MARKERS if env.hostfs.exists(path)]
+    notes = []
+    environ = b""
     if env.privileged:
         try:
-            environ = env.hostfs.read_bytes("/proc/1/environ")
+            environ = env.hostfs.read_bytes(_INIT_ENVIRON)
+        except FileNotFoundError:
+            pass
         except OSError as e:
-            log.debug("Could not read the environment of process 1: %s", e)
-            environ = b""
-        for item in environ.split(b"\0"):
-            # systemd takes an empty value for "not a container" too
-            if item.startswith(b"container=") and item != b"container=":
-                text = item.decode("utf-8", errors="replace")
-                evidence.append("%s in /proc/1/environ" % text)
-    return ContainerState(bool(evidence), evidence)
+            notes.append(
+                _("Could not check the environment of process 1: %(error)s")
+                % {"error": printable(e)}
+            )
+    else:
+        what = _("the environment of process 1 in %(path)s") % {"path": _INIT_ENVIRON}
+        notes.append(_needs_root(what))
+    for item in environ.split(b"\0"):
+        # systemd takes an empty value for "not a container" too
+        if item.startswith(b"container=") and item != b"container=":
+            names = {"setting": item.decode("utf-8", errors="replace"), "path": _INIT_ENVIRON}
+            evidence.append(_("%(setting)s in %(path)s") % names)
+    return ContainerState(bool(evidence), evidence, notes)
 
 
 ##########################

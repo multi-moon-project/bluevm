@@ -292,6 +292,9 @@ def test_check_result():
     result = hostcheck.CheckResult("iommu", ERROR, "IOMMU", "detail", "advice", "setup-iommu")
     assert (result.advice, result.action) == ("advice", "setup-iommu")
     assert hostcheck.CheckResult("x", OK, "X", "d", action="setup-x").action == "setup-x"
+    # Every INFO that does not say otherwise is a check without an answer
+    assert result.note is False
+    assert hostcheck.CheckResult("x", INFO, "X", "d", note=True).note is True
 
 
 def test_advice_text(monkeypatch):
@@ -318,10 +321,10 @@ def test_advice_text(monkeypatch):
 #####################################
 
 
-def _summary_of(*statuses):
-    return hostcheck.summarize(
-        [hostcheck.CheckResult("check", status, "Title", "Detail.") for status in statuses]
-    )
+def _summary_of(*statuses, notes=0):
+    results = [hostcheck.CheckResult("check", status, "Title", "Detail.") for status in statuses]
+    results += [hostcheck.CheckResult("check", INFO, "Title", "A fact.", note=True)] * notes
+    return hostcheck.summarize(results)
 
 
 def test_status_text():
@@ -357,6 +360,14 @@ def test_summarize():
         "No problems found, but 1 check could not be completed.",
     )
     assert _summary_of() == (OK, "No problems found.")
+
+
+def test_summarize_notes():
+    # A note is a complete answer: it changes neither the status nor the text
+    for statuses in ((), (OK,), (OK, INFO), (INFO, WARNING), (ERROR, INFO, INFO), (OK, "bogus")):
+        for notes in (1, 2):
+            assert _summary_of(*statuses, notes=notes) == _summary_of(*statuses)
+    assert _summary_of(OK, notes=1) == (OK, "No problems found.")
 
 
 def _without_group_5(text):

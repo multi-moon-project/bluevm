@@ -10,6 +10,7 @@ that slice S2 adds to tests/bluevm_fakes.py. Everything runs on a fake root;
 an unprivileged run gets the HostFS that denies the root-only paths.
 """
 
+import builtins
 import inspect
 import logging
 import os
@@ -37,6 +38,7 @@ IGPU = PCIAddress.from_string(fakes.SysfsBuilder.IGPU)
 
 CALLER = "system_u:system_r:virtqemud_t:s0"
 HOOK = "system_u:object_r:virt_hook_t:s0"
+NEEDS_ROOT_ENVIRON = "Needs root to check: the environment of process 1 in /proc/1/environ."
 # A domain that a policy with a transition could enter; the name is made up
 DOMAIN = "system_u:system_r:demo_hook_t:s0"
 
@@ -278,6 +280,10 @@ def test_bluevm_hostinspect_cmdline_files(tmp_path, caplog):
         ("# Don't edit\nGRUB_CMDLINE_LINUX=quiet\n# GRUB_CMDLINE_LINUX=old\n", ["quiet"]),
         ("GRUB_CMDLINE_LINUX=old\nexport GRUB_CMDLINE_LINUX=new\n", ["new"]),
         ('GRUB_CMDLINE_LINUX="rhgb \\\nquiet"\n', ["rhgb", "quiet"]),
+        # A shell appends with +=, and adds no space
+        ('GRUB_CMDLINE_LINUX=rhgb\nGRUB_CMDLINE_LINUX+=" iommu=off"\n', ["rhgb", "iommu=off"]),
+        ("GRUB_CMDLINE_LINUX+=iommu=o\nGRUB_CMDLINE_LINUX+=ff\n", ["iommu=off"]),
+        ("GRUB_CMDLINE_LINUX+=old\nGRUB_CMDLINE_LINUX=new\n", ["new"]),
         ('#GRUB_CMDLINE_LINUX="rhgb"\nGRUB_CMDLINE_LINUX_DEFAULT="x"\n', []),
         ("GRUB_TIMEOUT=5\n", []),
     ]
@@ -575,13 +581,13 @@ def _grubby_answers(answer):
     return prepare
 
 
-def _grubby_hangs(call):
+def _grubby_hangs(call, stderr=""):
     """A grubby that is stopped by its time limit in ``call``"""
 
     def prepare(env, _builder):
         def grubby(argv, input_bytes):
             if argv[1:] == [call]:
-                raise hostrun.CommandTimeout(fakes.command_result(argv, -15, "", "slow \x1b\n"))
+                raise hostrun.CommandTimeout(fakes.command_result(argv, -15, "", stderr))
             return fakes.FakeGrubby(env)(argv, input_bytes)
 
         env.runner.handlers["grubby"] = grubby
@@ -603,14 +609,14 @@ DEFAULT_ERRORS = {
         "/usr/bin/grubby --info=ALL exited with status 1: fake grubby: --info=ALL failed",
     ),
     "info-hangs": (
-        _grubby_hangs("--info=ALL"),
+        _grubby_hangs("--info=ALL", "slow \x1b\n"),
         False,
-        "/usr/bin/grubby --info=ALL exited with status -15: slow \\x1b",
+        "/usr/bin/grubby --info=ALL did not finish in time: slow \\x1b",
     ),
     "default-index-hangs": (
         _grubby_hangs("--default-index"),
         True,
-        "/usr/bin/grubby --default-index exited with status -15: slow \\x1b",
+        "/usr/bin/grubby --default-index did not finish in time",
     ),
     "names-no-entry": (
         lambda env, builder: builder.default_entry("6.1.0-gone"),
@@ -1292,14 +1298,15 @@ def test_bluevm_hostinspect_secure_boot_state(tmp_path, caplog):
 )
 def test_bluevm_hostinspect_container_markers(tmp_path, marker, euid):
     env, builder = _host(tmp_path, euid=euid)
+    notes = [NEEDS_ROOT_ENVIRON] if euid else []
     state = hostinspect.container_state(env)
-    assert (state.inside, state.evidence) == (False, [])
+    assert (state.inside, state.evidence, state.notes) == (False, [], notes)
     builder.container_marker(marker)
     state = hostinspect.container_state(env)
-    assert (state.inside, state.evidence) == (True, [marker])
+    assert (state.inside, state.evidence, state.notes) == (True, [marker], notes)
 
 
-def test_bluevm_hostinspect_container_environ(tmp_path):
+def test_bluevm_hostinspect_container_environ(tmp_path, monkeypatch):
     env, builder = _host(tmp_path)
     cases = [
         (b"PATH=/bin\0container=podman\0HOME=/\0", ["container=podman in /proc/1/environ"]),
@@ -1310,11 +1317,24 @@ def test_bluevm_hostinspect_container_environ(tmp_path):
     for data, evidence in cases:
         builder.write("/proc/1/environ", data, mode=0o400)
         state = hostinspect.container_state(env)
-        assert (state.inside, state.evidence) == (bool(evidence), evidence), data
-    # Without root the file is not read; the denying HostFS would tell
+        assert (state.inside, state.evidence, state.notes) == (bool(evidence), evidence, []), data
+    # Without root the file is not read, which the denying HostFS would
+    # tell, and a note says so
     builder.write("/proc/1/environ", b"container=podman\0", mode=0o400)
-    user = fakes.make_env(tmp_path, euid=1000)
-    assert hostinspect.container_state(user).inside is False
+    state = hostinspect.container_state(fakes.make_env(tmp_path, euid=1000))
+    assert (state.inside, state.notes) == (False, [NEEDS_ROOT_ENVIRON])
+    # The evidence is part of a message, so it is translated too
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "_", "<{}>".format)
+        assert hostinspect.container_state(env).evidence == [
+            "<container=podman in /proc/1/environ>"
+        ]
+    # As root an error is no "needs root"
+    builder.remove("/proc/1/environ")
+    builder.mkdir("/proc/1/environ")
+    state = hostinspect.container_state(env)
+    assert (state.inside, state.evidence, len(state.notes)) == (False, [], 1)
+    assert state.notes[0].startswith("Could not check the environment of process 1: ")
 
 
 ##########################

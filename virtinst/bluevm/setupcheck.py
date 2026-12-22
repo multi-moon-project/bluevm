@@ -12,8 +12,10 @@ one per finding when the findings have different advice. The checks read
 the host through hostinspect only and never use ``conn``.
 
 A check that could not see everything says so as INFO, "Needs root to
-check: ...". No advice weakens the host: SELinux, Secure Boot and lockdown
-are reported, never questioned.
+check: ..."; only the container check, whose marker files every user can
+read, stays OK with such a line. An INFO that is a complete answer is a
+note. No advice weakens the host: SELinux, Secure Boot and lockdown are
+reported, never questioned.
 
 docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.2, has the design.
 """
@@ -37,6 +39,10 @@ CHECK_TOOLS = "tools"
 # The bluevm-host command that fixes the kernel parameters
 _ACTION_SETUP_IOMMU = "setup-iommu"
 
+# The kernel arguments that turn the IOMMU off, by CPU vendor. intel_iommu=off
+# is not one of them: without any intel_iommu= VT-d is off as well.
+_IOMMU_OFF = {"amd": ("amd_iommu=off", "iommu=off"), "intel": ("iommu=off",)}
+
 # libvirt runs the hook scripts in /etc/libvirt/hooks/qemu.d since 6.5.0
 _MIN_LIBVIRT = (6, 5, 0)
 _LIBVIRT_SOCKET = "virtqemud.socket"
@@ -54,7 +60,7 @@ _TOOL_USES = {
         ("setup-iommu", "setup-vfio", "remove-vfio", "install-hooks", "remove-hooks"),
     ),
     "systemctl": ("systemd", ("install-hooks", "remove-hooks")),
-    "rpm": ("rpm", ("setup-iommu", "setup-vfio")),
+    "rpm": ("rpm", ("setup-iommu", "setup-vfio", "remove-vfio")),
 }
 
 
@@ -68,7 +74,7 @@ def check_container(env, _conn):
             "bluevm-host is running inside a container (%(evidence)s); run it on the host."
         ) % {"evidence": evidence}
         return [CheckResult(CHECK_CONTAINER, STATUS_ERROR, title, detail)]
-    detail = _("No sign of a container was found.")
+    detail = "\n".join([_("No sign of a container was found.")] + state.notes)
     return [CheckResult(CHECK_CONTAINER, STATUS_OK, title, detail)]
 
 
@@ -152,14 +158,93 @@ def _values(args, key):
     return tuple(arg[len(key) + 1 :] for arg in args if arg.startswith(key + "="))
 
 
+def _present(arguments, lists):
+    """Those of ``arguments`` that one of the argument ``lists`` has"""
+    return [arg for arg in arguments if any(arg in args for args in lists)]
+
+
 def _intel_on(args):
     """True when the kernel arguments ``args`` turn VT-d on"""
     values = _values(args, "intel_iommu")
     return len(values) == 1 and "on" in values[0].split(",") and "iommu=off" not in args
 
 
-def _setup_iommu_advice():
-    return _("Run 'sudo bluevm-host setup-iommu', then restart the computer.")
+def _igfx_off(args):
+    """True when ``args`` keep VT-d off for the integrated graphics"""
+    return any("igfx_off" in value.split(",") for value in _values(args, "intel_iommu"))
+
+
+class _Parameters:
+    """
+    The kernel arguments of a host whose IOMMU is off.
+
+    places: {name: arguments} of what every user can read: this boot, and
+    the files that grubby changes together with the boot entries, when they
+    exist. booted, files: the arguments of these two parts.
+    reasons: why bluevm-host cannot change them (BootSnapshot.reasons).
+    default_entry: the arguments of the default boot entry, or None when
+    they are not known, as without root.
+    known: every list of arguments that this run can read, as root those of
+    all boot entries too.
+    """
+
+    __slots__ = ("places", "booted", "files", "reasons", "default_entry", "known")
+
+    def __init__(self, places, boot):
+        self.places = places
+        self.booted, *self.files = places.values()
+        self.reasons = boot.reasons
+        # With a reason these may not be the entries that the host boots
+        entries = [] if boot.reasons else boot.entries or []
+        default = [entry.args for entry in entries if entry.index == boot.default_index]
+        self.default_entry = default[0] if default else None
+        self.known = [*places.values(), *(entry.args for entry in entries)]
+
+
+def _grubby_command(params, remove, add=None):
+    """
+    The command that removes the arguments ``remove`` from the boot entries
+    and the files, and then sets ``add``. grubby drops one match for each
+    key=value that --remove-args names, but every value of a bare key, and
+    an argument of --args replaces every value of its key.
+    """
+    names = []
+    for arg in remove:
+        copies = max(args.count(arg) for args in params.known) if "=" in arg else 1
+        names += [arg] * copies
+    command = "sudo grubby --update-kernel=ALL"
+    if names:
+        command += ' --remove-args="%s"' % " ".join(names)
+    if add:
+        command += ' --args="%s"' % add
+    return command
+
+
+def _change_advice(params, remove, add=None):
+    """How the user removes the arguments ``remove`` and sets ``add``"""
+    if not params.reasons:
+        command = _grubby_command(params, remove, add)
+        return _("Run '%(command)s', then restart the computer.") % {"command": command}
+    if not add:
+        text = _("Remove %(remove)s with the tool of the distribution, then restart the computer.")
+    elif not remove:
+        text = _("Set %(add)s with the tool of the distribution, then restart the computer.")
+    else:
+        text = _(
+            "Set %(add)s and remove %(remove)s with the tool of the distribution, then restart "
+            "the computer."
+        )
+    return text % {"add": add, "remove": " ".join(remove)}
+
+
+def _settings(places, keys):
+    """One line for each of the ``places``, with its arguments that have one of the ``keys``"""
+    prefixes = tuple(key + "=" for key in keys)
+    lines = []
+    for place, args in places.items():
+        found = " ".join(arg for arg in args if arg.startswith(prefixes))
+        lines.append("%s: %s" % (place, printable(found) or _("none")))
+    return lines
 
 
 def _iommu_inactive(prefix):
@@ -176,7 +261,54 @@ def _iommu_inactive(prefix):
     )
 
 
-def _amd_iommu_off(state, booted, files):
+def _iommu_change(params, lines, advice, setup=False):
+    """
+    (status, detail, advice, action) when kernel arguments have to change:
+    by setup-iommu when ``setup`` is true and it can change this host, else
+    by the user, as ``advice`` says
+    """
+    if params.reasons:
+        lines = lines + [
+            _("bluevm-host cannot change kernel parameters on this host (%(reasons)s).")
+            % {"reasons": ", ".join(params.reasons)}
+        ]
+    elif setup:
+        advice = _("Run 'sudo bluevm-host setup-iommu', then restart the computer.")
+        return STATUS_ERROR, "\n".join(lines), advice, _ACTION_SETUP_IOMMU
+    return STATUS_ERROR, "\n".join(lines), advice, None
+
+
+def _iommu_restart(params, keys, configured, detail, advice):
+    """
+    (status, detail, advice, action) when the files have the right
+    arguments and this boot does not. A restart applies those of the
+    default boot entry. When ``configured`` is false for them, only
+    ``advice`` helps; it is also there when they are not known.
+    """
+    entry = params.default_entry
+    if entry is not None and not configured(entry):
+        header = _(
+            "The IOMMU is off, and a restart does not apply the configured kernel parameters, "
+            "because the default boot entry has other ones:"
+        )
+        places = {**params.places, _("default boot entry"): entry}
+        return _iommu_change(params, [header] + _settings(places, keys), advice)
+    text = _("Restart the computer.")
+    if entry is None:
+        text = _("Restart the computer. If the IOMMU stays off: %(advice)s") % {"advice": advice}
+    return STATUS_WARNING, detail, text, None
+
+
+def _removable(arguments, params):
+    """True when each of ``arguments`` is in every place the only one with its key"""
+    return all(
+        _values(args, arg.partition("=")[0]) == ("off",)
+        for arg in arguments
+        for args in params.places.values()
+    )
+
+
+def _amd_iommu_off(state, params):
     """(status, detail, advice, action) for an AMD host without IOMMU groups"""
     if not state.table_present:
         return (
@@ -185,45 +317,34 @@ def _amd_iommu_off(state, booted, files):
             _('Enable the IOMMU in the firmware settings; "Auto" may not be enough.'),
             None,
         )
-    configured = [args for _place, args in files]
-    present = [
-        token
-        for token in ("amd_iommu=off", "iommu=off")
-        if any(token in args for args in [booted] + configured)
-    ]
+    present = _present(_IOMMU_OFF["amd"], params.places.values())
     if not present:
         return _iommu_inactive("AMD-Vi")
-    parameters = " ".join(present)
-    if configured and not any(token in args for token in present for args in configured):
-        return (
-            STATUS_WARNING,
-            _(
-                "Restart to apply the kernel parameters: this boot still uses %(parameters)s, "
-                "which turns the IOMMU off."
-            )
-            % {"parameters": parameters},
-            _(
-                "Restart the computer. If the IOMMU stays off, remove %(parameters)s from the "
-                "boot entry."
-            )
-            % {"parameters": parameters},
-            None,
+    parameters = {"parameters": " ".join(present)}
+    remove = _present(_IOMMU_OFF["amd"], params.known)
+    keys = [arg.partition("=")[0] for arg in remove]
+    advice = _change_advice(params, remove)
+
+    def configured(args):
+        return not _present(_IOMMU_OFF["amd"], [args])
+
+    if params.files and all(configured(args) for args in params.files):
+        detail = _(
+            "Restart to apply the kernel parameters: this boot still uses %(parameters)s, "
+            "which turns the IOMMU off."
         )
-    return (
-        STATUS_ERROR,
-        _("The kernel parameters turn the IOMMU off: %(parameters)s.") % {"parameters": parameters},
-        _setup_iommu_advice(),
-        _ACTION_SETUP_IOMMU,
+        return _iommu_restart(params, keys, configured, detail % parameters, advice)
+    if _removable(present, params):
+        detail = _("The kernel parameters turn the IOMMU off: %(parameters)s.") % parameters
+        return _iommu_change(params, [detail], advice, setup=True)
+    header = _(
+        "The IOMMU is off, and bluevm-host does not change the settings for it, because they "
+        "are not the same everywhere or one occurs twice:"
     )
+    return _iommu_change(params, [header] + _settings(params.places, keys), advice)
 
 
-def _intel_settings(args):
-    """The arguments that decide about VT-d, as text"""
-    found = [arg for arg in args if arg.startswith("intel_iommu=") or arg == "iommu=off"]
-    return printable(" ".join(found)) or _("none")
-
-
-def _intel_iommu_off(state, booted, files):
+def _intel_iommu_off(state, params):
     """(status, detail, advice, action) for an Intel host without IOMMU groups"""
     if not state.table_present:
         return (
@@ -232,56 +353,63 @@ def _intel_iommu_off(state, booted, files):
             _("Enable VT-d in the firmware settings."),
             None,
         )
-    if _intel_on(booted):
+    if _intel_on(params.booted):
         return _iommu_inactive("DMAR")
-    if files and all(_intel_on(args) for _place, args in files):
-        return (
-            STATUS_WARNING,
-            _(
-                "Restart to apply the kernel parameters: intel_iommu=on is configured, but this "
-                "boot does not use it."
-            ),
-            _("Restart the computer."),
-            None,
+    places = params.places.values()
+    remove = _present(_IOMMU_OFF["intel"], params.known)
+    keys = ["intel_iommu"] + [arg.partition("=")[0] for arg in remove]
+    keep_igfx_off = any(_igfx_off(args) for args in params.known)
+    if keep_igfx_off:
+        advice = _change_advice(params, remove, "intel_iommu=on,igfx_off")
+        advice += " " + _(
+            "igfx_off stays: it keeps VT-d off for the integrated graphics, and some computers "
+            "show no picture without it."
         )
-    places = [("/proc/cmdline", booted)] + files
-    values = {_values(args, "intel_iommu") for _place, args in places}
-    if len(values) == 1 and values <= {(), ("igfx_off",), ("off",)}:
-        return (
-            STATUS_ERROR,
-            _("VT-d is off: the kernel turns it on only with the parameter intel_iommu=on."),
-            _setup_iommu_advice(),
-            _ACTION_SETUP_IOMMU,
+    else:
+        advice = _change_advice(params, remove, "intel_iommu=on")
+    has_igfx_off = any(_igfx_off(args) for args in places)
+
+    def configured(args):
+        # A restart must not drop an igfx_off that this boot has
+        return _intel_on(args) and (_igfx_off(args) or not has_igfx_off)
+
+    if params.files and all(configured(args) for args in params.files):
+        detail = _(
+            "Restart to apply the kernel parameters: intel_iommu=on is configured, but this "
+            "boot was started with other parameters."
         )
-    # setup-iommu refuses these too (existing-value): somebody chose the
-    # values, or they differ between this boot and the files
-    lines = [_("VT-d is off, and bluevm-host does not change the settings that exist for it:")]
-    lines += ["%s: %s" % (place, _intel_settings(args)) for place, args in places]
-    return (
-        STATUS_ERROR,
-        "\n".join(lines),
-        _(
-            "Remove them with 'sudo grubby --update-kernel=ALL --remove-args=\"intel_iommu "
-            "iommu=off\"', restart the computer, then run 'sudo bluevm-host setup-iommu'."
-        ),
-        None,
-    )
+        return _iommu_restart(params, keys, configured, detail, advice)
+    values = {_values(args, "intel_iommu") for args in places}
+    replaceable = len(values) == 1 and values <= {(), ("igfx_off",), ("off",)}
+    if replaceable and _removable(_present(_IOMMU_OFF["intel"], places), params):
+        detail = _("VT-d is off: the kernel turns it on only with the parameter intel_iommu=on.")
+        return _iommu_change(params, [detail], advice, setup=True)
+    if not params.reasons and not keep_igfx_off:
+        # From a clean state setup-iommu does the rest, and it can undo that
+        if any(_values(args, "intel_iommu") for args in params.known):
+            remove = ["intel_iommu"] + remove
+        advice = _(
+            "Run '%(command)s', restart the computer, then run 'sudo bluevm-host setup-iommu'."
+        ) % {"command": _grubby_command(params, remove)}
+    header = _("VT-d is off, and bluevm-host does not change the settings that exist for it:")
+    return _iommu_change(params, [header] + _settings(params.places, keys), advice)
 
 
 def check_iommu_params(env, _conn):
     """
     Whether the IOMMU is on, and what turns it on: the rules of
-    setup-iommu's planner (section 6.1), from world-readable files only
+    setup-iommu's planner (section 6.1), from world-readable files. As root,
+    the boot entries only decide whether a restart helps and what a command
+    has to cover.
     """
     title = _("IOMMU kernel parameters")
     state = hostinspect.iommu_state(env.hostfs)
-    booted = hostinspect.kernel_cmdline(env.hostfs)
-    # (place, arguments) of what the next kernel gets
-    files = [
-        ("/etc/kernel/cmdline", hostinspect.etc_cmdline(env.hostfs)),
-        ("GRUB_CMDLINE_LINUX", hostinspect.grub_cmdline(env.hostfs)),
-    ]
-    files = [(place, args) for place, args in files if args is not None]
+    places = {
+        "/proc/cmdline": hostinspect.kernel_cmdline(env.hostfs),
+        "/etc/kernel/cmdline": hostinspect.etc_cmdline(env.hostfs),
+        "GRUB_CMDLINE_LINUX": hostinspect.grub_cmdline(env.hostfs),
+    }
+    places = {place: args for place, args in places.items() if args is not None}
     advice = action = None
     if state.group_count:
         status = STATUS_OK
@@ -290,21 +418,20 @@ def check_iommu_params(env, _conn):
         else:
             detail = _("The IOMMU is on. The kernel parameters need no change.")
         detail = "\n".join(line for line in (detail, _domain_type_text(state)) if line)
-    elif state.vendor == "amd":
-        status, detail, advice, action = _amd_iommu_off(state, booted, files)
-    elif state.vendor == "intel":
-        status, detail, advice, action = _intel_iommu_off(state, booted, files)
+    elif state.vendor in ("amd", "intel"):
+        rules = _amd_iommu_off if state.vendor == "amd" else _intel_iommu_off
+        params = _Parameters(places, hostinspect.boot_snapshot(env))
+        status, detail, advice, action = rules(state, params)
     else:
         status = STATUS_ERROR
         detail = _("The IOMMU is off, and this CPU is neither from AMD nor from Intel.")
     results = [CheckResult(CHECK_IOMMU_PARAMS, status, title, detail, advice, action)]
-    everywhere = [booted] + [args for _place, args in files]
-    if state.vendor == "amd" and any("amd_iommu=on" in args for args in everywhere):
+    if state.vendor == "amd" and _present(["amd_iommu=on"], places.values()):
         detail = _(
             "The kernel parameter amd_iommu=on is present. It is not a valid value, so the "
             "kernel ignores it."
         )
-        results.append(CheckResult(CHECK_IOMMU_PARAMS, STATUS_INFO, title, detail))
+        results.append(CheckResult(CHECK_IOMMU_PARAMS, STATUS_INFO, title, detail, note=True))
     return results
 
 
@@ -324,7 +451,7 @@ def check_selinux(env, _conn):
     else:
         detail = _("SELinux is disabled.")
     detail += " " + _("blueVM does not need SELinux to be permissive or disabled.")
-    return [CheckResult(CHECK_SELINUX, STATUS_INFO, title, detail)]
+    return [CheckResult(CHECK_SELINUX, STATUS_INFO, title, detail, note=True)]
 
 
 def check_secure_boot(env, _conn):
@@ -369,7 +496,7 @@ def _libvirt_group_results(env):
             "command": "sudo usermod -aG libvirt " + shlex.quote(name)
         }
     title = _("libvirt group")
-    return [CheckResult(CHECK_LIBVIRT_SERVICE, STATUS_INFO, title, detail, advice)]
+    return [CheckResult(CHECK_LIBVIRT_SERVICE, STATUS_INFO, title, detail, advice, note=True)]
 
 
 def check_libvirt_service(env, _conn):
