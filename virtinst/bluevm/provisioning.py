@@ -273,8 +273,8 @@ class ActionError(Exception):
 class GateChanged(ActionError):
     """
     The start gate measured right before the start differs from the one
-    the user confirmed. ``gate`` is the new StartGate: show the
-    confirmation again with it.
+    the user confirmed. ``gate`` is the new StartGate: check again, and ask
+    a second time.
     """
 
     def __init__(self, gate):
@@ -1784,7 +1784,7 @@ def gpu_handoff_text(results, address, driver):
     What to do when the host driver ``driver`` (None or "" for none) holds
     the GPU function ``address``: the Host Check's advice when a result
     for a function of that slot carries advice or an action (Phase 4's
-    gpu-binding:<addr>), else the guide's step.
+    gpu-binding:<addr>), else the command of bluevm-host and the guide.
     """
     slot = _as_address(address)
     intro = ""
@@ -1804,9 +1804,10 @@ def gpu_handoff_text(results, address, driver):
             }
     return intro + _(
         "Before the VM can start, the card must be bound to vfio-pci when the computer boots, "
-        "so that the host desktop never uses it. blueVM cannot do this step yet. The blueVM "
-        "guide explains it in 'Prepare the GPU for the VM'. The VM can be created without this "
-        "step, but it cannot start."
+        "so that the host desktop never uses it. To set this up, run 'sudo bluevm-host "
+        "setup-vfio' in a terminal on the host, then restart the host. The blueVM guide explains "
+        "the step in 'Prepare the GPU for the VM'. The VM can be created without it, but it "
+        "cannot start."
     )
 
 
@@ -2186,7 +2187,12 @@ def _hugepage_item(conn, guest, results, remote, hfs):
         )
     need = int(guest.memory or 0)
     free = status.available_pages * status.page_kib
-    names = {"free": _format_kib(free), "need": _format_kib(need)}
+    names = {
+        "free": _format_kib(free),
+        "need": _format_kib(need),
+        # bluevm-host reserves whole GiB
+        "gib": -(-need // _GIB_KIB),
+    }
     assumption = ""
     if status.source == "freepages":
         assumption = " " + _("blueVM counts 2 MiB pages here.")
@@ -2216,8 +2222,8 @@ def _hugepage_item(conn, guest, results, remote, hfs):
         title,
         _(
             "The host has %(free)s free in huge pages; the VM needs %(need)s. The start fails "
-            "unless the pages are reserved first. blueVM cannot reserve them yet; the guide "
-            "explains the step."
+            "unless the pages are reserved first, for example with 'sudo bluevm-host hugepages "
+            "alloc --gib %(gib)d' on the host; the guide explains the step."
         )
         % names
         + assumption,

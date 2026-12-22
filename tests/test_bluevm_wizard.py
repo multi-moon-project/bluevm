@@ -2064,9 +2064,9 @@ def test_bluevm_wizard_page_media_unknown_mode():
 
 _HANDOFF = (
     "Before the VM can start, the card must be bound to vfio-pci when the computer boots, so that "
-    "the host desktop never uses it. blueVM cannot do this step yet. The blueVM guide explains it "
-    "in 'Prepare the GPU for the VM'. The VM can be created without this step, but it cannot "
-    "start."
+    "the host desktop never uses it. To set this up, run 'sudo bluevm-host setup-vfio' in a "
+    "terminal on the host, then restart the host. The blueVM guide explains the step in 'Prepare "
+    "the GPU for the VM'. The VM can be created without it, but it cannot start."
 )
 
 

@@ -7,9 +7,9 @@
 
 # blueVM Phase 3: setup wizard and resumable provisioning (design spec, final)
 
-Status: **design only**. Nothing in this document is implemented yet. When the
-slices land, PROGRESS keeps three separate words for each item:
-**implemented**, **passes synthetic tests**, **verified on real hardware**.
+Status: the slices W0 to W5 are **implemented** and **pass synthetic tests**;
+nothing of them is **verified on real hardware**. W6, the guide for the user, is
+still open. PROGRESS keeps these three words apart for each item.
 A valid XML, a successful define on the test driver or a screenshot of the
 wizard never makes a Windows step "verified".
 
@@ -877,12 +877,16 @@ def gpu_handoff_text(results, address, driver) -> str
   an `action` (read with `getattr(result, "action", None)`). It reads: "The
   host driver %(driver)s uses the NVIDIA card. The Host Check shows how to
   change that: %(advice)s"
-- **Otherwise** (today, and on the reference host until Phase 4 S5-S7
-  exist): "The host driver %(driver)s uses the NVIDIA card. Before the VM can
-  start, the card must be bound to vfio-pci when the computer boots, so that
-  the host desktop never uses it. blueVM cannot do this step yet. The blueVM
-  guide explains it in 'Prepare the GPU for the VM'. You can create the VM
-  now and start it after that."
+- **Otherwise:** "The host driver %(driver)s uses the NVIDIA card. Before the
+  VM can start, the card must be bound to vfio-pci when the computer boots, so
+  that the host desktop never uses it. To set this up, run 'sudo bluevm-host
+  setup-vfio' in a terminal on the host, then restart the host. The blueVM
+  guide explains the step in 'Prepare the GPU for the VM'. The VM can be
+  created without it, but it cannot start." The last sentence is true before
+  and after Create: the wizard and the Setup tab show the same text.
+- **No button.** Both windows only name the command and the guide. Nothing in
+  them runs `setup-vfio`: Phase 4 keeps `GUI_ACTIONS["setup-vfio"]` False until
+  the command was verified on the hardware (H-9).
 - **Boot VGA** (the GPU is not offered): "The firmware uses this GPU for its
   boot display, so it must stay with the host. Make the integrated GPU the
   primary display in the firmware setup, then check again."
@@ -890,10 +894,11 @@ def gpu_handoff_text(results, address, driver) -> str
 W6 writes the guide section "Prepare the GPU for the VM" (in
 `docs/PANDUAN-WIZARD.md`). It states:
 - the goal: the card is bound to vfio-pci at boot;
-- that `bluevm-host setup-vfio` (Phase 4) is the intended tool;
+- that `sudo bluevm-host setup-vfio` (Phase 4 S5) does it, as the text above
+  says;
 - the current fact: on hosts where nouveau or nvidia binds the card at boot,
-  the VM can be created but not started until Phase 4 S5 (setup-vfio), S6 and
-  S7 (hook) exist.
+  the VM can be created but not started until this command has run and the host
+  was restarted.
 
 Manual commands for that step (modprobe.d and initramfs) go into the guide
 only after a host-safety review approves them, because they change the
@@ -1486,7 +1491,9 @@ function `a`, on a local connection with `hfs`:
     (SAF-09);
   - less, otherwise, gives WARNING: "The host has %(free)s free in huge pages;
     the VM needs %(need)s. The start fails unless the pages are reserved
-    first. blueVM cannot reserve them yet; the guide explains the step."
+    first, for example with 'sudo bluevm-host hugepages alloc --gib %(gib)d'
+    on the host; the guide explains the step." `gib` is the VM memory rounded
+    up to whole GiB, the unit of that command.
 
 **`start_paths_unguarded(guest, results)`** is true when any PCI hostdev is
 managed and no Host Check result with id `hook` has STATUS_OK. In either
@@ -1563,8 +1570,8 @@ Every `raise ActionError(...)` inside an `except` block uses `from e` (T-18).
 3. **Gate decisions.**
    - With `gate.blocking`, raise `ActionError` listing the items.
    - When `gate.signature() != shown_gate.signature()`, raise
-     `GateChanged(gate)`. GTK then shows the confirmation again with the new
-     gate.
+     `GateChanged(gate)`. GTK then checks the VM and the host again and asks
+     a second time (section 5.8).
    - With `gate.needs_ack and not acknowledged`, raise `ActionError` ("The
      start needs your confirmation that the remote host keeps its display,
      disks and input.") (T-10).
@@ -1603,8 +1610,12 @@ Every `raise ActionError(...)` inside an `except` block uses `from e` (T-18).
    runs, but blueVM could not update its checklist: %(error)s"])`. The start
    is not reported as failed (T-14 a).
 
-GTK then calls `vm.conn.schedule_priority_tick(pollvm=True)` and opens the
-console (section 5.5).
+GTK then calls `conn.schedule_priority_tick(pollvm=True, stats_update=True)`
+and opens the console (section 5.5). [S] While libvirt sends domain events, the
+VM's new state comes with them. Without events the connection polls every few
+seconds, and the console window waits for it. `pollvm` alone would only find new
+and removed VMs: `vmmDomain.tick()` reads the state of a VM that the connection
+knows only together with the statistics.
 
 **`force_off`** calls `require_bluevm_domain(conn, dom, record.uuid if record
 else None)`. It refuses when the VM is not active, and otherwise calls
@@ -1938,11 +1949,13 @@ def create_confirmation(preview) -> Confirmation
 def access_fix_confirmation(problems, pools) -> Confirmation    # pools: HostFacts.pools
 ```
 
-There is no `title` field. `warn_chkbox` has no title parameter, so every
-confirmation uses the dialog's default title, and the text carries the
-question (T-16). The contents are specified in section 5.6. Each
-confirmation names the effect, the recovery and the rollback. Tests assert
-the important phrases and the named placeholders.
+There is no `title` field. The dialog of section 5.6 has no title parameter, so
+every confirmation uses the default title, and the text carries the question
+(T-16). The contents are specified in section 5.6. Each confirmation names the
+effect, the recovery and the rollback. In `start_confirmation()` the recovery
+comes before the items of the gate, so that a long list never pushes it out of
+sight, and each item has its advice. Tests assert the important phrases, their
+order and the named placeholders.
 
 ---
 
@@ -1951,7 +1964,8 @@ the important phrases and the named placeholders.
 ### 5.1 Entry points
 
 - **blueVM menu** (`virtManager/bluevm/menu.py`, W5):
-  - "_Host Check..." (unchanged);
+  - "_Host Check..." opens `vmmBlueVM.show_instance(manager, conn,
+    page="hostcheck")`;
   - "_New Windows VM..." opens `vmmBlueVMWizard.show_instance(manager, conn)`;
   - "Continue _Setup..." opens `vmmBlueVM.show_instance(manager, conn,
     page="setup")`.
@@ -1963,8 +1977,11 @@ the important phrases and the named placeholders.
 - **blueVM window** (W5): a second notebook page "_Setup" (`setup-align`)
   holds `vmmBlueVMSetup`.
   - `show_instance(parentobj, conn, page=None, vm_uuid=None)` switches the
-    page and selects the VM.
-  - Host Check still runs on `show()`.
+    page and selects the VM, as soon as libvirt has it. `page=None` keeps the
+    page that the window shows.
+  - Both pages read the host when the window opens. While it is open, the
+    Setup tab reads again each time it comes to the front, and Host Check runs
+    again when it is asked for (`page="hostcheck"`).
 - **No upstream changes.** createvm and manager.ui are untouched. The
   existing `# blueVM:` menu hook in manager.py is enough.
 
@@ -2120,9 +2137,13 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     `vmmBlueVMHostCheck` does.
   - An unexpected exception in a worker is logged with `log.exception` and
     shown inline (section 5.7).
-- **Busy state.** While a worker runs, the spinner shows and Forward and Create
-  are insensitive. Back and Cancel stay sensitive, and a Back click increases
-  the generation.
+- **Busy state of the wizard.** While a worker runs, the spinner shows and
+  Forward and Create are insensitive. Back and Cancel stay sensitive, and a
+  Back click increases the generation.
+- **Busy state of the Setup tab.** The VM list, the answers and the actions are
+  insensitive while an answer is stored, a start is checked or an action runs,
+  until the tab shows the VM after it. A refresh that is asked for meanwhile
+  runs then. A refresh alone leaves the tab usable.
 - **Create job.** The vmmAsyncJob contract matters here: [S] `cb_wrapper`
   turns an exception into `set_error(str(e), traceback)`, and the finish
   callback receives only `(error, details, *finish_args)`.
@@ -2152,50 +2173,91 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   - An unexpected exception keeps upstream's behaviour: its traceback is in
     the details expander, as a bug report.
 - **Setup actions** (start, force off, finalise, restore, start over, reset)
-  use:
+  each have an `_Action` of their own, which says how the job ended:
 
   ```python
-  vmmAsyncJob.simple_async_noshow(
-      self._action_job, [func, args], self, errorintro,
-      simplecb=False, errorcb=self._action_error_cb, finish_cb=self._action_done_cb)
+  class _Action:
+      worker: _Worker          # func, its arguments and texts, done_cb(result)
+      generation: int          # of the tab when the job started
+      ok = False
+      refused = True           # False for an error that nobody expected
+      host_changed = False
+      result = None
 
-  def _action_job(self, asyncjob, func, args):
-      self._action_ok = False
-      self._action_result = None
-      self._changed_gate = None
+  action = _Action(worker, self._generation)
+  vmmAsyncJob.simple_async_noshow(
+      self._action_job, [action, self.conn.get_backend()], self, worker.failed,
+      simplecb=False,
+      errorcb=functools.partial(self._action_error_cb, action),
+      finish_cb=functools.partial(self._action_done_cb, action))
+
+  def _action_job(asyncjob, action, backend):
       try:
-          self._action_result = func(*args)
+          action.result = action.worker.func(backend, *action.worker.args)
       except provisioning.GateChanged as e:
-          self._changed_gate = e.gate              # re-confirm with the new gate
+          action.host_changed = True               # check and ask again
           asyncjob.set_error(e.message, e.details)
           return
       except provisioning.ActionError as e:
           asyncjob.set_error(e.message, e.details)
           return
-      self._action_ok = True
+      except (provisioning.NotBlueVMError, provisioning.RecordError) as e:
+          asyncjob.set_error(str(e), "")
+          return
+      except Exception as e:                       # logged too
+          action.refused = False
+          asyncjob.set_error(str(e) or type(e).__name__, traceback.format_exc())
+          return
+      action.ok = True
   ```
 
   - [S] `_simple_async_done_cb` calls `errorcb(error, details)` and then
-    `finish_cb()` **unconditionally**, so `_action_done_cb` acts only when
-    `self._action_ok` or `self._changed_gate` is set.
-  - `_action_error_cb(error, details)` calls
-    `self.err.show_err(error, details=details)`, except when
-    `self._changed_gate` is set: then it shows nothing, because the changed
-    gate is not an error.
+    `finish_cb()` **unconditionally**, so `_action_done_cb` hands over the
+    result only when `action.ok` is set.
+  - `_action_error_cb` calls `show_err()` (section 5.7), except when
+    `action.host_changed` is set: then it shows nothing, because a changed host
+    is not an error.
   - The console opens only after a successful start. A failed start never
     shows a console.
-  - When `_changed_gate` is set, `_action_done_cb` shows the start
-    confirmation again with the new gate instead of an error.
-  - The result's `notices` are shown with `show_info`.
+  - When `action.host_changed` is set, `_action_done_cb` checks the VM and the
+    host again and shows a second start confirmation (section 5.8) instead of
+    an error.
+  - **A job can outlive its connection.** When the connection is lost and comes
+    back, the tab goes on without the job, and the user can start another
+    action. The job that ends late still shows its own result or error, and the
+    tab reads the VMs again. It does not end the busy state of the other
+    action, give it a result or ask again.
+  - The result's `notices` are shown with `show_info(modal=False)`, without
+    those that the confirmation showed already. After a start they come before
+    the console window, which then has the keyboard.
+  - `vmmEngine`'s window counter is held while a job runs. Otherwise the
+    application would exit with its last window, in the middle of a change.
+- **The record of an action.** Finalise, Restore Setup Display and Start Over
+  get the record that the confirmation was made from: the user agreed to its
+  changes and to the volume that it names, and the functions of section 4
+  check it against what libvirt has then. Start reads the record again: with
+  an older one that has no steps, `start_vm` would take a later start for the
+  first one and reset the firmware variables of an installed Windows. Force Off
+  reads it too, and also stops a VM without a valid record.
 - **Step ticks and report choices** use a plain worker that calls
   `provisioning.update_record`. After each action or tick, the tab
-  re-evaluates in a worker. That worker reads the record and the XML, calls
-  `readiness_items` for the banner, and reads the live XML for the display
-  hint.
-- **After a successful start**, the tab calls
-  `vmmVMWindow.get_instance(self, vm).show()` at once, with the lazy import of
-  section 5.2. The user then sees "Press any key to boot from CD or DVD" in
+  re-evaluates in a worker. That worker reads the list of VMs, and the record
+  and the stored XML of the chosen one. While this VM runs, it reads the live
+  XML too, for the display hint. Otherwise it runs Host Check and the whole
+  start gate, so that the banner and everything that blocks a start show before
+  the user clicks Start.
+- **After a successful start**, the tab asks the connection for a poll
+  (section 4.8), shows the notices and opens the console window at once:
+  `vmmVMWindow.get_instance(self, vm)` with the lazy import of section 5.2,
+  `activate_console_page()`, because the window can still show its details
+  page, and `show()`. When the connection does not have the VM yet, this waits
+  for "vm-added". The user then sees "Press any key to boot from CD or DVD" in
   time ([U]: the prompt timing on the reference host).
+- **Meanwhile.** A dialog runs a nested main loop: when the connection or the
+  chosen VM is gone after a confirmation, the answer counts as Cancel. It counts
+  as it is when a lost connection is back by then, also while the tab still has
+  no VM to show. A check or a changed host that comes after the user closed the
+  window asks nothing and starts nothing.
 - **Signal hygiene (T-16).**
   - When the selected VM changes, and in `_cleanup`, the tab calls
     `old_vm.disconnect_by_obj(self)` before it connects to the new VM.
@@ -2205,23 +2267,19 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
 
 ### 5.6 Confirmations
 
-A confirmation without a checkbox is shown with
-`self.err.ok_cancel(conf.text, "\n\n".join(conf.details))`. One with a
-checkbox uses `self.err.warn_chkbox(conf.text, details, conf.checkbox)`,
-which returns `[response, checked]`. When a checkbox is required, OK without
+Every confirmation is shown with `vmmBlueVMConfirm.confirm(conf)`
+(`virtManager/bluevm/wizard.py`), which returns `[response, checked]`. It wraps
+and scrolls the whole text: `ok_cancel()` and `warn_chkbox()` of upstream cut
+it after 512 characters. When a checkbox is required, OK without
 the tick does nothing, and the pure function refuses anyway (W-D20).
-
-[S] Both cut a text after 512 characters, and the texts of the wizard are
-longer. It shows them with `vmmBlueVMConfirm.confirm(conf)`
-(`virtManager/bluevm/wizard.py`), a dialog that wraps and scrolls the whole
-text and returns `[response, checked]` too. Cancel has the first focus: GTK
-would give it to the checkbox, and Enter would tick it.
+Cancel has the first focus: GTK would give it to the checkbox, and Enter would
+tick it.
 
 | Action | Text (key content) | Checkbox |
 |---|---|---|
 | Fix permissions | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO or the disk image into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool.", for the first qcow2-capable pool that is not below one of these folders or `/dev` | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays) |
 | Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s" | none (the disk ticks are on the media page) |
-| Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) the gate warnings and "not checked" items; <br>(4) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'virsh -c qemu:///system destroy %(uuid)s'."; remote: "If the remote host stops responding, use that host's own console and run 'virsh destroy %(uuid)s' there."; <br>(5) "If the start fails, the VM stays shut off and you can try again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
+| Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'virsh -c qemu:///system destroy %(uuid)s'."; remote: "If the remote host stops responding, use that host's own console and run 'virsh destroy %(uuid)s' there."; <br>(4) "If the start fails, the VM stays shut off and you can try again."; <br>(5) the gate warnings and "not checked" items, each with its advice. <br>The second question after a changed host starts with "The host changed since you confirmed the start. Check the new list and confirm again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
 | Force off | "Force off '%(name)s'?" Details: "Force off ends the VM at once, like pulling the power cable. Unsaved work in Windows is lost. Use it before Windows Setup copies files, when Windows does not respond, or when the VM is paused." | none |
 | Finalise | "Change the devices of '%(name)s'?" Details: the plan texts and notices; "The VM must stay shut off. Its UUID, firmware variables (NVRAM) and TPM state are not changed."; "If Windows uses BitLocker, it may ask for the recovery key after this change (unverified); keep the key at hand."; LG only: "Restore Setup Display undoes the display change." | none |
 | Restore display | "Give '%(name)s' the emulated %(model)s display again?" Details: "Use it when the NVIDIA picture does not work, for example to reach the firmware setup. Finalise again afterwards." When the record has no setup video: "blueVM uses a standard VGA display, because the setup record does not name one." | none |
@@ -2232,14 +2290,20 @@ would give it to the checkbox, and Enter would tick it.
 
 - **Validation:** `val_err` (section 5.4).
 - **Worker failures** (an unexpected exception in a worker):
-  - an inline error line on the page, where `wizard-busy` turns into an error
-    line with an icon;
-  - a "Check Again" or "Retry" path;
+  - an inline error line on the page, where `wizard-busy` or `setup-busy` turns
+    into an error line with an icon;
+  - a "Check Again" or "Try Again" path. In the Setup tab it runs the worker
+    that failed, so an answer that was not saved is saved then, and it drops
+    the host capabilities that the connection caches;
   - the traceback goes to the log (`log.exception`), never to a label.
-- **Action failures:** `show_err(summary, details=...)` through the async job
-  contract of section 5.5. `details` is never None, so no traceback is added.
+- **Action failures:** `show_err(summary, details=..., text2=...)` through the
+  async job contract of section 5.5. `details` is never None, so no traceback is
+  added. [S] The dialog hides `details` behind an expander and cuts every other
+  text after 512 characters, so `text2` has the details when they fit, and else
+  their last paragraph, which says what to do.
 - **`last_error`** shows in the Setup tab (`setup-error`) until the next
-  successful action, rendered with `set_text` (SAF-13).
+  successful action, rendered with `set_text` (SAF-13). Its time is in the time
+  zone of the user, or in UTC when that zone has no such time.
 
 ### 5.8 Setup tab (`ui/bluevm-setup.ui`, `virtManager/bluevm/setup.py`)
 
@@ -2249,37 +2313,60 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
 | Id | Widget | Purpose |
 |---|---|---|
 | `setup-top-box` | GtkBox | Page root |
-| `setup-vm-combo` | GtkComboBoxText | blueVM VMs (`list_setup_vms`), id = uuid; "(read-only)" suffix |
+| `setup-vm-combo` | GtkComboBoxText | blueVM VMs (`list_setup_vms`), id = uuid; "(read-only)" suffix. The text of a long name is ellipsized in the middle, because the window would grow with it, and is the tooltip too |
 | `setup-new` | GtkButton | "_New Windows VM..." |
-| `setup-empty` | GtkLabel | "No blueVM VM on this connection yet." |
+| `setup-empty` | GtkLabel | "No blueVM VM on this connection yet. Click New Windows VM to create one." |
+| `setup-scroll`, `setup-viewport`, `setup-vadjustment` | GtkScrolledWindow, GtkViewport, GtkAdjustment | Everything about the VM from here to `setup-access-fixes`, hidden without one. It scrolls to the widget with the focus |
 | `setup-banner`, `setup-banner-icon`, `setup-banner-text` | GtkBox, GtkImage, GtkLabel | The SAF-03 banner (`SetupView.banner`), shown only when set |
-| `setup-state` | GtkLabel | "%(stage)s. The VM is %(state)s." plus `state_text` |
-| `setup-stages` | GtkListBox | One row per stage: status icon (done, current or later), title, accessible name "stage <id>" |
-| `setup-steps` | GtkBox | Step widgets made in code for the selected stage: GtkCheckButton (confirm), GtkComboBoxText on/off/unknown (report), GtkComboBoxText pass/fail/skip (result), each with its help text in a GtkLabel. ATK names `setup-step-<id>`. The security stage adds the `setup-build` GtkEntry. |
-| `setup-actions` | GtkButtonBox | `setup-start`, `setup-console`, `setup-force-off`, `setup-finalize`, `setup-restore-display`, `setup-reset`, `setup-start-over`. Visibility, sensitivity and tooltips come from `SetupView.actions`. |
-| `setup-display-hint` | GtkLabel | `SetupView.display_hint` (SAF-18) |
+| `setup-state` | GtkLabel | The stage and `state_text`, for example "Install Windows. The VM is shut off.", and `read_only_reason` |
+| `setup-display-hint` | GtkLabel | `SetupView.display_hint` (SAF-18), here so that it shows without scrolling |
+| `setup-error-box`, `setup-error-icon`, `setup-error` | GtkBox, GtkImage, GtkLabel | `last_error`, with its action and time |
+| `setup-blocking-box`, `setup-blocking-label`, `setup-blocking`, `setup-host-check` | GtkBox, GtkLabel, GtkListBox, GtkButton | "This keeps the VM from starting:", one row per blocking gate item with its text and advice, and "_Open Host Check". Items that the same change repairs share a row, such as the functions of the GPU. Shown while the tab offers Start |
+| `setup-checklist` | GtkBox | The stages and the steps. Hidden without a valid record, like the result |
+| `setup-stages` | GtkListBox | One row per stage: status icon, title and "Done", "Now" or "Later"; accessible name "stage <id>". The current stage is selected, and the user can choose another one |
+| `setup-steps-title`, `setup-steps-note` | GtkLabel | The selected stage, and "Finish '%(stage)s' first." for a later one |
+| `setup-steps` | GtkBox | Step widgets made in code for the selected stage: GtkCheckButton (confirm), GtkComboBoxText on/off/unknown (report), GtkComboBoxText pass/fail/skip (result), a GtkLabel with what to click (action), each with its help text in a GtkLabel. The first entry of a report or a result is "Not answered yet", which takes the answer back. ATK names `setup-step-<id>`. The security stage adds the `setup-build` GtkEntry. |
 | `setup-result` | GtkLabel | `SetupView.result_text` and the open items (SAF-19) |
-| `setup-access-fixes` | GtkExpander with a GtkLabel | "Folder permissions blueVM changed" and the undo commands (SAF-14) |
-| `setup-error` | GtkLabel | `last_error` |
-| `setup-spinner` | GtkSpinner | Busy |
+| `setup-access-fixes`, `setup-access-fixes-text` | GtkExpander, GtkLabel | "Folder permissions blueVM changed" and the undo commands (SAF-14) |
+| `setup-spinner`, `setup-busy-icon`, `setup-busy`, `setup-retry` | GtkSpinner, GtkImage, GtkLabel, GtkButton | The line above the actions: what the tab is doing, or what failed, with "_Try Again" (section 5.7) |
+| `setup-actions` | GtkButtonBox | `setup-start`, `setup-console`, `setup-force-off`, `setup-finalize`, `setup-restore-display`, `setup-reset`, `setup-start-over`. Labels, visibility, sensitivity and tooltips come from `SetupView.actions`. |
+
+**Keyboard and mouse:**
+- After an action the focus goes back to a button, to Open Console after a
+  start, and never to an answer. Windows Setup asks for a key right after the
+  start, and a key that arrives here would change the answer.
+- Tab leaves the list of stages from any row, and the arrow keys choose a
+  stage. GTK would go through all rows and select each one.
+- The mouse wheel moves the page also over an answer. In GTK 3 it would change
+  the value of the combo box.
 
 **Signals:**
-- the connection's "vm-added" and "vm-removed" refresh the list;
+- the connection's "vm-added" and "vm-removed" refresh the list. After its
+  "state-changed" the tab reads the VMs again or, while the connection is not
+  active, shows none and says why;
 - the selected `vmmDomain`'s "state-changed" re-evaluates the tab, after the
   old VM's handlers were disconnected (section 5.5);
+- all signals of one moment lead to one refresh. While the window is closed
+  they lead to none, because the tab is read when the window opens;
 - a step toggle calls `provisioning.update_record(... with_step/without_step
   ...)` in a worker. While the worker runs, the step widgets are insensitive.
   On failure the toggle is reverted under the `_reverting` flag.
 
 **Start** runs in this order:
-1. A worker calls `hostcheck.run_host_checks(backend)`, then
+1. A worker calls `hostcheck.run_host_checks(backend)`, reads the stored XML
+   and the record of the VM, and calls
    `provisioning.evaluate_start_gate(...)`.
 2. Back on the GTK thread:
-   - if blocking items exist, `val_err` lists them with their advice and
-     action text;
-   - otherwise the Start confirmation appears.
+   - if blocking items exist, `setup-blocking` lists them with their advice and
+     action text, and `val_err` shows as much of that as fits into 512
+     characters (section 5.7). There is no "start anyway";
+   - otherwise the Start confirmation appears. OK without the required tick
+     starts nothing, and `val_err` says what to do first.
 3. `provisioning.start_vm(..., shown_gate=gate, acknowledged=checked)` runs as
    a setup action. It re-runs the checks itself (SAF-10).
+4. After `GateChanged` the tab starts at step 1 again, and the confirmation says
+   that the host changed. The gate of the exception is not used: it describes
+   the host, and the VM can have changed too.
 
 ### 5.9 Translation, accessibility and lint
 
@@ -3083,6 +3170,11 @@ selected pool".
     a frame's label has neither markup nor mnemonics, an expander's follows
     its use-markup and use-underline. The MenuItem submenu property attaches
     like `set_submenu()`.
+  - The focus of a window is gone at once when its widget, or a container of
+    it, becomes insensitive, is hidden, is removed or is destroyed (W5). It
+    does not come back by itself. A window that hides keeps its focus.
+  - `Gtk.ComboBoxText.get_cells()` gives its one cell renderer, and none after
+    `destroy()` (W5).
 - **Stand-in refusals W4 and W5 may hit.** NotImplementedError for any other
   `.ui` child type or internal child (only `internal-child="selection"` of a
   GtkTreeView is allowed), tab-label visibility, Notebook `set_tab_label*`,
@@ -3228,44 +3320,70 @@ selected pool".
 
 **W5, `tests/test_bluevm_setup_ui.py`**, plus the pinned updates in
 `tests/test_bluevm_ui.py`.
-- **VM list.** The combo is filled from a `list_setup_vms` stub. With no VMs,
-  the empty label shows. With `select_vm(uuid)`, the selection is right.
-- **Stages and steps.** The stage rows come from a real `evaluate()` on parsed
-  fixture XML. That uses a test:/// connection only for parsing. No libvirt
-  writes happen in the GTK tests; writes go to stubs.
+- **The VMs.** Each test defines its VMs on a fresh test-driver connection, and
+  the tab reads them there with the real functions of `provisioning.py`. The
+  functions that start or change a VM are stubs. They write the effect of the
+  real function to that connection, so that the tab can read it back. The tab
+  itself writes nothing.
+- **VM list.** The combo has the blueVM VMs of the connection. With no VMs,
+  the empty label shows. With `select_vm(uuid)`, the selection is right. The
+  list ellipsizes a long name, and the tooltip has all of it.
+- **Stages and steps.** The stage rows come from a real `evaluate()`. While the
+  VM runs, they follow its stored XML.
 - **Interaction.**
   - A step toggle calls the `update_record` stub with the right step.
   - A failing `update_record` stub is called exactly once, and the toggle
-    ends inactive (T-16 item 7).
-  - The report and result combos write their values.
+    ends inactive (T-16 item 7). Try Again stores the answer.
+  - The report and result combos write their values, and "Not answered yet"
+    takes an answer back. The wheel over them changes nothing.
+  - Afterwards the answer has the focus again. After an action a button has it,
+    never an answer. Tab leaves the list of stages.
 - **Actions.**
-  - Visibility, sensitivity and tooltips follow `SetupView`.
-  - A blocking gate gives `val_err` and no start.
-  - With warnings, the confirmation appears. Cancel does not start. OK calls
-    the `start_vm` stub with `shown_gate` and `acknowledged`, then the
-    `FakeVMWindow` show.
+  - Labels, visibility, sensitivity and tooltips follow `SetupView`.
+  - The start gate gets the Host Check results and the record, for the tab and
+    for a start.
+  - A blocking gate gives `val_err` and no start. `setup-blocking` lists the
+    items with their advice, already before the click.
+  - With warnings, the confirmation appears. Cancel does not start, and the tab
+    is read again. OK calls the `start_vm` stub with `shown_gate` and
+    `acknowledged`, asks for a poll, then the `FakeVMWindow` show.
   - A failed start (the stub raises `ActionError`) shows `show_err` with
     `ActionError.details`, and **never** a `FakeVMWindow` (T-02).
-  - `GateChanged` shows the confirmation again with the new gate.
+  - `GateChanged` leads to a new check and a second question about the VM and
+    the host as they are then. When the start is blocked by then, there is no
+    question.
   - On the remote URI the checkbox is required: OK without the tick does not
     start.
   - Finalise, restore, force off, reset and start over each confirm first.
-    Start over passes `delete_volume` from the checkbox, and the checkbox
-    appears only with a created volume.
+    Finalise, restore and start over get the very record of the confirmation,
+    and a start reads it again. Start over passes `delete_volume` from the
+    checkbox, and the checkbox appears only with a created volume.
+  - A job that outlives a lost connection shows its own result. It does not end
+    the next action or an answer that is being stored.
+  - The connection or the VM goes away while a question is open: OK does
+    nothing. When the connection is back by then, the answer counts.
   - Text from the record and libvirt containing `<b>&` is shown literally
     (SAF-13).
 - **Banner and hints.** The banner shows when `SetupView.banner` is set. The
-  display hint and the folder-permission expander show their texts.
+  display hint, the last error and the folder-permission expander show their
+  texts.
 - **Signals (T-16 item 6).**
   - "state-changed" on the selected VM re-evaluates the tab.
   - Select A, then select B, then emit A's "state-changed": nothing is
     re-evaluated.
-  - "vm-added" and "vm-removed" refresh the list.
+  - "vm-added" and "vm-removed" refresh the list. A signal during an action
+    waits for its end.
+- **Names.** Every button and menu path that a text names has that label in the
+  `.ui` files.
 - **Pinned tests** in `test_bluevm_ui.py`:
   - `test_bluevm_ui_menu`: three items in order, each with its handler.
-  - `test_bluevm_ui_menu_host_check`: unchanged texts for all three.
+  - `test_bluevm_ui_menu_host_check`: unchanged texts for all three, and those
+    for a connection that is not active.
+  - `test_bluevm_ui_menu_window` and `test_bluevm_ui_menu_new_vm`: what each
+    item opens.
   - `test_bluevm_ui_window_init`: the notebook has `hostcheck-align` and
     `setup-align`, and the state-changed callbacks include the Setup tab's.
+  - `test_bluevm_ui_window_pages`: when each page reads the host again.
   - `test_bluevm_ui_signal_handlers`: also covers the Setup builder.
   - `test_bluevm_ui_files_registered`: the new `.ui` files are present.
 
@@ -3377,6 +3495,16 @@ make at least one test fail.
   - drop the `disconnect_by_obj` on selection change;
   - drop the `_reverting` flag;
   - pass `acknowledged=True` always.
+- **W5:**
+  - read the record again for Start Over, Finalize or Restore Setup Display, or
+    start with the one of the last refresh;
+  - give the start gate no Host Check results, for the tab or for a start;
+  - ask the second question about the first check, or for a start that is
+    blocked by then;
+  - take the result of an earlier job for the one of the next action;
+  - show the live XML as the VM's devices;
+  - skip the refresh after a cancelled start, or the poll after a start;
+  - leave the focus where GTK leaves it after an action.
 
 ---
 
@@ -3396,7 +3524,7 @@ shared registration files get sorted insertions only (section 2).
 | W3 | GTK test infrastructure | `tests/bluevm_gtkstub.py`, `tests/conftest.py`, `tests/test_bluevm_ui.py` (the move, the aliases, the no-display import test), `tests/test_bluevm_gtkguard.py` | The round-2 UI agent's final hand-over of `tests/test_bluevm_ui.py`. Runs in parallel with W1 and W2. | (1) All existing UI tests pass, with the same tests plus the new ones. (2) The stand-in self-test covers each new behaviour against the real GTK and virt-manager classes. (3) `test_bluevm_gtkguard.py` passes without GTK. (4) The no-display import test passes. (5) The W3 mutants fail. |
 | W4 | Wizard window | `virtManager/bluevm/wizard.py`, `ui/bluevm-wizard.ui`, `tests/test_bluevm_wizard_ui.py`; sorted inserts in `virtManager/bluevm/meson.build`, `ui/meson.build` and `po/POTFILES`; own PROGRESS lines | W2, W3 | (1) The section 6.6 W4 tests pass. (2) test_dist passes (GTK 3.22, untranslated ATK names, xgettext without warnings). (3) `test_bluevm_ui_files_registered`, the registration test and the import guard pass. A manual smoke test on a display (the Fedora session), on a test:/// connection only, is recorded as a manual check, not as hardware verification. |
 | W5 | Setup tab and entry points | `virtManager/bluevm/setup.py`, `ui/bluevm-setup.ui`, `virtManager/bluevm/window.py`, `ui/bluevm-window.ui`, `virtManager/bluevm/menu.py`, `tests/test_bluevm_setup_ui.py`, `tests/test_bluevm_ui.py` (pinned tests, hand-over from W3); sorted inserts; own PROGRESS lines | W1, W3, W4. It runs one after the other with Phase 4 S10, in the order the coordinator picks. | (1) The section 6.6 W5 tests and the full suite pass. (2) The menu shows three items. (3) The wizard's `on_created` opens the Setup tab. (4) The W4/W5 mutants fail. |
-| W6 | Docs | `docs/PANDUAN-WIZARD.md`, `docs/ARSITEKTUR.md`, `docs/PROGRESS.md` | W1-W5 (and W0 if it landed). The manual commands of "Prepare the GPU for the VM" need a host-safety review first (O-W21). | The guide describes the real UI strings, the recovery paths, and what is user-reported. It also states the v1 limits: image files only; console input in direct mode; start only with blueVM's Start until W0 or Phase 4's hook; and on hosts where a driver binds the card at boot, the VM can be created but not started before Phase 4 S5-S7. ARSITEKTUR names the modules, the namespace, the flows, the rollback rules and the deviations of section 8. PROGRESS lists every Windows-side item as "not verified on hardware", and records the unguarded-start gap (SAF-03) until W0 lands or Phase 4's hook is installed. |
+| W6 | Docs | `docs/PANDUAN-WIZARD.md`, `docs/ARSITEKTUR.md`, `docs/PROGRESS.md` | W1-W5 (and W0 if it landed). The manual commands of "Prepare the GPU for the VM" need a host-safety review first (O-W21). | The guide describes the real UI strings, the recovery paths, and what is user-reported. It also states the v1 limits: image files only; console input in direct mode; start only with blueVM's Start until W0 or Phase 4's hook; and on hosts where a driver binds the card at boot, the VM can be created but not started before `bluevm-host setup-vfio` has run (section 3.9). ARSITEKTUR names the modules, the namespace, the flows, the rollback rules and the deviations of section 8. PROGRESS lists every Windows-side item as "not verified on hardware", and records the unguarded-start gap (SAF-03) until W0 lands or Phase 4's hook is installed. |
 
 **Order.**
 1. W0, if O-W17 is approved before W1 starts.
@@ -3553,7 +3681,7 @@ shared registration files get sorted insertions only (section 2).
 15. **The Fase 3 "Selesai bila" goal cannot be reached on the reference host
     before Phase 4.** On hosts where a host driver binds the NVIDIA card at
     boot (the reference host today), the VM can be created but not started
-    until Phase 4 S5-S7 exist.
+    before `bluevm-host setup-vfio` (Phase 4 S5) has run there.
 16. **"Migrasi profil" tests cover the provisioning record.** The migration
     framework is tested with a monkeypatched v2. The marker's migration stays
     with the profile owner.
@@ -3750,7 +3878,7 @@ Section numbers in the table refer to this spec.
 | SAF-06 | major | accepted | **Create rollback** deletes the created volume only when no domain was defined, or when `lookupByUUIDString` fails with code 42 after the undefine (§3.10). <br>**`discard_vm`** deletes it only when all of these hold: the parsed disk used the path, the domain is gone, `disk_users()` minus the VM's own name finds nobody and no image built on the volume, and the key and the path match. Otherwise it keeps the volume with a notice ("runs until it stops; its disk was kept") (§4.8, W-D13). <br>**Tests:** a start during the undefine, a second VM, a failing undefine during the rollback, and mutants (§6.4, §6.5, §6.8). |
 | SAF-07 | major | accepted | **Start Over** is visible only while the record is not adopted, holds no step entry other than `start-install`, `boot-from-dvd` and `storage-driver`, and the VM was never finalised, either by an entry or derived from the XML. Otherwise it is hidden, with a tooltip that points to upstream Delete (§4.6, O-W19). <br>Too-new, invalid and mismatched records get no Start Over. `discard_vm` enforces the rule in pure code, both for the record it is given and for the record stored in the VM (§4.8). <br>**RV-4 (decided 22 Dec 2026):** unticking every later answer and then `windows-installed` offers Start Over again. That stays allowed, so a wrong tick can be undone, but the confirmation never states that Windows is not installed: it says that the setup steps do not show it and what is lost if it is. No marker is added to the record. <br>**Tests:** each state, and a refusal before any undefine (§6.4). |
 | SAF-08 | major | accepted | **`disk_users()`** uses `path_in_use_by` and `get_volmap`, for every name of the file (§3.4). The media page gives an error for: <br>- a running user VM; <br>- a backing file of another volume; <br>- other users without `disk_shared_ack`. <br>**Erase warning:** the media page, the summary and the Create confirmation always say Windows Setup can erase everything on the path. <br>**Re-check:** `create_vm` re-checks the users (§3.4, §3.10 step 2, §5.6). <br>**Tests** use the fixture volumes `used`, `busy`, `shared`, `base` and `overlay` (§6.5). |
-| SAF-09 | major | accepted | **`readiness_items()`** (§4.7) runs in `build_preview`. The summary lists "Before the first start" with the gate texts (W-D19, §3.8, §5.3). <br>**Hand-off:** the GPU-page hand-off text is now §3.9. "Host Check shows how" appears only when a result for that address carries advice or an action. Otherwise the text says blueVM cannot do the step yet and names the guide section, which gets manual commands only after a host-safety review (O-W21). <br>**Huge pages:** a shortfall is INFO when the `hook` result is OK. <br>**Limit stated:** the VM can be created but not started before Phase 4 S5-S7 on such hosts (§8 item 15, W6). |
+| SAF-09 | major | accepted | **`readiness_items()`** (§4.7) runs in `build_preview`. The summary lists "Before the first start" with the gate texts (W-D19, §3.8, §5.3). <br>**Hand-off:** the GPU-page hand-off text is now §3.9. "Host Check shows how" appears only when a result for that address carries advice or an action. Otherwise the text names `bluevm-host setup-vfio` and the guide section, which gets manual commands only after a host-safety review (O-W21). <br>**Huge pages:** a shortfall is INFO when the `hook` result is OK. <br>**Limit stated:** the VM can be created but not started before `bluevm-host setup-vfio` has run on such hosts (§8 item 15, W6). |
 | SAF-10 | minor | accepted | **`start_vm`** re-runs `run_host_checks` and `evaluate_start_gate` right before the start. A gate that now blocks raises `ActionError`, and a changed signature raises `GateChanged`, after which GTK shows the confirmation again (§4.8, §5.5). Tested (§6.4). |
 | SAF-11 | minor | accepted | **Texts:** "The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected." The recovery command uses the UUID. A separate remote recovery text uses that host's own console. "If the start fails, the VM stays shut off and you can try again." <br>**VM names** must match `^[A-Za-z0-9._-]+$` (§3.2, §3.4, §5.6). <br>**Tests** (§6.4, §6.5). |
 | SAF-12 | minor | accepted | **Finalise and restore** keep libvirt's raw `XMLDesc(INACTIVE\|SECURE)` text (`CheckedDomain.raw_xml`). They read again right before the define and abort without a define when the text differs ("The VM changed while blueVM prepared the change. Try again."). The rollback defines the raw text (§4.4, §4.9). <br>**Test:** a wrapper changes the XML between the steps (§6.4). |
@@ -3767,7 +3895,7 @@ Section numbers in the table refer to this spec.
 | SAF-23 | nit | accepted (second option) | **`check_page`** has no HostFS argument. It checks local paths with `os.path` on real paths, like `profile.py`, and tests use real `tmp_path` files for both (§3.4, §6.1). |
 | SAF-24 | nit | accepted | **Network:** a `start-network:<name>` item per network interface source of the guest (§4.7). <br>**Cancel and close** ask first when the choices differ from the defaults (§5.4). <br>**Pool:** its UUID is compared with the preview in `check_page` and `create_vm` (§3.4, §3.10). <br>**Tests** (§6.4, §6.5). |
 | T-01 | blocker | accepted | **Import ban** (§5.2 rule 1, W-D21): no `virtManager/bluevm` module imports `vmwindow`, `createvm`, `manager`, `host`, `systray`, `vmmenu`, `addhardware`, `details.*` or `lib.graphwidgets` at module level. The console handler imports lazily. <br>**W3 stand-in:** it installs itself with `monkeypatch.setitem(sys.modules, ...)`, and any signature check reads `vmwindow.py` with `ast` (§6.6). <br>**Tests:** <br>- the pure AST guard in `tests/test_bluevm_gtkguard.py` runs in CI without GTK (§6.7); <br>- a GTK-guarded subprocess import test runs without `DISPLAY`/`WAYLAND_DISPLAY` (§6.6). <br>[V] `tests-probe-imports.out` (SIGABRT). |
-| T-02 | major | accepted | **The async job contract is now specified (§5.5):** <br>- `_create_job` stores the result and turns a `CreateError` into `set_error(message, details + leftovers)`; <br>- `_create_finished_cb(error, details)`; <br>- setup actions use `simple_async_noshow(..., simplecb=False, errorcb, finish_cb)` with the `_action_ok` and `_changed_gate` flags; <br>- the console opens only after success. <br>**W3 stand-in:** `FakeAsyncJob` routes through the real `asyncjob.cb_wrapper` and `_simple_async_done_cb`. <br>**Tests:** leftovers shown, no "Traceback", no console after a failed start, and `ActionError.details` reaching `show_err` (§6.6). |
+| T-02 | major | accepted | **The async job contract is now specified (§5.5):** <br>- `_create_job` stores the result and turns a `CreateError` into `set_error(message, details + leftovers)`; <br>- `_create_finished_cb(error, details)`; <br>- setup actions use `simple_async_noshow(..., simplecb=False, errorcb, finish_cb)` with an `_Action` per job, which says how it ended; <br>- the console opens only after success. <br>**W3 stand-in:** `FakeAsyncJob` routes through the real `asyncjob.cb_wrapper` and `_simple_async_done_cb`. <br>**Tests:** leftovers shown, no "Traceback", no console after a failed start, and `ActionError.details` reaching `show_err` (§6.6). |
 | T-03 | major | accepted | **Invariant reworded:** `device_keys(after) == device_keys(build_guest(fresh_conn, final_options(options)))`, with `fresh_conn = utils.URIs.openconn(uri)` and the build never defined (§4.9, §6.4). <br>**Fixture:** static domains use fixed UUIDs other than the predictable one, and a clone or second runtime VM gets an explicit `guest.uuid` (§6.1, §6.2). |
 | T-04 | major | accepted | **Reason corrected:** [V] `CHECKPOINTS_METADATA` (0x10) and `TPM` (0x20) give code 8 on the test driver. <br>**Undefine ladder:** full, then reduced (which keeps `NVRAM` when the XML has an NVRAM path, because [S] QEMU refuses a plain undefine while the file exists), then plain. `DiscardResult` gains `undefine_level` and `may_remain` (§4.8). <br>**Tests** with `RecordingDomain`: the flag sets with and without `<nvram>`, success of the first call, every step failing, and a failing volume delete (§6.4). |
 | T-05 | major | accepted | **The real `_verify_finalized` is kept.** <br>**Seven tamper cases:** <br>- the marker stripped; <br>- the record stripped; <br>- the sound model changed; <br>- `apply_plan` skipping the video change; <br>- another UUID after the define; <br>- the rollback define failing (which names `virsh edit`, with no second exception); <br>- the define itself failing (no rollback define). <br>Each case asserts the raw SECURE rollback and no finalize entry (§4.9, §6.4). <br>**New mutants:** delete each post-check condition, and roll back with non-SECURE XML (§6.8). |

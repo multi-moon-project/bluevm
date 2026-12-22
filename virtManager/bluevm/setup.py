@@ -21,10 +21,12 @@ provisioning.start_vm(), so that tests can replace them.
 import collections
 import dataclasses
 import datetime
+import functools
 import traceback
 import typing
 
 from gi.repository import Gtk
+from gi.repository import Pango
 
 import libvirt
 
@@ -73,6 +75,24 @@ _Worker = collections.namedtuple("_Worker", "text failed func args done_cb focus
 # What the Start confirmation needs besides the gate: the UUID and the Guest
 # of the VM, and the memory that the host keeps, as text
 _StartCheck = collections.namedtuple("_StartCheck", "uuid guest host_keeps")
+
+
+@dataclasses.dataclass
+class _Action:
+    """
+    A _Worker that runs as a vmmAsyncJob for the page of ``generation``, and
+    how it ended. Each job has its own: one that outlives a lost connection
+    must not end the next one.
+    """
+
+    worker: _Worker
+    generation: int
+    ok: bool = False
+    # The model or libvirt said no. False for an error that nobody expected.
+    refused: bool = True
+    # The host is not the one any more for which the user confirmed the start
+    host_changed: bool = False
+    result: typing.Any = None
 
 
 @dataclasses.dataclass
@@ -254,10 +274,16 @@ def _last_error_text(error):
         provisioning.ACTION_DISCARD: _("Start Over"),
     }
     when = datetime.datetime.strptime(error.at, "%Y-%m-%dT%H:%M:%SZ")
-    when = when.replace(tzinfo=datetime.timezone.utc).astimezone()
+    when = when.replace(tzinfo=datetime.timezone.utc)
+    try:
+        time = when.astimezone().strftime("%x %H:%M")
+    except OverflowError:
+        # The time zone would leave the calendar, which only a damaged record
+        # comes to
+        time = when.strftime("%x %H:%M %Z")
     return _("The last try failed: %(action)s, %(time)s.\n%(error)s") % {
         "action": actions.get(error.action, error.action),
-        "time": when.strftime("%x %H:%M"),
+        "time": time,
         "error": error.text,
     }
 
@@ -468,15 +494,12 @@ class vmmBlueVMSetup(vmmGObjectUI):
         self._failed = None
         self._focus = None
 
-        # What _action_job() found, and what follows
-        self._action_ok = False
-        self._action_refused = False
-        self._action_result = None
-        self._action = None
-        self._changed_gate = None
-        self._start_check = None
         self._conn_was_active = self.conn.is_active()
 
+        # A long name must not make the window wider than the screen. In the
+        # middle: the end of the text says when blueVM only reads the VM.
+        for cell in self.widget("setup-vm-combo").get_cells():
+            cell.set_property("ellipsize", Pango.EllipsizeMode.MIDDLE)
         self._init_stages()
         self._show_icon("setup-banner-icon", hostcheck.STATUS_WARNING)
         self._show_icon("setup-error-icon", hostcheck.STATUS_ERROR)
@@ -519,7 +542,6 @@ class vmmBlueVMSetup(vmmGObjectUI):
         self._confirm_dialog = None
         self._loaded = None
         self._failed = None
-        self._action = None
         self._stage_rows = {}
         self._step_widgets = {}
         self._step_hints = {}
@@ -719,6 +741,7 @@ class vmmBlueVMSetup(vmmGObjectUI):
                 for uuid, text in rows:
                     combo.append(uuid, text)
             combo.set_active_id(self._uuid)
+            combo.set_tooltip_text(combo.get_active_text())
         finally:
             self._filling = False
 
@@ -1086,30 +1109,27 @@ class vmmBlueVMSetup(vmmGObjectUI):
         # A refresh that is still running would end the busy state
         self._generation += 1
         self._failed = None
-        self._action = worker
         self._set_busy(worker)
         self._show_line(worker.text, busy=True)
         # The app exits when no window is left: not in the middle of a change
         vmmEngine.get_instance().increment_window_counter()
+        action = _Action(worker, self._generation)
         vmmAsyncJob.simple_async_noshow(
             self._action_job,
-            [worker.func, [self.conn.get_backend()] + worker.args],
+            [action, self.conn.get_backend()],
             self,
             worker.failed,
             simplecb=False,
-            errorcb=self._action_error_cb,
-            finish_cb=self._action_done_cb,
+            errorcb=functools.partial(self._action_error_cb, action),
+            finish_cb=functools.partial(self._action_done_cb, action),
         )
 
-    def _action_job(self, asyncjob, func, args):
-        self._action_ok = False
-        self._action_refused = True
-        self._action_result = None
-        self._changed_gate = None
+    @staticmethod
+    def _action_job(asyncjob, action, backend):
         try:
-            self._action_result = func(*args)
+            action.result = action.worker.func(backend, *action.worker.args)
         except provisioning.GateChanged as e:
-            self._changed_gate = e.gate
+            action.host_changed = True
             asyncjob.set_error(e.message, e.details)
             return
         except provisioning.ActionError as e:
@@ -1120,53 +1140,56 @@ class vmmBlueVMSetup(vmmGObjectUI):
             return
         except Exception as e:
             log.exception("An action of the blueVM Setup tab failed")
-            self._action_refused = False
+            action.refused = False
             asyncjob.set_error(str(e) or type(e).__name__, traceback.format_exc())
             return
-        self._action_ok = True
+        action.ok = True
 
-    def _action_error_cb(self, error, details):
+    def _action_error_cb(self, action, error, details):
         if self.conn is None:
             # The connection was removed, and the window with it
             log.debug("An action of the blueVM Setup tab failed: %s\n%s", error, details)
             return
-        if self._changed_gate is not None:
-            # No error: _action_done_cb() asks again
+        if action.host_changed:
+            # No error: _finish_action() asks again
             return
-        if not self._action_refused:
-            error = "%s: %s" % (self._action.failed, error)
+        if not action.refused:
+            error = "%s: %s" % (action.worker.failed, error)
             # The details are a traceback
             text = _("Try again. If it fails again, Details has the text for a bug report.")
-        elif self._action.func is _start_vm:
+        elif action.worker.func is _start_vm:
             text = _reason_text(details, _("The Setup tab lists what the host still needs."))
         else:
             text = _reason_text(details)
         self.err.show_err(error, details=details, text2=text or None)
 
-    def _action_done_cb(self):
+    def _action_done_cb(self, action):
         """The job ended, also after an error"""
-        # The app can exit while _finish_action() asks something
         engine = vmmEngine.get_instance()
         try:
-            self._finish_action()
+            self._finish_action(action)
         finally:
             engine.decrement_window_counter()
 
-    def _finish_action(self):
+    def _finish_action(self, action):
         if self.conn is None:
             # The connection was removed meanwhile
             return
         if not self.conn.is_active():
             self._show_inactive()
             return
-        if self._changed_gate is not None and self.is_visible():
-            self._set_idle()
-            self._confirm_start(self._changed_gate, is_changed=True)
+        if action.generation != self._generation:
+            # The connection was lost and came back, and the page went on
+            # without this job: what keeps it busy now is something else
+            self.refresh()
+        elif action.host_changed:
+            self._check_and_start(host_changed=True)
             return
-        # Busy until the page shows the VM after the action
-        self._reload()
-        if self._action_ok:
-            self._action.done_cb(self._action_result)
+        else:
+            # Busy until the page shows the VM after the action
+            self._reload()
+        if action.ok:
+            action.worker.done_cb(action.result)
         else:
             self._scroll_to_top()
 
@@ -1200,6 +1223,13 @@ class vmmBlueVMSetup(vmmGObjectUI):
     #########
 
     def _start_clicked_cb(self, src_ignore):
+        self._check_and_start()
+
+    def _check_and_start(self, host_changed=False):
+        """
+        Check the VM and the host, and ask before the start. ``host_changed``:
+        the user agreed to a start already, but the host changed since.
+        """
         # The connection caches the host capabilities, and the host may have
         # changed since
         self.conn.invalidate_caps()
@@ -1208,21 +1238,21 @@ class vmmBlueVMSetup(vmmGObjectUI):
             _("blueVM could not check the host"),
             _check_start,
             [self._uuid],
-            self._start_checked,
+            functools.partial(self._start_checked, host_changed),
             "setup-start",
         )
         self._set_busy(worker)
         self._start_worker(worker)
 
-    def _start_checked(self, found):
-        self._start_check, gate = found
+    def _start_checked(self, host_changed, found):
+        check, gate = found
         self._set_idle()
         if not self.is_visible():
             # The user closed the window meanwhile: no question comes out of
             # nowhere. The page is read again when it opens.
             return
         if not gate.blocking:
-            self._confirm_start(gate)
+            self._confirm_start(check, gate, host_changed)
             return
 
         self._show_blocking(gate.blocking)
@@ -1242,18 +1272,20 @@ class vmmBlueVMSetup(vmmGObjectUI):
         self._restore_focus()
         self.refresh()
 
-    def _confirm_start(self, gate, is_changed=False):
+    def _confirm_start(self, check, gate, host_changed):
         """Ask before the start with ``gate``, a StartGate that does not block"""
-        check = self._start_check
         conf = provisioning.start_confirmation(check.guest, check.host_keeps, gate)
-        if is_changed:
+        if host_changed:
             conf.details.insert(0, provisioning.GateChanged(gate).message)
+        # Read before the dialog, which runs the main loop: a connection that
+        # was lost and came back shows no VM for a moment
+        button = _button_name(self._loaded.view.actions[provisioning.ACTION_START])
         response, checked = self._confirm(conf)
         if response and conf.checkbox_required and not checked:
             self.err.val_err(
                 _("The VM was not started."),
                 _("Check the remote host first. Then click %(button)s again and tick the box.")
-                % {"button": _button_name(self._loaded.view.actions[provisioning.ACTION_START])},
+                % {"button": button},
                 title=_("Start VM"),
             )
             response = False
@@ -1266,16 +1298,20 @@ class vmmBlueVMSetup(vmmGObjectUI):
                 _("blueVM could not start the VM"),
                 _start_vm,
                 [check.uuid, gate, checked],
-                self._started,
+                functools.partial(self._started, check.uuid),
                 "setup-start",
             )
         )
 
-    def _started(self, result):
+    def _started(self, uuid, result):
+        # Without events from libvirt the connection would see the running
+        # VM only with its next regular poll. Of a VM that it knows, a tick
+        # reads the state only together with the statistics.
+        self.conn.schedule_priority_tick(pollvm=True, stats_update=True)
         # The console opens last and has the keyboard: Windows Setup waits
         # only a few seconds for a key
         self._show_notices(result.notices)
-        self._open_console(self._start_check.uuid)
+        self._open_console(uuid)
 
     #################
     # Other actions #

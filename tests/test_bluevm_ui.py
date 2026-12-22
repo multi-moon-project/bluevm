@@ -2215,6 +2215,10 @@ def test_bluevm_ui_stand_in_combo(tmp_path):
         (None, "T"),
     ]
     assert (combo.get_active(), combo.get_active_text()) == (3, "B")
+    # The one renderer of its texts
+    (cell,) = combo.get_cells()
+    assert _rec(cell).cls is Gtk.CellRendererText
+    assert combo.get_cells()[0] is cell
     duplicates = fake_gtk.ComboBoxText()
     duplicates.append("a", "A")
     duplicates.append("a", "A2")
@@ -2725,7 +2729,8 @@ def test_bluevm_ui_stand_in_focus():
     """
     The focus of a window (GTK 3.24.52 under Xvfb): an insensitive widget
     does not get it, and a combo box only through grab_focus(), which passes
-    it on to its button
+    it on to its button. The window has none after its widget, or a
+    container of it, became insensitive, was hidden, removed or destroyed.
     """
     window = _FakeObject(Gtk.Window)
     box = _FakeObject(Gtk.Box)
@@ -2749,14 +2754,49 @@ def test_bluevm_ui_stand_in_focus():
     combo.grab_focus()
     assert _rec(window).focus is button
     combo.set_sensitive(True)
-    box.set_sensitive(False)
     combo.grab_focus()
-    window.set_focus(button)
-    assert _rec(window).focus is button
+    assert _rec(window).focus is combo
     window.set_focus(None)
     assert _rec(window).focus is None
+    box.set_sensitive(False)
     button.grab_focus()
     window.set_focus(button)
+    assert _rec(window).focus is None
+    box.set_sensitive(True)
+
+    # The focus is lost at once, and does not come back
+    window.show_all()
+    for widget, other in ((button, combo), (combo, button)):
+        for container in (widget, box, window):
+            widget.grab_focus()
+            other.set_sensitive(False)
+            assert _rec(window).focus is widget
+            container.set_sensitive(False)
+            assert _rec(window).focus is None
+            for changed in (other, container):
+                changed.set_sensitive(True)
+            assert _rec(window).focus is None
+        for container in (widget, box):
+            widget.grab_focus()
+            container.hide()
+            assert _rec(window).focus is None
+            container.show()
+            assert _rec(window).focus is None
+    # A window that hides keeps it
+    button.grab_focus()
+    window.hide()
+    assert _rec(window).focus is button
+    box.remove(button)
+    assert _rec(window).focus is None
+    frame = _FakeObject(Gtk.Frame)
+    box.add(frame)
+    frame.set_label_widget(button)
+    button.grab_focus()
+    assert _rec(window).focus is button
+    frame.set_label_widget(None)
+    assert _rec(window).focus is None
+    combo.grab_focus()
+    box.destroy()
     assert _rec(window).focus is None
     # A widget outside a window changes nothing
     _FakeObject(Gtk.Entry).grab_focus()

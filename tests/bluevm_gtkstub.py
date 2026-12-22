@@ -618,13 +618,14 @@ class Record:
         self.signals = {}
         # The state of some classes: the group of a radio button (a list
         # that its members share, newest first, like the GSList of GTK), the
-        # rows of a Gtk.ComboBoxText ([(id, text)]), the spin buttons of an
-        # adjustment, the current page of a notebook, the selected row of a
-        # list box (get_selected_row()), whether a list box row is
-        # selected (is_selected()) and the widget that a window gave the
-        # focus last
+        # rows ([(id, text)]) and the cell renderers of a Gtk.ComboBoxText,
+        # the spin buttons of an adjustment, the current page of a notebook,
+        # the selected row of a list box (get_selected_row()), whether a
+        # list box row is selected (is_selected()) and the widget that has
+        # the focus of a window
         self.group = None
         self.rows = None
+        self.cells = None
         self.spins = None
         self.current = None
         self.selected = None
@@ -1060,6 +1061,8 @@ def _init_state(obj):
         record.properties["active"] = True
     if issubclass(cls, Gtk.ComboBoxText):
         record.rows = []
+        # gtk_combo_box_text_constructed() packs one
+        record.cells = [FakeObject(Gtk.CellRendererText)]
     if issubclass(cls, Gtk.Adjustment):
         record.spins = []
     if issubclass(cls, Gtk.SpinButton):
@@ -1102,6 +1105,9 @@ def _set_visible(obj, is_visible):
         return
     record.properties["visible"] = is_visible
     parent = record.parent
+    if parent is not None and not is_visible:
+        # A window that hides keeps its focus
+        _lose_focus(obj)
     # A tab label has the notebook as parent too, but is no page
     if (
         parent is not None
@@ -1154,6 +1160,7 @@ def _container_remove(container, widget):
         raise NotImplementedError("No stand-in for removing a page of a Gtk.Notebook")
     # GTK only warns: the stand-in refuses it
     assert widget._record.parent is container, "%r is not in %r" % (widget, container)
+    _lose_focus(widget)
     if record.label_widget is widget:
         _set_label_widget(container, None)
     elif issubclass(record.cls, Gtk.Notebook):
@@ -1206,6 +1213,7 @@ def _dispose_state(widget):
     record.destroyed = True
     if issubclass(record.cls, Gtk.ComboBoxText):
         record.rows = None
+        record.cells = []
         record.properties["active"] = -1
     if issubclass(record.cls, Gtk.Entry) and not issubclass(record.cls, Gtk.SpinButton):
         record.properties["text"] = ""
@@ -1661,6 +1669,10 @@ def _combo_get_active_text(combo):
     return _combo_rows(combo)[active][1] if active >= 0 else None
 
 
+def _combo_get_cells(combo):
+    return list(combo._record.cells)
+
+
 def _combo_has_entry(combo, has_entry):
     if has_entry:
         raise NotImplementedError("No stand-in for a Gtk.ComboBox with an entry")
@@ -1851,6 +1863,35 @@ def _new_spin_with_range(cls, low, high, step):
 # The focus
 
 
+def _toplevel(widget):
+    """gtk_widget_get_toplevel(): the container that is in no other one"""
+    while widget._record.parent is not None:
+        widget = widget._record.parent
+    return widget
+
+
+def _lose_focus(widget):
+    """
+    ``widget`` becomes insensitive, is hidden or leaves its container: its
+    window has no focus any more when ``widget`` or a widget in it had it
+    (GTK 3.24.52 under Xvfb). Nothing gives it back.
+    """
+    window = _toplevel(widget)._record
+    focus = window.focus
+    while focus is not None:
+        if focus is widget:
+            window.focus = None
+            return
+        focus = focus._record.parent
+
+
+def _set_sensitive(widget, is_sensitive):
+    """gtk_widget_set_sensitive()"""
+    widget._record.properties["sensitive"] = bool(is_sensitive)
+    if not is_sensitive:
+        _lose_focus(widget)
+
+
 def _is_sensitive(widget):
     """gtk_widget_is_sensitive(): the widget and every container of it"""
     while widget is not None:
@@ -1868,12 +1909,8 @@ def _widget_grab_focus(widget):
     """
     if not issubclass(widget._record.cls, (Gtk.Button, Gtk.ComboBox, Gtk.Entry, Gtk.Notebook)):
         raise NotImplementedError("No stand-in for the focus of a %s" % widget._record.cls.__name__)
-    if not _is_sensitive(widget):
-        return
-    toplevel = widget
-    while toplevel._record.parent is not None:
-        toplevel = toplevel._record.parent
-    toplevel._record.focus = widget
+    if _is_sensitive(widget):
+        _toplevel(widget)._record.focus = widget
 
 
 def _window_set_focus(window, focus):
@@ -2165,6 +2202,7 @@ def _set_label_widget(container, label_widget):
         )
     record = container._record
     if record.label_widget is not None:
+        _lose_focus(record.label_widget)
         record.label_widget._record.parent = None
     record.label_widget = label_widget
     if label_widget is not None:
@@ -2254,7 +2292,7 @@ def _new_expander_with_mnemonic(cls, label):
 # class and its subclasses. REFUSED: GTK changes modelled state there.
 _PROPERTIES = {
     (Gtk.Widget, "visible"): _Property(_get_visible, _set_visible, stored=True),
-    (Gtk.Widget, "sensitive"): _stored("sensitive", bool),
+    (Gtk.Widget, "sensitive"): _stored("sensitive", setter=_set_sensitive),
     (Gtk.Widget, "no-show-all"): _stored("no-show-all", bool),
     (Gtk.Spinner, "active"): _stored("active", bool),
     (Gtk.ToggleButton, "active"): _stored("active", setter=_toggle_set_active),
@@ -2360,6 +2398,7 @@ _METHODS = {
     (Gtk.ComboBoxText, "remove_all"): _combo_remove_all,
     (Gtk.ComboBoxText, "set_active_id"): _combo_set_active_id,
     (Gtk.ComboBoxText, "get_active_text"): _combo_get_active_text,
+    (Gtk.ComboBoxText, "get_cells"): _combo_get_cells,
     (Gtk.SpinButton, "get_text"): _spin_get_text,
     (Gtk.SpinButton, "set_text"): REFUSED,
     (Gtk.SpinButton, "configure"): _spin_configure,

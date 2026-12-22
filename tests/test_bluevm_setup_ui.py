@@ -48,6 +48,7 @@ from tests.bluevm_testutil import (
     STATIC_UUIDS,
     VARIANT_MAIN,
     VARIANT_REMOTE,
+    WINDOWS_ISO,
     FakeHostTree,
     forbid_real_access,
     libvirt_error,
@@ -104,6 +105,7 @@ from virtinst.bluevm.provisioning import (
 (
     GObject,
     Gtk,
+    Pango,
     vmmerror,
     uihostcheck,
     uimenu,
@@ -113,6 +115,7 @@ from virtinst.bluevm.provisioning import (
 ) = gtkstub.import_ui_modules(
     "gi.repository.GObject",
     "gi.repository.Gtk",
+    "gi.repository.Pango",
     "virtManager.error",
     "virtManager.bluevm.hostcheck",
     "virtManager.bluevm.menu",
@@ -1117,6 +1120,28 @@ def test_bluevm_setup_ui_vms(make):
     assert ui.text("setup-state") == "Install Windows. The VM is shut off."
 
 
+def test_bluevm_setup_ui_long_vm_name(make):
+    """
+    A long name does not make the window wider than the screen: the list
+    leaves out the middle of the text, and its tooltip has all of it
+    """
+    name = "win11-" + "x" * 193
+    host = _Host().define(name, VM_A)
+    host.define("win11-z", VM_B)
+    ui = make(host).open()
+    combo = ui.widget("setup-vm-combo")
+    (cell,) = combo.get_cells()
+    assert _last(cell, "set_property") == ("ellipsize", Pango.EllipsizeMode.MIDDLE)
+    assert _last(combo, "set_tooltip_text") == (name,)
+    ui.choose_vm(VM_B)
+    ui.settle()
+    assert _last(combo, "set_tooltip_text") == ("win11-z",)
+    for uuid in (VM_A, VM_B):
+        host.dom(uuid).undefine()
+    ui.open()
+    assert _last(combo, "set_tooltip_text") == (None,)
+
+
 def test_bluevm_setup_ui_choose_vm():
     """
     The VM on display: the wanted one, else the one that showed, else the
@@ -2004,6 +2029,27 @@ def test_bluevm_setup_ui_last_error(make):
     assert not ui.sees("setup-error-icon")
 
 
+@pytest.mark.parametrize(
+    ("zone", "when"), [("WIB-7", "9999-12-31T23:59:59Z"), ("EST5", "0001-01-01T00:00:00Z")]
+)
+def test_bluevm_setup_ui_last_error_time(make, monkeypatch, zone, when):
+    """
+    A damaged record has a time at the edge of the calendar, which has no
+    time in the zone of the user: the page shows it as it is stored
+    """
+    host = _one_vm(last_error=LastError(ACTION_START, when, "It failed."))
+    try:
+        with monkeypatch.context() as patch:
+            patch.setenv("TZ", zone)
+            time.tzset()
+            ui = make(host).open()
+    finally:
+        time.tzset()
+    stored = datetime.datetime.fromisoformat(when).strftime("%x %H:%M")
+    assert ui.text("setup-error") == "The last try failed: Start, %s UTC.\nIt failed." % stored
+    assert ui.can_use("setup-start")
+
+
 @pytest.mark.parametrize("action", provisioning._ERROR_ACTIONS)
 def test_bluevm_setup_ui_last_error_actions(action):
     """The error names its action like the button does"""
@@ -2147,6 +2193,8 @@ def test_bluevm_setup_ui_start(make):
     ]
     assert ui.consoles() == window
     assert _rec(ui.vmwindow).calls[0][1] is ui.tab
+    # The console window waits for the connection to see that the VM runs
+    assert _rec(ui.conn).priority_ticks == [{"pollvm": True, "stats_update": True}]
     assert ui.errors() == [("show_info", "A <b>notice</b>", "Another one\n\nA third one", "")]
 
     assert ui.line() == STARTING_LINE
@@ -2159,6 +2207,20 @@ def test_bluevm_setup_ui_start(make):
     # Setup asks for a key now, and here that key would change the answer.
     assert ui.focus() == "setup-console"
     assert ui.consoles() == window
+
+
+def test_bluevm_setup_ui_start_host_check(make):
+    """The start gate gets what the Host Check found, for the page and for a start"""
+    host = _one_vm()
+    host.results = [CheckResult("kvm", "KVM", STATUS_OK, "It works.")]
+    ui = make(host).open()
+    assert [call["results"] for call in ui.calls("evaluate_start_gate")] == [host.results]
+    host.results = [CheckResult("kvm", "KVM", STATUS_ERROR, "It is gone.")]
+    ui.click("setup-start")
+    ui.dialogs.answers = [(False, False)]
+    ui.work()
+    assert ui.calls("evaluate_start_gate")[-1]["results"] == host.results
+    assert len(ui.calls("evaluate_start_gate")) == 2
 
 
 def test_bluevm_setup_ui_start_notices_not_modal(make, monkeypatch):
@@ -2233,10 +2295,18 @@ def test_bluevm_setup_ui_start_blocked(make, monkeypatch):
 
 
 def test_bluevm_setup_ui_start_cancel(make):
-    """Cancel starts nothing, and the page can be used again"""
-    ui = make(_one_vm()).open()
+    """
+    Cancel starts nothing, and the page can be used again. It shows what the
+    check found: nothing keeps the VM from starting any more.
+    """
+    host = _one_vm()
+    host.items = [_item()]
+    ui = make(host).open()
+    assert ui.rows("setup-blocking") != []
+    host.items = []
     ui.act("setup-start", response=False)
     ui.settle()
+    assert ui.rows("setup-blocking") == []
     assert len(ui.dialogs.shown) == 1
     assert ui.jobs == []
     assert ui.calls("start_vm") == []
@@ -2307,6 +2377,24 @@ def test_bluevm_setup_ui_start_reads_the_record(make):
     assert STEP_START_INSTALL in ui.calls("evaluate_start_gate")[-1]["record"].steps
     (call,) = ui.calls("start_vm")
     assert list(call["record"].steps) == [STEP_START_INSTALL, "boot-from-dvd"]
+
+
+def test_bluevm_setup_ui_stored_devices(make):
+    """
+    While the VM runs, the page shows what the next start will use: another
+    program gave the finalized VM an emulated display again
+    """
+    host = _one_vm(STAGE_TESTING)
+    host.dom(VM_A).create()
+    ui = make(host).open()
+    assert ui.stage() == STAGE_TESTING
+    guest = host.guest(VM_A)
+    assert guest.devices.video[0].model == "none"
+    guest.devices.video[0].model = "vga"
+    host.conn.defineXML(guest.get_xml())
+    ui.open()
+    assert ui.stage() == STAGE_FINALIZE
+    assert ui.sees("setup-finalize")
 
 
 @pytest.mark.parametrize("record", ["", "no record", "<provisioning/>"])
@@ -2429,43 +2517,100 @@ def test_bluevm_setup_ui_start_unexpected_error(make, caplog):
     assert _rec(ui.engine).windows == 1
 
 
+HOST_CHANGED = GateChanged(StartGate([_item(STATUS_WARNING)]))
+
+
 def test_bluevm_setup_ui_start_gate_changed(make):
     """
-    The host changed after the question: the page asks again, with what is
-    new, and starts with that gate. It opens no console window before.
+    The host changed after the question: the page checks the VM and the host
+    again, and asks again, with what is new in both. It opens no console
+    window before.
     """
     host = _one_vm()
+    host.fail["start_vm"] = [HOST_CHANGED]
     ui = make(host).open()
-    new_gate = StartGate([_item(STATUS_WARNING, "iommu", title="IOMMU", detail="New.")])
-    host.fail["start_vm"] = [GateChanged(new_gate)]
+
+    def changed():
+        host.items = [_item(STATUS_WARNING, "iommu", title="IOMMU", detail="New.")]
+        guest = host.guest(VM_A)
+        guest.memory = guest.currentMemory = 4 * 1024 * 1024
+        host.conn.defineXML(guest.get_xml())
+        ui.dialogs.meanwhile = None
+
+    ui.dialogs.meanwhile = changed
     ui.act("setup-start")
-    gtkstub.run_thread(ui.tab)
-    gtkstub.run_idle(ui.tab)
-    ui.dialogs.answers = [(True, False)]
+    ui.work()
     gtkstub.run_job(ui.jobs)
-    first, second = ui.dialogs.shown
-    message = GateChanged(new_gate).message
-    assert message not in first.details
-    assert second.text == first.text
-    assert second.details.startswith(message + "\n\n")
-    assert "IOMMU: New." in second.details
-    # That is no error
+    # That is no error, and nothing else can start meanwhile
     assert ui.errors() == []
     assert ui.consoles() == []
+    assert ui.line() == CHECKING_LINE
+    assert not ui.can_use("setup-start")
+    assert _rec(ui.conn).caps_invalidated == 2
+    ui.dialogs.answers = [(True, False)]
     ui.settle()
-    assert [call["shown_gate"] for call in ui.calls("start_vm")] == [host.gates[1], new_gate]
+    first, second = ui.dialogs.shown
+    assert HOST_CHANGED.message not in first.details
+    assert "24 GiB of memory is locked" in first.details
+    assert "The host keeps about 7.0 GiB." in first.details
+    assert second.text == first.text
+    assert second.details.startswith(HOST_CHANGED.message + "\n\n")
+    assert "IOMMU: New." in second.details
+    assert "4 GiB of memory is locked" in second.details
+    assert "The host keeps about 27.0 GiB." in second.details
+    assert [call["shown_gate"] for call in ui.calls("start_vm")] == host.gates[1:3]
     assert ui.consoles()[-1] == ("show", "win11-a")
     assert _rec(ui.engine).windows == 1
+    # The next start is a new one
+    ui.act("setup-force-off")
+    ui.settle()
+    ui.act("setup-start", response=False)
+    ui.settle()
+    assert HOST_CHANGED.message not in ui.dialogs.shown[-1].details
+
+
+def test_bluevm_setup_ui_start_gate_changed_blocked(make):
+    """By then the VM cannot start any more: no second question, but what blocks it"""
+    host = _one_vm()
+    host.fail["start_vm"] = [HOST_CHANGED]
+    ui = make(host).open()
+    ui.act("setup-start")
+    ui.work()
+    host.items = [_item()]
+    ui.settle()
+    assert len(ui.dialogs.shown) == 1
+    assert len(ui.calls("start_vm")) == 1
+    assert [call[:2] for call in ui.errors()] == [("val_err", "The VM cannot start yet.")]
+    assert ui.rows("setup-blocking") != []
+    assert ui.can_use("setup-start")
+
+
+def test_bluevm_setup_ui_start_gate_changed_check_fails(make):
+    """The second check fails: Try Again leads to the second question"""
+    host = _one_vm()
+    host.fail["start_vm"] = [HOST_CHANGED]
+    ui = make(host).open()
+    ui.act("setup-start")
+    ui.work()
+    host.fail["run_host_checks"] = [RuntimeError("no answer")]
+    ui.settle()
+    assert "blueVM could not check the host: no answer" in ui.line()[2]
+    assert len(ui.dialogs.shown) == 1
+    ui.dialogs.answers = [(True, False)]
+    ui.click("setup-retry")
+    ui.settle()
+    assert ui.dialogs.shown[1].details.startswith(HOST_CHANGED.message)
+    assert len(ui.calls("start_vm")) == 2
+    assert host.dom(VM_A).isActive()
 
 
 def test_bluevm_setup_ui_start_gate_changed_cancel(make):
     """Cancel in the second question: no start"""
     host = _one_vm()
     ui = make(host).open()
-    host.fail["start_vm"] = [GateChanged(StartGate([_item(STATUS_WARNING)]))]
+    host.fail["start_vm"] = [HOST_CHANGED]
     ui.act("setup-start")
-    gtkstub.run_thread(ui.tab)
-    gtkstub.run_idle(ui.tab)
+    ui.work()
     ui.dialogs.answers = [(False, False)]
     ui.settle()
     assert len(ui.dialogs.shown) == 2
@@ -2483,10 +2628,9 @@ def test_bluevm_setup_ui_start_gate_changed_window_closed(make):
     """
     host = _one_vm()
     ui = make(host).open()
-    host.fail["start_vm"] = [GateChanged(StartGate([_item(STATUS_WARNING)]))]
+    host.fail["start_vm"] = [HOST_CHANGED]
     ui.act("setup-start")
-    gtkstub.run_thread(ui.tab)
-    gtkstub.run_idle(ui.tab)
+    ui.work()
     ui.topwin.hide()
     ui.settle()
     assert len(ui.dialogs.shown) == 1
@@ -2563,6 +2707,19 @@ def test_bluevm_setup_ui_start_real_gate(make, tmp_path):
     assert host.gates[-1].blocking == []
     assert len(ui.calls("start_vm")) == 1
     assert not ui.sees("setup-blocking-box")
+
+
+def test_bluevm_setup_ui_iso_gone(make, tmp_path):
+    """The page names an ISO of the record that is gone before the user clicks Start"""
+    host = _one_vm()
+    host.tree = FakeHostTree(tmp_path / "host", free_pages=12288)
+    host.tree.fixture_device(GPU, "vfio-pci", "0")
+    host.tree.fixture_device(GPU_AUDIO, "vfio-pci")
+    host.conn.storageVolLookupByPath(WINDOWS_ISO).delete()
+    ui = make(host).open()
+    ((name, text),) = ui.rows("setup-blocking")
+    assert name == "Error: DVD drive sda"
+    assert "The Windows ISO %s is gone." % WINDOWS_ISO in text
 
 
 def test_bluevm_setup_ui_host_keeps():
@@ -2751,9 +2908,12 @@ def test_bluevm_setup_ui_restore_display(make):
     host = _one_vm(STAGE_TESTING)
     host.notices = ["A notice"]
     ui = make(host).open()
+    record = ui.tab._loaded.record
     ui.act("setup-restore-display")
     ui.settle()
     assert "Finalize again afterwards." in ui.dialogs.shown[0].details
+    # The one that the question was made from
+    assert ui.calls("restore_setup_display")[0]["record"] is record
     assert ui.stage() == STAGE_FINALIZE
     assert ui.can_use("setup-finalize")
     assert ui.errors() == [("show_info", "A notice", None, "")]
@@ -2799,6 +2959,7 @@ def test_bluevm_setup_ui_start_over(make, tick):
     host.notices = ["Kept <something>"]
     host.may_remain = ["/nvram/<a>.fd", "the TPM state"]
     ui = make(host).open()
+    record = ui.tab._loaded.record
     ui.act("setup-start-over", tick=tick)
     gtkstub.run_job(ui.jobs)
     (dialog,) = ui.dialogs.shown
@@ -2806,7 +2967,9 @@ def test_bluevm_setup_ui_start_over(make, tick):
     assert "its firmware variables (NVRAM) and its TPM state" in dialog.details
     (call,) = ui.calls("discard_vm")
     assert call["delete_volume"] is tick
-    assert call["record"].created_volume == _VOLUME
+    # The record of the question: it names the volume to delete
+    assert call["record"] is record
+    assert record.created_volume == _VOLUME
     # The main window should drop the VM soon
     assert _rec(ui.conn).priority_ticks == [{"pollvm": True}]
     assert ui.errors() == [
@@ -2878,6 +3041,29 @@ def test_bluevm_setup_ui_connection_lost_in_a_dialog(make):
     assert ui.errors() == []
 
 
+@pytest.mark.parametrize("tick", [False, True])
+def test_bluevm_setup_ui_connection_back_in_a_dialog(make, tick):
+    """
+    The connection was lost while the question was open, but it is back when
+    the user answers: the answer counts, also while the page shows no VM
+    """
+    ui = make(_one_vm(variant=VARIANT_REMOTE)).open()
+
+    def lost_and_back():
+        ui.set_conn_state("disconnected")
+        ui.set_conn_state("active")
+        assert not ui.sees("setup-start")
+
+    ui.dialogs.meanwhile = lost_and_back
+    ui.act("setup-start", tick=tick)
+    ui.settle()
+    messages = [] if tick else [("val_err", "The VM was not started.")]
+    assert [call[:2] for call in ui.errors()] == messages
+    assert len(ui.calls("start_vm")) == int(tick)
+    assert ui.can_use("setup-start") != tick
+    assert ui.line() == IDLE_LINE
+
+
 def test_bluevm_setup_ui_vm_gone_in_a_dialog(make):
     """The VM is deleted while a question is open: OK does not act on the next VM"""
     host = _two_vms()
@@ -2941,11 +3127,101 @@ def test_bluevm_setup_ui_action_ends_without_connection(make):
             host.dom(VM_B).destroy()
 
 
+def _start_and_reconnect(ui):
+    """
+    Start the VM. The connection is lost and comes back while the job still
+    runs: the job.
+    """
+    ui.act("setup-start")
+    ui.work()
+    start = ui.jobs.pop()
+    ui.set_conn_state("disconnected")
+    ui.set_conn_state("active")
+    ui.settle()
+    assert ui.line() == IDLE_LINE
+    assert ui.can_use("setup-start")
+    return start
+
+
+def test_bluevm_setup_ui_action_outlives_the_connection(make):
+    """The connection was lost and is back before the VM runs: its console window opens"""
+    ui = make(_one_vm()).open()
+    start = _start_and_reconnect(ui)
+    gtkstub.run_job([start])
+    ui.settle()
+    assert ui.consoles()[-1] == ("show", "win11-a")
+    assert ui.text("setup-state") == "Install Windows. The VM is running."
+    assert ui.line() == IDLE_LINE
+    assert _rec(ui.engine).windows == 1
+
+
+@pytest.mark.parametrize(
+    ("error", "message"),
+    [
+        (None, ("show_info", "Started")),
+        (HOST_CHANGED, None),
+        (ActionError("The VM did not start."), ("show_err", "The VM did not start.")),
+    ],
+    ids=["started", "host-changed", "failed"],
+)
+def test_bluevm_setup_ui_two_actions(make, error, message):
+    """
+    The user goes on with another VM while a start from before still runs.
+    Each action ends with its own result, and the page stays busy until the
+    second one ended.
+    """
+    host = _two_vms()
+    host.define("win11-c", VM_C)
+    host.fail["start_vm"] = [error] if error else []
+    ui = make(host).open()
+    start = _start_and_reconnect(ui)
+    ui.choose_vm(VM_C)
+    ui.settle()
+    ui.act("setup-start-over")
+    assert _rec(ui.engine).windows == 3
+    host.notices = ["Started"]
+    gtkstub.run_job([start])
+    messages = [message] if message else []
+    assert [call[:2] for call in ui.errors()] == messages
+    consoles = [name for method, name in ui.consoles() if method == "show"]
+    assert consoles == ([] if error else ["win11-a"])
+    assert ui.line() == (True, None, "Deleting the VM...")
+    assert ui.tab._threads == []
+    assert not any(can_use for _label, can_use, _reason in ui.buttons().values())
+    assert _rec(ui.engine).windows == 2
+
+    host.notices = ["Deleted"]
+    ui.settle()
+    assert [call[:2] for call in ui.errors()] == messages + [("show_info", "Deleted")]
+    # Neither asked again
+    assert len(ui.dialogs.shown) == 2
+    assert ui.vm_names() == ["win11-a", "win11-b"]
+    assert ui.line() == IDLE_LINE
+    assert _rec(ui.engine).windows == 1
+
+
+def test_bluevm_setup_ui_action_ends_during_an_answer(make):
+    """The same while an answer is stored: the user still learns that it was not"""
+    host = _two_vms()
+    ui = make(host).open()
+    start = _start_and_reconnect(ui)
+    ui.choose_vm(VM_B)
+    ui.settle()
+    host.fail["update_record"] = [RuntimeError("no answer")]
+    ui.tick("guest-tools")
+    gtkstub.run_job([start])
+    assert ui.line() == SAVING_LINE
+    ui.settle()
+    assert "blueVM could not save your answer: no answer" in ui.line()[2]
+    assert ui.can_use("setup-retry")
+    assert not ui.answer("guest-tools")
+
+
 def test_bluevm_setup_ui_engine_counter(make, monkeypatch):
     """The app may exit after an action, also when showing its result fails"""
     ui = make(_one_vm()).open()
 
-    def fail(_result):
+    def fail(_uuid, _result):
         raise RuntimeError("no window")
 
     monkeypatch.setattr(ui.tab, "_started", fail)
@@ -2992,7 +3268,11 @@ def test_bluevm_setup_ui_console_later(make):
     ui.settle()
     assert host.dom(VM_A).isActive()
     assert ui.consoles() == []
-    assert _rec(ui.conn).priority_ticks == [{"pollvm": True}]
+    # The second one is for a VM that the connection does not have
+    assert _rec(ui.conn).priority_ticks == [
+        {"pollvm": True, "stats_update": True},
+        {"pollvm": True},
+    ]
     host.define("win11-c", VM_C)
     ui.add_vm(VM_C)
     ui.settle()
@@ -3173,6 +3453,8 @@ def test_bluevm_setup_ui_markup(make):
         _children(box) for box in _children(_children(ui.widget("setup-blocking"))[0])
     ]
     assert label.get_text() == "Error: <b>Net</b> & co\n<i>Off</i>\nHow to fix: Use <this> & that"
+    # No help text has such a character now
+    assert uisetup._small_label("Press <Enter> & wait").get_text() == "Press <Enter> & wait"
     host.items = []
     ui.act("setup-start", response=False)
     ui.settle()

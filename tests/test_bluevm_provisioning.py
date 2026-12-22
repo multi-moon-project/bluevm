@@ -1993,6 +1993,7 @@ def test_bluevm_provisioning_gpu_handoff_text():
     )
     guide = gpu_handoff_text([iommu, other], GPU, None)
     assert guide.startswith("Before the VM can start, the card must be bound to vfio-pci")
+    assert "run 'sudo bluevm-host setup-vfio' in a terminal on the host" in guide
     assert "'Prepare the GPU for the VM'" in guide
     assert gpu_handoff_text(None, "not an address", "") == guide
 
@@ -2047,6 +2048,8 @@ def test_bluevm_provisioning_gate_hugepages(tmp_path, free, reserved, status):
     item = _item(readiness_items(conn, guest, [], hostfs=tree.hostfs), "start-hugepages")
     assert item.status == status
     assert "the VM needs 24 GiB" in item.detail
+    command = "'sudo bluevm-host hugepages alloc --gib 24' on the host"
+    assert (command in item.detail) == (status == STATUS_WARNING)
     hook = CheckResult(CHECK_HOOK, STATUS_OK, "Hook", "installed")
     item = _item(readiness_items(conn, guest, [hook], hostfs=tree.hostfs), "start-hugepages")
     assert item.status == (STATUS_OK if status == STATUS_OK else STATUS_INFO)
@@ -2064,6 +2067,9 @@ def test_bluevm_provisioning_gate_hugepages_sources(tmp_path, monkeypatch):
     assert "blueVM counts 2 MiB pages here." in item.detail
     assert pages.calls == [([2048], 0, 1)]
     assert hugepage_status(conn) == HugepageStatus(2048, 7, "freepages")
+    # bluevm-host reserves whole GiB: never less than the VM needs
+    more = _mini_guest(conn, hugepages=True, memory_kib=24 * 1024 * 1024 + 2048)
+    assert "alloc --gib 25'" in _item(readiness_items(conn, more, []), "start-hugepages").detail
 
     # Every NUMA cell of getInfo() counts: 100 + 101 free pages in two cells
     info = list(conn.getInfo())
