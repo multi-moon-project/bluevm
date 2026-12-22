@@ -20,6 +20,7 @@ skipped and logged, never passed on (section 10).
 docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.1, has the design.
 """
 
+import fnmatch
 import os
 import re
 import shlex
@@ -69,6 +70,9 @@ BOOT_FILE_PROGRAMS = frozenset(["dracut", "grubby", "kernel-install"])
 PACKAGE_COMMANDS = frozenset(["dnf", "dnf5", "dnf-3", "rpm", "yum"])
 PACKAGE_DAEMONS = frozenset(["packagekitd", "dnf5daemon-serv", "dnf5daemon-server"])
 
+# The keys of the kernel arguments that bluevm-host changes with grubby
+IOMMU_KEYS = frozenset(["amd_iommu", "intel_iommu", "iommu"])
+
 # The domain that runs the qemu hook, and the label of the hook file
 VIRTQEMUD_TYPE = "virtqemud_t"
 VIRTQEMUD_CONTEXT = "system_u:system_r:virtqemud_t:s0"
@@ -98,6 +102,8 @@ _LOCKDOWN_RE = re.compile(r"\[([a-z]+)\]")
 _PLAIN_GRUB_ARGS_RE = re.compile(r"""GRUB_CMDLINE_LINUX=(?:"([^"\\$`&]*)"|'([^'"\\$`&]*)')[ \t]*""")
 # The name of the variable, but not a reference to its value
 _GRUB_ARGS_NAME_RE = re.compile(r"(?<![\w${])GRUB_CMDLINE_LINUX(?!\w)")
+# Where a shell splits a value; it does not look at the quotes inside
+_SHELL_WORD_RE = re.compile(r"[^ \t\n]+")
 
 _GRUB_DEFAULTS = "/etc/default/grub"
 _ETC_CMDLINE = "/etc/kernel/cmdline"
@@ -233,13 +239,8 @@ def iommu_state(hostfs):
 #######################
 
 
-def parse_cmdline(text):
-    """
-    The arguments of a kernel command line, split like the kernel does:
-    double quotes keep spaces together, and the quotes around a value or
-    around a whole argument are not part of it. 'a="b c" d' gives
-    ["a=b c", "d"].
-    """
+def _split_cmdline(text):
+    """The arguments of a kernel command line as they are written, quotes included"""
     args = []
     arg = None
     quoted = False
@@ -254,7 +255,17 @@ def parse_cmdline(text):
         arg = (arg or "") + char
     if arg is not None:
         args.append(arg)
-    return [_unquoted(arg) for arg in args]
+    return args
+
+
+def parse_cmdline(text):
+    """
+    The arguments of a kernel command line, split like the kernel does:
+    double quotes keep spaces together, and the quotes around a value or
+    around a whole argument are not part of it. 'a="b c" d' gives
+    ["a=b c", "d"].
+    """
+    return [_unquoted(arg) for arg in _split_cmdline(text)]
 
 
 def _unquoted(arg):
@@ -290,7 +301,9 @@ def _shell_variables(hostfs, hostpath):
     try:
         words = shlex.split(text.replace("\\\n", ""), comments=True)
     except ValueError as e:
-        log.warning("Could not parse %s: %s", hostpath, e)
+        # No warning: a check reads the file several times, and check
+        # "boot-backend" and the refusals of the commands name the repair
+        log.info("Could not parse %s: %s", hostpath, e)
         return None
     variables = {}
     for word in words:
@@ -333,9 +346,8 @@ def mkconfig_cmdline(hostfs):
 
 class FileProblem:
     """
-    Why grubby would damage a file in /etc that an update of all boot
-    entries changes too: a stable code, and translated sentences that say
-    what is wrong and how to repair it.
+    Why grubby must not change a file as it is: a stable code, and
+    translated sentences that say what is wrong and how to repair it.
     """
 
     __slots__ = ("code", "message", "advice")
@@ -349,11 +361,18 @@ class FileProblem:
         return "<FileProblem %s>" % self.code
 
 
-def _is_link(hostfs, hostpath):
+def link_problem(hostfs, code, hostpath):
+    """The FileProblem of a symbolic link at ``hostpath``, or None"""
     try:
-        return stat.S_ISLNK(hostfs.lstat(hostpath).st_mode)
+        if not stat.S_ISLNK(hostfs.lstat(hostpath).st_mode):
+            return None
     except OSError:
-        return False
+        return None
+    message = _("%(path)s is a symbolic link, and bluevm-host changes only regular files.") % {
+        "path": printable(hostpath)
+    }
+    advice = _("Replace the link %(path)s with a copy of the file.") % {"path": printable(hostpath)}
+    return FileProblem(code, message, advice)
 
 
 def _raw_lines(hostfs, hostpath):
@@ -381,60 +400,133 @@ def _plain_grub_args(lines):
     return None if match is None else (match.group(1) or match.group(2) or "")
 
 
-def cmdline_problems(hostfs):
+def _may_expand(word, names):
     """
-    The FileProblems of /etc/default/grub and /etc/kernel/cmdline. grubby
-    exits 0 when it breaks one of them, and it keeps no copy. A
-    GRUB_CMDLINE_LINUX without an argument has none: grubby leaves it alone.
+    True when a shell in the directory that has ``names`` may replace
+    ``word`` by the names that match it. Only the first part of a path is
+    compared, and "[" counts as "*", so this can be too careful.
     """
-    problems = []
+    if not set(word) & set("*?["):
+        return False
+    first, bracket, _rest = word.lstrip("/").partition("/")[0].partition("[")
+    pattern = first + "*" if bracket else first
+    return any(fnmatch.fnmatchcase(name, pattern) for name in names)
+
+
+def _damaged_args(hostfs, text, lost):
+    """The arguments in ``text`` that damaged_args_problem() is about"""
+    names = [".", "..", *hostfs.listdir("/")]
+    damaged = []
+    for arg in _split_cmdline(text):
+        words = _SHELL_WORD_RE.findall(arg)
+        if (
+            set(arg) & set(lost)
+            or " ".join(words) != arg
+            or any(_may_expand(word, names) for word in words)
+            or any(word.partition("=")[0] in IOMMU_KEYS for word in words[1:])
+        ):
+            damaged.append(arg)
+    return damaged
+
+
+def damaged_args_problem(hostfs, code, hostpath, lines, lost=""):
+    """
+    The FileProblem of the arguments that grubby changes whatever it has to
+    do, or None: those with a character of ``lost``, and those with a word
+    that its shell, which runs in /, takes for a pattern. It does not look
+    at quotes: it puts one space between the words of a value, and takes
+    each of them for an argument. ``lines``: {the name of a place in
+    ``hostpath``: its arguments as they are written there}.
+    """
+    parts = []
+    for place, text in lines.items():
+        damaged = _damaged_args(hostfs, text, lost)
+        if damaged:
+            parts.append("%s: %s" % (printable(place), printable(" ".join(damaged))))
+    if not parts:
+        return None
+    message = _(
+        "grubby would damage these kernel parameters, because it reads them like a shell: "
+        "%(parameters)s"
+    ) % {"parameters": "; ".join(parts)}
+    advice = _(
+        "Take them out of %(path)s, or change the kernel parameters there with an editor."
+    ) % {"path": hostpath}
+    return FileProblem(code, message, advice)
+
+
+def write_cmdline_advice():
+    """How to write an /etc/kernel/cmdline that the next kernel starts with"""
+    return _(
+        "Write one line into %(path)s with the parameters of the running system: those in "
+        "/proc/cmdline without BOOT_IMAGE= and initrd=."
+    ) % {"path": _ETC_CMDLINE}
+
+
+def _unreadable_problem():
+    message = _(
+        "A shell cannot read %(path)s, for example because a quotation mark is missing."
+    ) % {"path": _GRUB_DEFAULTS}
+    return FileProblem(
+        "grub-default-format", message, _("Repair %(path)s.") % {"path": _GRUB_DEFAULTS}
+    )
+
+
+def _defaults_problem(hostfs):
+    """The FileProblem of /etc/default/grub, or None"""
+    code = "grub-default-format"
     args = grub_cmdline(hostfs)
     if args is None and hostfs.exists(_GRUB_DEFAULTS):
-        message = _(
-            "A shell cannot read %(path)s, for example because a quotation mark is missing."
-        ) % {"path": _GRUB_DEFAULTS}
-        advice = _("Repair %(path)s.") % {"path": _GRUB_DEFAULTS}
-        problems.append(FileProblem("grub-default-format", message, advice))
-    elif args and _is_link(hostfs, _GRUB_DEFAULTS):
-        problems.append(_link_problem("grub-default-format", _GRUB_DEFAULTS))
-    elif args and parse_cmdline(_plain_grub_args(_raw_lines(hostfs, _GRUB_DEFAULTS))) != args:
-        message = _(
-            "GRUB_CMDLINE_LINUX in %(path)s is not one plain line with a quoted value, and "
-            "grubby would damage it."
-        ) % {"path": _GRUB_DEFAULTS}
-        advice = _(
-            'Write it in %(path)s as one line, GRUB_CMDLINE_LINUX="...", without the characters '
-            '" \\ $ ` and & between the quotes, and name the variable in no other line.'
-        ) % {"path": _GRUB_DEFAULTS}
-        problems.append(FileProblem("grub-default-format", message, advice))
+        return _unreadable_problem()
+    link = link_problem(hostfs, code, _GRUB_DEFAULTS)
+    if link or not args:
+        # grubby leaves an empty value alone, however it is written
+        return link
+    plain = _plain_grub_args(_raw_lines(hostfs, _GRUB_DEFAULTS))
+    if parse_cmdline(plain) == args:
+        return damaged_args_problem(hostfs, code, _GRUB_DEFAULTS, {"GRUB_CMDLINE_LINUX": plain})
+    message = _(
+        "GRUB_CMDLINE_LINUX in %(path)s is not one plain line with a quoted value, and "
+        "grubby would damage it."
+    ) % {"path": _GRUB_DEFAULTS}
+    advice = _(
+        'Write it in %(path)s as one line, GRUB_CMDLINE_LINUX="...", without the characters '
+        '" \\ $ ` and & between the quotes, and name the variable in no other line.'
+    ) % {"path": _GRUB_DEFAULTS}
+    return FileProblem(code, message, advice)
+
+
+def _etc_cmdline_problem(hostfs):
+    """The FileProblem of /etc/kernel/cmdline, or None"""
+    code = "kernel-cmdline-format"
     args = etc_cmdline(hostfs)
-    if _is_link(hostfs, _ETC_CMDLINE):
-        problems.append(_link_problem("kernel-cmdline-format", _ETC_CMDLINE))
-    elif args is not None and not any(arg.startswith("root=") for arg in args):
+    link = link_problem(hostfs, code, _ETC_CMDLINE)
+    if link or args is None:
+        return link
+    if not any(arg.startswith("root=") for arg in args):
         message = _(
             "%(path)s has no root= parameter. The next installed kernel takes its parameters "
             "from this file and would not start."
         ) % {"path": _ETC_CMDLINE}
-        advice = _(
-            "Write one line into %(path)s with the parameters of the running system: those in "
-            "/proc/cmdline without BOOT_IMAGE= and initrd=."
-        ) % {"path": _ETC_CMDLINE}
-        problems.append(FileProblem("kernel-cmdline-format", message, advice))
-    elif any(line.strip() for line in _raw_lines(hostfs, _ETC_CMDLINE)[1:]):
+        return FileProblem(code, message, write_cmdline_advice())
+    line, *others = _raw_lines(hostfs, _ETC_CMDLINE) or [""]
+    if any(other.strip() for other in others):
         message = _(
             "%(path)s has more than one line, and grubby would keep only the first one."
         ) % {"path": _ETC_CMDLINE}
         advice = _("Write all parameters of %(path)s into its first line.") % {"path": _ETC_CMDLINE}
-        problems.append(FileProblem("kernel-cmdline-format", message, advice))
-    return problems
+        return FileProblem(code, message, advice)
+    # The read of the shell drops a backslash
+    return damaged_args_problem(hostfs, code, _ETC_CMDLINE, {_ETC_CMDLINE: line}, lost="\\")
 
 
-def _link_problem(code, hostpath):
-    message = _("%(path)s is a symbolic link, and bluevm-host changes only regular files.") % {
-        "path": hostpath
-    }
-    advice = _("Replace the link %(path)s with a copy of the file.") % {"path": hostpath}
-    return FileProblem(code, message, advice)
+def cmdline_problems(hostfs):
+    """
+    The FileProblems of /etc/default/grub and /etc/kernel/cmdline. grubby
+    exits 0 when it breaks one of them, and it keeps no copy.
+    """
+    found = (_defaults_problem(hostfs), _etc_cmdline_problem(hostfs))
+    return [problem for problem in found if problem is not None]
 
 
 ######################
@@ -579,6 +671,17 @@ class BootSnapshot:
 
     def __repr__(self):
         return "<BootSnapshot %s default=%s>" % (self.backend, self.default_index)
+
+
+def unreadable_defaults(boot):
+    """
+    The FileProblem of an /etc/default/grub that a shell cannot read when it
+    is the only reason of the BootSnapshot ``boot``, else None: a repair is
+    all that is missing then
+    """
+    if boot.reasons != [REASON_NO_BLS] or boot.grub_cmdline_linux is not None:
+        return None
+    return _unreadable_problem()
 
 
 def parse_grubby_info(text):
@@ -858,7 +961,8 @@ def boot_snapshot(env):
         entries, default_index, default_error, default_advice = _read_entries(
             env, grubby, grub_variables
         )
-        if entries == []:
+        if entries == [] and not codes:
+            # Another boot setup needs none, so /boot may well be mounted
             codes.add(REASON_NO_ENTRIES)
         if _uses_kernelopts(hostfs, entries, notes):
             codes.add(REASON_KERNELOPTS)

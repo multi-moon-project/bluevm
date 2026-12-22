@@ -2096,6 +2096,15 @@ def blocking_refusals(entries, change_ids, overlapping_only):
     return refusals
 
 
+def _unreadable_refusal(error):
+    """For records that nobody can trust: ``error`` is what the store raised"""
+    advice = _(
+        "Check %(path)s: it and the directories above it have to belong to root, and nobody "
+        "else may write to them."
+    ) % {"path": printable(error.hostpath)}
+    return Refusal("records-unreadable", str(error), advice)
+
+
 def plan_refusals(env, store, operation, plan):
     """
     The refusals of the open and invalid records for the preview of
@@ -2104,6 +2113,8 @@ def plan_refusals(env, store, operation, plan):
     """
     try:
         entries = store.records() if env.privileged else store.journal()
+    except HostWriteError as e:
+        return [_unreadable_refusal(e)]
     except JournalUnreadable as e:
         log.info("No open transaction can be seen: %s", e)
         return []

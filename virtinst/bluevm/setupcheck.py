@@ -137,8 +137,12 @@ def check_boot_backend(env, _conn):
         lines = [_("bluevm-host cannot change kernel parameters or the initramfs on this host:")]
         lines += ["%s: %s" % (code, _backend_reason_text(code)) for code in boot.reasons]
         advice = _("Use the tool of the distribution for kernel parameters and the initramfs.")
+        unreadable = hostinspect.unreadable_defaults(boot)
         if boot.reasons == [hostinspect.REASON_NO_ENTRIES]:
             advice = _mount_boot_advice()
+        elif unreadable:
+            lines.append(unreadable.message)
+            advice = unreadable.advice
         detail = "\n".join(lines + boot.notes)
         return [CheckResult(CHECK_BOOT_BACKEND, STATUS_WARNING, title, detail, advice)]
     detail = "\n".join([_("GRUB with BLS entries managed by grubby.")] + boot.notes)
@@ -205,8 +209,8 @@ class _Parameters:
     the files that grubby changes together with the boot entries. booted,
     files: the arguments of these two parts.
     reasons: why bluevm-host cannot change them (BootSnapshot.reasons).
-    problems: the hostinspect.FileProblems, for which grubby must not run;
-    none with a reason.
+    problems: bootargs.boot_problems(), for which grubby must not run. Then
+    there are no reasons: a repair takes the only one away too.
     entries: the arguments of each boot entry, none when they are not known,
     as without root. default_entry: those of the default one, or None.
     known: every list of arguments that this run can read.
@@ -226,7 +230,7 @@ class _Parameters:
     def __init__(self, places, boot, problems):
         self.places = places
         self.booted, *self.files = places.values()
-        self.reasons = boot.reasons
+        self.reasons = [] if problems else boot.reasons
         self.problems = problems
         # With a reason these may not be the entries that the host boots
         entries = [] if boot.reasons else boot.entries or []
@@ -481,30 +485,38 @@ def check_iommu_params(env, _conn):
         _GRUB_ARGS: hostinspect.grub_cmdline(env.hostfs) or None,
     }
     places = {place: args for place, args in places.items() if args is not None}
-    boot = advice = action = None
+    boot = advice = action = lost = None
     if state.group_count:
         status = STATUS_OK
         if state.vendor == "amd":
             detail = _("The IOMMU is on. No kernel parameter is needed.")
         else:
             detail = _("The IOMMU is on. The kernel parameters need no change.")
+        lost = bootargs.lost_at_restart(env)
+        if lost:
+            status = STATUS_WARNING
+            detail, advice = lost
         detail = "\n".join(line for line in (detail, _domain_type_text(state)) if line)
     elif state.vendor in ("amd", "intel"):
         rules = _amd_iommu_off if state.vendor == "amd" else _intel_iommu_off
         boot = hostinspect.boot_snapshot(env)
-        problems = [] if boot.reasons else hostinspect.cmdline_problems(env.hostfs)
-        params = _Parameters(places, boot, problems)
+        params = _Parameters(places, boot, bootargs.boot_problems(env, boot))
         status, detail, advice, action = rules(state, params)
-        refusals = bootargs.setup_refusals(env) if action else []
+        refusals = bootargs.setup_refusals(env)
+        if not action and not bootargs.general_refusals(env):
+            # The rules have a text of their own for the others
+            refusals = [each for each in refusals if each.code == bootargs.RESCUE_DEFAULT]
         if refusals:
-            detail = "\n".join([detail] + [refusal.message for refusal in refusals])
+            messages = [refusal.message for refusal in refusals]
+            lines = [line for line in detail.split("\n") if line not in messages]
+            detail = "\n".join(lines + messages)
             advice = " ".join(refusal.advice for refusal in refusals)
             action = None
     else:
         status = STATUS_ERROR
         detail = _("The IOMMU is off, and this CPU is neither from AMD nor from Intel.")
     added = _present(_IOMMU_ADDED.get(state.vendor, ()), places.values())
-    if added and _GRUB_ARGS not in places:
+    if added and _GRUB_ARGS not in places and not lost:
         boot = boot or hostinspect.boot_snapshot(env)
         if not boot.reasons:
             kept = hostinspect.mkconfig_cmdline(env.hostfs)

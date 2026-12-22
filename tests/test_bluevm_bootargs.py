@@ -52,6 +52,11 @@ RESCUE_TITLE = "Fedora Linux (0-rescue-%s) 45 (Workstation Edition)" % fakes.MAC
 SETUP = ("setup-iommu", "--yes")
 OTHER_CHANGE = ("test-other", "--yes")
 SHOW_ENTRIES = " 'sudo grubby --info=ALL' shows the boot entries."
+# What a plan says to a normal user
+NEEDS_ROOT = (
+    "Needs root to check: unified kernel images in /boot/efi/EFI/Linux.\n"
+    "Needs root to check: the boot entries in /boot/loader/entries.\n"
+)
 
 
 #########################
@@ -231,7 +236,11 @@ def _by_hand(env, commands):
             continue
         assert words[0] == "sudo", command
         del words[0]
-        if words[0] == "grubby":
+        if words[1].startswith("--set-default=/boot/vmlinuz-"):
+            assert len(words) == 2, command
+            assert words[0] == "grubby", command
+            fakes.SysfsBuilder(env.root).default_entry(words[1].partition("vmlinuz-")[2])
+        elif words[0] == "grubby":
             _grubby(env, *words[1:])
         elif words[0] == "rm":
             assert words[1] == "-f", command
@@ -258,8 +267,8 @@ def _restart(env, builder):
     entries = grubby.entries()
     booted = entries[grubby.default_index(entries)]["options"]
     builder.cmdline(booted)
-    vendor = hostinspect.cpu_vendor(env.hostfs)
-    if checks._turned_on(vendor, booted.split()):
+    builder.remove("/sys/kernel/iommu_groups")
+    if checks._turned_on(hostinspect.cpu_vendor(env.hostfs), booted.split()):
         builder.iommu_group(0, [])
 
 
@@ -366,7 +375,16 @@ PLANNER = {
         {"firmware_table_present": False},
         "firmware-iommu-off",
     ),
-    "amd-active": ("amd", ("", None, "iommu=off"), {"group_count": 9}, ACTIVE["amd"]),
+    "amd-active": ("amd", ("", None, "a"), {"group_count": 9}, ACTIVE["amd"]),
+    "amd-lost": (
+        "amd",
+        ("", None, "iommu=off"),
+        {"group_count": 9},
+        [
+            checks.LOST % "/proc/cmdline: none; GRUB_CMDLINE_LINUX: iommu=off",
+            checks.RESTART_AND_SETUP,
+        ],
+    ),
     "amd-inactive": ("amd", ("iommu=pt", "", "amd_iommu=fullflush"), {}, "iommu-inactive"),
     "amd-restart": ("amd", ("iommu=off", "", ""), {}, [AMD_RESTART % "iommu=off"]),
     "amd-restart-both": (
@@ -413,7 +431,32 @@ PLANNER = {
         {"firmware_table_present": False},
         "firmware-iommu-off",
     ),
+    # Whatever it was that turned it on, a restart does not change it
     "intel-active": ("intel", (OFF, None, OFF), {"group_count": 1}, ACTIVE["intel"]),
+    "intel-lost": (
+        "intel",
+        (ON, "iommu=off " + ON, ""),
+        {"group_count": 1},
+        [
+            checks.LOST
+            % "/proc/cmdline: intel_iommu=on; /etc/kernel/cmdline: iommu=off intel_iommu=on",
+            checks.RESTART_AND_SETUP,
+        ],
+    ),
+    # Without a file as a place nothing says so, and grub2-mkconfig writes
+    # what GRUB_CMDLINE_LINUX_DEFAULT has into the boot entries
+    "intel-active-no-files": (
+        "intel",
+        (ON, None, None),
+        {"group_count": 1, "mkconfig": [ON]},
+        ACTIVE["intel"],
+    ),
+    "intel-active-mkconfig": (
+        "intel",
+        (ON, None, "a"),
+        {"group_count": 1, "mkconfig": ["a", ON]},
+        ACTIVE["intel"],
+    ),
     "intel-inactive": ("intel", ("intel_iommu=on,sm_on", None, OFF), {}, "iommu-inactive"),
     "intel-restart": ("intel", ("", ON, "intel_iommu=sm_on,on"), {}, [INTEL_RESTART]),
     "intel-restart-igfx-off": ("intel", (IGFX_OFF, None, ON_IGFX_OFF), {}, [INTEL_RESTART]),
@@ -587,21 +630,32 @@ def test_bluevm_bootargs_iommu_pt_refused():
         assert bootargs.plan_setup_iommu(snapshot).refusals == []
     # An older entry has a value of its own, which the undo could not give back
     entries = ["quiet", "iommu=soft"]
-    snapshot = _snapshot("intel", "quiet", None, "quiet", entries=entries)
+    snapshot = _snapshot("intel", "quiet", "quiet", "quiet", entries=entries)
     assert not bootargs.plan_setup_iommu(snapshot).refusals
     refusal = _only(bootargs.plan_setup_iommu(snapshot, iommu_pt=True).refusals)
     assert (refusal.code, refusal.advice) == ("entry-value", without + SHOW_ENTRIES)
     assert refusal.message.endswith("could not give back: e1: iommu=soft")
     # A restart does not bring it to a default entry that does not have it
-    snapshot = _snapshot("amd", "", PT, PT, entries=["quiet", PT], group_count=9)
-    refusal = _only(bootargs.plan_setup_iommu(snapshot, iommu_pt=True).refusals)
-    assert refusal.code == "entries-differ"
-    assert refusal.message == "The kernel parameters are not the same everywhere: e0: none"
-    assert refusal.advice == (
-        "Run 'sudo grubby --update-kernel=ALL --args=\"iommu=pt\"', then restart the computer."
-        + SHOW_ENTRIES
-    )
-    assert not bootargs.plan_setup_iommu(snapshot).refusals
+    for args, shown in (("quiet", "none"), ("iommu=soft", "iommu=soft")):
+        snapshot = _snapshot("amd", "", PT, PT, entries=[args, PT], group_count=9)
+        refusal = _only(bootargs.plan_setup_iommu(snapshot, iommu_pt=True).refusals)
+        assert refusal.code == "entries-differ"
+        assert refusal.message == "The kernel parameters are not the same everywhere: e0: " + shown
+        assert refusal.advice == (
+            "Run 'sudo grubby --update-kernel=ALL --args=\"iommu=pt\"', then restart the "
+            "computer." + SHOW_ENTRIES
+        )
+        assert not bootargs.plan_setup_iommu(snapshot).refusals
+    # Only this boot has it. After a restart the option works when the files
+    # agree and have nothing in its way.
+    for etc, grub, advice in (
+        ("", "a", "Restart the computer." + _then_setup("--iommu-pt")),
+        ("iommu=off", "a", without),
+        ("iommu=soft", "iommu=soft", without),
+    ):
+        snapshot = _snapshot("amd", PT, etc, grub, group_count=9)
+        refusal = _only(bootargs.plan_setup_iommu(snapshot, iommu_pt=True).refusals)
+        assert (refusal.code, refusal.advice) == ("existing-value", advice), etc
 
 
 ############################
@@ -622,6 +676,7 @@ REFUSED = {
     "amd-two-values": "duplicate-args",
     "intel-only-etc": "existing-value",
     "intel-not-in-etc": "existing-value",
+    "intel-bare-key": "existing-value",
     "intel-other-value": "existing-value",
     "intel-whole-word": "existing-value",
     "intel-off-booted": "existing-value",
@@ -651,17 +706,23 @@ def _rule_host(hosts, vendor, places, finding):
         builder,
         vendor,
         table=finding not in ("firmware", "other"),
-        groups=finding == "active",
+        groups=finding in ("active", "lost"),
         **dict(zip(("booted", "etc", "grub"), places)),
     )
     return env, _as_user(env), builder
 
 
+def _mkconfig_note(args):
+    """What a plan says when a later grub2-mkconfig drops ``args``"""
+    command = 'sudo grubby --update-kernel=ALL --args="%s"' % args
+    return "%s Then run '%s'." % (checks.MKCONFIG % args, command)
+
+
 def _agreed(env):
     """
-    The (code of the refusal or None, advice, changes) of the plan for
-    ``env``, after a comparison with what check "iommu-params" says there:
-    the same command, reason and advice
+    The (code of the refusal or None, advice of the check, changes) of the
+    plan for ``env``, after a comparison with what check "iommu-params" says
+    there: the same command, reason and advice
     """
     result = checks._one(env, "iommu-params")
     code, out, _err = fakes.assert_read_only(env, ["setup-iommu", "--dry-run", "--json"])
@@ -669,6 +730,11 @@ def _agreed(env):
     lines = result.detail.split("\n")
     refused = code == hostcli.EXIT_REFUSED
     assert refused == bool(plan["refusals"])
+    boot = hostinspect.boot_snapshot(env)
+    problems = [problem.code for problem in bootargs.boot_problems(env, boot)]
+    # Every plan says what the run could not see
+    assert set(boot.notes) <= set(plan["notes"])
+    assert plan["complete_view"] == (boot.complete and "entries-unreadable" not in problems)
     # The check never offers what the command would refuse
     assert (result.action == "setup-iommu") == (bool(plan["changes"]) and not refused)
     if not refused:
@@ -680,21 +746,34 @@ def _agreed(env):
             added = plan["changes"][0]["params"]["add"]
             assert bool(notes) == bool(added and not hostinspect.grub_cmdline(env.hostfs))
         else:
-            assert notes == [line + " Then run setup-iommu again." for line in dropped]
+            # The plan also says how to repair that
+            wanted = [_mkconfig_note(line.split(" without ")[1][:-1]) for line in dropped]
+            assert notes == wanted
             assert plan["notes"][0] == lines[0]
-            assert result.status == (checks.WARNING if "Restart" in lines[0] else checks.OK)
-        return None, None, plan["changes"]
+            warned = lines[0].startswith("Restart to apply") or "may turn it off" in lines[0]
+            assert result.status == (checks.WARNING if warned else checks.OK)
+            if "may turn it off" in lines[0]:
+                assert plan["notes"][1] == result.advice
+        return None, result.advice, plan["changes"]
     [refusal] = plan["refusals"]
-    if plan["changes"]:
+    if refusal["code"] in problems:
+        # The check leads back to itself, not to the command
+        assert (lines[-1], result.status) == (refusal["message"], checks.ERROR)
+        assert result.advice == refusal["advice"].replace("setup-iommu'.", "check' again.")
+    elif plan["changes"]:
         # Not the places that every user can read, but something else is in the way
         assert result.status == checks.ERROR
         assert (lines[1:], result.advice) == ([refusal["message"]], refusal["advice"])
+    elif refusal["code"] == "rescue-default":
+        # The files are right, but a restart does not help
+        assert (lines[0], result.status) == (checks.ENTRY_DIFFERS, checks.ERROR)
+        assert (lines[-1], result.advice) == (refusal["message"], refusal["advice"])
     elif refusal["code"] in ARGUMENT_CODES:
         # Only root can look at the boot entries, and is told how
         assert refusal["advice"].removesuffix(SHOW_ENTRIES) == result.advice
     elif refusal["code"] != "cpu-unsupported":
         assert (refusal["message"], refusal["advice"]) == (lines[0], result.advice)
-    return refusal["code"], refusal["advice"], plan["changes"]
+    return refusal["code"], result.advice, plan["changes"]
 
 
 def _solve(env, builder, advice):
@@ -740,6 +819,9 @@ def test_bluevm_bootargs_agrees_with_check(hosts, name):
         assert (params["remove"], params["add"]) == (remove.split(), add.split())
     if finding == "refused":
         _solve(root, builder, advice)
+    elif finding == "lost":
+        # The boot entries have the arguments of this boot, so no restart helps
+        _solve(root, builder, found[1])
     elif stale:
         checks._boot_entries(builder, places[0], places[0])
         _solve(root, builder, stale[1])
@@ -764,6 +846,12 @@ def test_bluevm_bootargs_agrees_with_check_as_root(hosts, name):
     _solve(root, builder, advice)
 
 
+def _left_alone(args, change):
+    """Those of ``args`` with another key than the (remove, add) of ``change``"""
+    keys = {arg.partition("=")[0] for arg in (*change[0], *change[1])}
+    return {arg for arg in args if arg.partition("=")[0] not in keys}
+
+
 @pytest.mark.parametrize("vendor", ["amd", "intel"])
 def test_bluevm_bootargs_agrees_everywhere(monkeypatch, vendor):
     check = checks._iommu_in_memory(monkeypatch, vendor)
@@ -784,7 +872,11 @@ def test_bluevm_bootargs_agrees_everywhere(monkeypatch, vendor):
             if wanted is None:
                 assert plan.refusals or not plan.changes, (places, entries)
             else:
-                assert not plan.refusals, (places, entries)
+                # grubby makes a missing file from the last entry
+                seeds = [_left_alone(args, wanted) for args in entries or [[]]]
+                other = places[1] is None and seeds[0] != seeds[-1]
+                codes = [refusal.code for refusal in plan.refusals]
+                assert codes == ["kernel-cmdline-missing"] * other, (places, entries)
                 change = _only(plan.changes)
                 params = change.params
                 assert params["add"] == wanted[1], (places, entries)
@@ -898,7 +990,7 @@ def test_bluevm_bootargs_entries(name):
     assert "sudo grubby --update-kernel=ALL" in refusal.advice
     assert refusal.advice.endswith(SHOW_ENTRIES)
     # Twice, or another value, but of a key that the change leaves alone
-    entries = [places[0], places[0] + " console=a console=b iommu=pt iommu=soft"]
+    entries = [places[0], places[0] + " console=a console=b iommu=pt iommu=soft", places[0]]
     if "iommu=off" not in places[0]:
         plan = bootargs.plan_setup_iommu(_snapshot(vendor, *places, entries=entries))
         assert plan.digest() == user.digest()
@@ -983,8 +1075,10 @@ def test_bluevm_bootargs_tokens():
             group_count=rng.choice((0, 0, 0, 9)),
         )
         plan = bootargs.plan_setup_iommu(snapshot, iommu_pt)
-        advice = " ".join(refusal.advice or "" for refusal in plan.refusals)
-        assert "amd_iommu=on" not in advice + " ".join(plan.notes), (vendor, places, entries)
+        advice = [refusal.advice or "" for refusal in plan.refusals]
+        # This one shows what is there
+        advice += [note for note in plan.notes if not note.startswith(checks.LOST % "")]
+        assert "amd_iommu=on" not in " ".join(advice), (vendor, places, entries)
         assert plan.refusals or plan.notes
         decided.update(refusal.code for refusal in plan.refusals)
         # Every user gets this plan, and only the boot entries refuse a change
@@ -1019,7 +1113,102 @@ def test_bluevm_bootargs_tokens():
         "firmware-iommu-off",
         "iommu-inactive",
         "grub-default-empty",
+        "kernel-cmdline-missing",
     }
+
+
+def _kernel_turns_on(vendor, args):
+    """What the kernel makes of ``args``: it reads every intel_iommu=, and the last word counts"""
+    if vendor == "amd":
+        return not {"amd_iommu=off", "iommu=off"} & set(args)
+    values = [arg.partition("=")[2] for arg in args if arg.startswith("intel_iommu=")]
+    states = [word for word in ",".join(values).split(",") if word in ("on", "off")]
+    return states[-1:] == ["on"] and "iommu=off" not in args
+
+
+def _follow_in_memory(vendor, host, iommu_pt):
+    """
+    Do what the plan for ``host`` says and restart from its default boot
+    entry. places and entries hold lists of arguments, default is the number
+    of that entry, and with rescue the last one is the rescue entry. Returns
+    iommu_pt for the next plan, or None when nothing is left to do.
+    """
+    booted, etc, grub = (args if args is None else " ".join(args) for args in host["places"])
+    snapshot = _snapshot(
+        vendor,
+        booted,
+        etc,
+        grub,
+        entries=[" ".join(args) for args in host["entries"]],
+        default_index=host["default"],
+        group_count=int(_kernel_turns_on(vendor, host["places"][0])),
+    )
+    if host["rescue"]:
+        snapshot.entries[-1].kernel = RESCUE_KERNEL
+    if etc is None:
+        seed = bootargs._seed_problem(snapshot.entries, host["default"], hostinspect.IOMMU_KEYS)
+        snapshot.problems = [seed] if seed else []
+    plan = bootargs.plan_setup_iommu(snapshot, iommu_pt)
+    advice = _only(plan.refusals).advice if plan.refusals else " ".join(plan.notes)
+    if "without --iommu-pt" in advice:
+        return False
+    booted, etc, grub = host["places"]
+    if "Write one line into /etc/kernel/cmdline" in advice:
+        host["places"] = (booted, booted, grub)
+        return iommu_pt
+    if "--set-default=/boot/vmlinuz-0'" in advice:
+        host["default"] = 0
+        return iommu_pt
+    command = re.search(r"Run 'sudo grubby --update-kernel=ALL ([^']*)'", advice)
+    kept = None
+    if plan.steps and not plan.refusals:
+        remove, add = plan.steps[0].given_back, plan.steps[0].add
+        kept = host["entries"][-1] if host["rescue"] else None
+    elif command:
+        options = dict(word.split("=", 1) for word in shlex.split(command.group(1)))
+        remove, add = (options.get(name, "").split() for name in ("--remove-args", "--args"))
+    elif "Restart " in advice:
+        host["places"] = (host["entries"][host["default"]], etc, grub)
+        return iommu_pt
+    else:
+        return None
+    etc = checks._grubby(host["entries"][-1] if etc is None else etc, remove, add)
+    host["entries"] = [checks._grubby(args, remove, add) for args in host["entries"]]
+    if kept is not None:
+        host["entries"][-1] = kept
+    grub = checks._grubby_defaults(grub, remove, add)
+    host["places"] = (host["entries"][host["default"]], etc, grub)
+    return iommu_pt
+
+
+@pytest.mark.parametrize("vendor", ["amd", "intel"])
+def test_bluevm_bootargs_advice_ends(vendor):
+    # Whoever does what the plan says, and restarts, soon has an IOMMU that
+    # is still there after the next start, whatever the host had before
+    rng = random.Random(5)
+    for _number in range(2000):
+        same = _random_args(rng, vendor)
+
+        def args(same=same):
+            return (same if rng.random() < 0.6 else _random_args(rng, vendor)).split()
+
+        places = (args(), rng.choice((None, args(), args())), rng.choice(([], args(), args())))
+        host = {
+            "places": places,
+            "entries": [args(), args()],
+            "default": rng.choice((0, 0, 1)),
+            "rescue": rng.random() < 0.5,
+        }
+        before = dict(host)
+        iommu_pt = rng.random() < 0.3
+        for _round in range(8):
+            iommu_pt = _follow_in_memory(vendor, host, iommu_pt)
+            if iommu_pt is None:
+                break
+        else:
+            raise AssertionError("no end: %s" % before)
+        for found in (host["places"][0], host["entries"][host["default"]]):
+            assert _kernel_turns_on(vendor, found), before
 
 
 ############################
@@ -1165,24 +1354,36 @@ def test_bluevm_bootargs_grub_plain(hosts, name):
     _run(env, "rollback", txid, "--yes")
     assert _args(env) == before
     # Only quotes and blanks can differ, and only in this one line
-    lines = [_read(env, GRUB_DEFAULTS).split("\n"), GRUB_PLAIN[name].split("\n") + [""]]
-    for new, old in zip(*lines, strict=True):
+    after = _read(env, GRUB_DEFAULTS).split("\n")
+    wanted = GRUB_PLAIN[name].split("\n") + [""]
+    assert len(after) == len(wanted)
+    for new, old in zip(after, wanted):
         if not old.startswith("GRUB_CMDLINE_LINUX="):
             assert new == old
 
 
 def test_bluevm_bootargs_broken_defaults(hosts):
-    # Not a file for a shell. The rule about GRUB's own settings covers it.
+    # Not a file for a shell. Only that is in the way, and no tool of the
+    # distribution could work with it either.
     env, builder = hosts(cmdline="")
     _break_defaults(env)
-    assert _problems(env) == [("grub-default-format", *BROKEN_DEFAULTS)]
+    message, advice = BROKEN_DEFAULTS
+    _refused_format(env, ("grub-default-format", message, advice))
     for each in (env, _as_user(env)):
-        code, message, _advice = _refusal(each)
-        assert (code, "(no-bls)" in message) == ("backend", True)
-        assert checks._one(each, "iommu-params").action is None
-        # Every read of the file prints this
-        warnings = fakes.run_cli(each, SETUP)[2]
-        assert warnings.count("Could not parse /etc/default/grub") == 1
+        backend = checks._one(each, "boot-backend")
+        assert (backend.status, backend.advice) == (checks.WARNING, advice)
+        assert message in backend.detail.split("\n")
+        # The refusal says it, and nothing repeats it on stderr
+        assert "/etc/default/grub" not in fakes.run_cli(each, SETUP)[2]
+    # With another reason a repair would not be enough
+    builder.write("/run/ostree-booted", "")
+    for each in (env, _as_user(env)):
+        code, text, _advice = _refusal(each)
+        assert (code, "(ostree, no-bls)" in text) == ("backend", True)
+        backend = checks._one(each, "boot-backend")
+        assert message not in backend.detail
+        assert "the tool of the distribution" in backend.advice
+    builder.remove("/run/ostree-booted")
     # No file at all is not in the way
     builder.remove(GRUB_DEFAULTS)
     assert _problems(env) == []
@@ -1240,28 +1441,63 @@ def test_bluevm_bootargs_kernel_cmdline_plain(hosts):
         assert _args(env) == before
 
 
+def _make_link(env, path):
+    """Move a file and leave a symbolic link to it"""
+    builder = fakes.SysfsBuilder(env.root)
+    builder.write(path + ".moved", _read(env, path))
+    builder.symlink(path, path + ".moved")
+
+
+def _link_problem(path):
+    """(message, advice) about a symbolic link at ``path``"""
+    return (
+        path + " is a symbolic link, and bluevm-host changes only regular files.",
+        "Replace the link %s with a copy of the file." % path,
+    )
+
+
 def test_bluevm_bootargs_links(hosts):
     # grubby writes through one of the links and replaces the other one
     env, builder = hosts(cmdline="")
-    targets = ("/etc/defaults.grub", "/etc/cmdline.shared")
-    for path, target in zip((GRUB_DEFAULTS, CMDLINE), targets):
-        builder.write(target, _read(env, path))
-        builder.symlink(path, target)
-    codes = ("grub-default-format", "kernel-cmdline-format")
-    _refused_format(
-        env,
-        *(
-            (
-                code,
-                path + " is a symbolic link, and bluevm-host changes only regular files.",
-                "Replace the link %s with a copy of the file." % path,
-            )
-            for code, path in zip(codes, (GRUB_DEFAULTS, CMDLINE))
-        ),
-    )
-    # A link to a file without an argument that grubby could change
-    builder.write(targets[0], "GRUB_CMDLINE_LINUX=\n")
-    assert [problem[0] for problem in _problems(env)] == [codes[1]]
+    for path in (GRUB_DEFAULTS, CMDLINE):
+        _make_link(env, path)
+    wanted = [
+        ("grub-default-format", *_link_problem(GRUB_DEFAULTS)),
+        ("kernel-cmdline-format", *_link_problem(CMDLINE)),
+    ]
+    _refused_format(env, *wanted)
+    # Also a link to a file without an argument that grubby could change, and
+    # one to nothing
+    builder.write(GRUB_DEFAULTS + ".moved", "GRUB_CMDLINE_LINUX=\n")
+    builder.remove(CMDLINE + ".moved")
+    _refused_format(env, *wanted)
+
+
+@pytest.mark.parametrize("name", [KERNELS[0], RESCUE])
+def test_bluevm_bootargs_linked_entry(hosts, name):
+    # The change would end before its first grubby call every time
+    env, builder = hosts(OFF, cmdline=OFF)
+    path = _entry_path(name)
+    text = _read(env, path)
+    _make_link(env, path)
+    message, advice = _link_problem(path)
+    start = _files(env)
+    for options in ((), ("--iommu-pt",)):
+        assert _refusal(env, *options) == (
+            "entry-format",
+            message,
+            advice + _then_setup(*options),
+        )
+        digest = _plan(_as_user(env), *options)["digest"]
+        assert _plan(env, *options, wanted=hostcli.EXIT_REFUSED)["digest"] == digest
+    assert _agreed(env)[0] == "entry-format"
+    assert _agreed(_as_user(env))[0] is None
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert (_updates(env), _files(env)) == ([], start)
+    builder.remove(path)
+    builder.write(path, text)
+    assert _agreed(env)[0] is None
+    _setup(env)
 
 
 ##########################
@@ -1312,20 +1548,42 @@ def test_bluevm_bootargs_no_entries(hosts):
     assert (result.action, "(no-boot-entries)" in result.detail) == (None, True)
     assert result.advice == MOUNT_BOOT
     # A normal user sees no entry in any case, and is told so
+    needs_root = NEEDS_ROOT.splitlines()
     plan = _plan(user)
     assert plan["changes"]
     assert not plan["refusals"]
-    assert [note for note in plan["notes"] if ENTRIES in note and "root" in note]
+    assert plan["notes"][-2:] == needs_root
     assert checks._one(user, "iommu-params").action == "setup-iommu"
     # The files have the parameter, but no entry can bring it to a restart
     builder.grub_defaults(GRUB_CMDLINE_LINUX='"quiet %s"' % ON)
     result = refused()
     assert (result.action, result.detail) == (None, INTEL_RESTART)
     assert result.advice == "Restart the computer. If the IOMMU stays off: " + MOUNT_BOOT
-    assert _plan(user)["notes"][0] == INTEL_RESTART
+    plan = _plan(user)
+    assert (plan["notes"], plan["complete_view"]) == ([INTEL_RESTART] + needs_root, False)
     # With an IOMMU that is on, nothing is missing
     builder.iommu_group(0, [])
     assert _plan(env)["notes"][0] == ACTIVE["intel"][0]
+
+
+def test_bluevm_bootargs_no_entries_needed(hosts):
+    # Unified kernel images need no boot entry, so nothing says that /boot
+    # is not mounted
+    env, builder = hosts()
+    checks._uki(builder)
+    _unmount_boot(env)
+    code, message, advice = _refusal(env)
+    assert (code, "(uki)" in message) == ("backend", True)
+    assert advice == checks.BY_TOOL % ("Set " + ON)
+    assert _agreed(env)[0] == "backend"
+    backend = checks._one(env, "boot-backend")
+    assert "no-boot-entries" not in backend.detail
+    assert "the tool of the distribution" in backend.advice
+    # Only a restart is missing
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='"quiet %s"' % ON)
+    for each in (env, _as_user(env)):
+        assert _agreed(each)[0] is None
+        assert _plan(each)["notes"][0] == INTEL_RESTART
 
 
 class _Unmounting(fakes.FakeGrubby):
@@ -1358,7 +1616,7 @@ def test_bluevm_bootargs_entries_vanish(hosts, monkeypatch):
 
 
 def test_bluevm_bootargs_entries_unreadable(hosts):
-    env, _builder = hosts()
+    env, builder = hosts()
     grubby = fakes.FakeGrubby(env)
     grubby.script(fail=["info"])
     for options in ((), ("--iommu-pt",)):
@@ -1375,13 +1633,41 @@ def test_bluevm_bootargs_entries_unreadable(hosts):
     assert _agreed(_as_user(env))[0] is None
     # The default entry alone need not be known
     grubby.script(fail=["default-index"])
-    assert _plan(env)["changes"]
+    plan = _plan(env)
+    assert plan["changes"]
+    assert plan["complete_view"] is True
+    # A restart seems to be all that is missing. Whether it helps is in the
+    # entries that root could not read either.
+    grubby.script(fail=["info"])
+    builder.write(CMDLINE, "%s %s\n" % (BASE, ON))
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='"quiet %s"' % ON)
+    plan = _plan(env)
+    assert plan["notes"] == [INTEL_RESTART, message]
+    assert (plan["changes"], plan["complete_view"]) == ([], False)
+    assert message in _run(env, *SETUP)
+    result = checks._one(env, "iommu-params")
+    assert result.advice == (
+        "Restart the computer. If the IOMMU stays off: Find out why 'sudo grubby --info=ALL' "
+        "fails. Then run 'sudo bluevm-host check' again."
+    )
 
 
+MISREAD = (
+    "grubby would damage these boot entries, because it does not read their arguments right: %s"
+)
+ONE_LINE = (
+    "Compare 'sudo grubby --info=ALL' with the files in /boot/loader/entries. Each needs one line "
+    "that starts with 'options', a space and all arguments, root= among them."
+)
+
+
+# Without /etc/kernel/cmdline the arguments of the last entry, the rescue one,
+# count as well, but not when nobody knows them
+@pytest.mark.parametrize("name", [KERNELS[0], RESCUE])
 @pytest.mark.parametrize("form", ["tab", "two-lines", "no-root"])
-def test_bluevm_bootargs_entry_format(hosts, form):
+def test_bluevm_bootargs_entry_format(hosts, form, name):
     env, builder = hosts()
-    path = _entry_path(KERNELS[0])
+    path = _entry_path(name)
     text = _read(env, path)
     [options] = [line for line in text.split("\n") if line.startswith("options ")]
     builder.write(
@@ -1395,15 +1681,8 @@ def test_bluevm_bootargs_entry_format(hosts, form):
     before = _read(env, path)
     code, message, advice = _refusal(env)
     assert code == "entry-format"
-    assert message == (
-        "grubby would damage these boot entries, because it does not read their arguments right: "
-        + _entry_id(KERNELS[0])
-    )
-    assert advice == (
-        "Compare 'sudo grubby --info=ALL' with the files in /boot/loader/entries. Each needs one "
-        "line that starts with 'options', a space and all arguments, root= among them."
-        + _then_setup()
-    )
+    assert message == MISREAD % _entry_id(name)
+    assert advice == ONE_LINE + _then_setup()
     assert _agreed(env)[0] == code
     assert _agreed(_as_user(env))[0] is None
     _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
@@ -1416,19 +1695,223 @@ def test_bluevm_bootargs_entry_format(hosts, form):
         assert _read(env, path) != before
 
 
+def test_bluevm_bootargs_entry_id(hosts):
+    # The id is the name of a file in the directory of the entries
+    env, builder = hosts()
+    builder.write("/boot/loader/other.conf", "options root=a\n")
+    for name, wanted in ((_entry_id(KERNELS[0]), []), ("../other", ["../other"])):
+        entry = hostinspect.BootEntry(0, RESCUE_KERNEL, ["root=a"], None, "a", name)
+        problems = bootargs._entry_problems(env.hostfs, [entry])
+        assert [each.message for each in problems] == [MISREAD % text for text in wanted]
+
+
+# Arguments that grubby changes whatever it has to do: its shell takes a word
+# for a pattern of the names in / and puts one space between two words, sed
+# has its own use for two characters, and a word in a value counts as a key
+DAMAGED_ARGS = {
+    "backslash": "memmap=64K\\$0x7ddf0000",
+    "ampersand": "a=b&c",
+    "star": 'dyndbg="file * +p"',
+    "question-mark": 'a="b ?oot c"',
+    "bracket": 'a="b [a-e]oot c"',
+    "path": 'a="b /et*/kernel c"',
+    "blanks": 'a="b  c"',
+    "tab": 'a="b\tc"',
+    "iommu": 'dyndbg="module iommu +p"',
+}
+# The same characters where they do no harm
+HARMLESS_ARGS = (
+    'trace_event=kvm:* a=? b=[c] dyndbg="file drivers/usb/* +p" "c=d e" f=iommu isolcpus=1,2-3'
+)
+
+
+def _damaged_by_shell(places):
+    """The message about ``places``, {the name of a place: its arguments}"""
+    parts = ["%s: %s" % (place, hostrun.printable(args)) for place, args in places.items()]
+    return (
+        "grubby would damage these kernel parameters, because it reads them like a shell: "
+        + "; ".join(parts)
+    )
+
+
+def _take_out(path):
+    return "Take them out of %s, or change the kernel parameters there with an editor." % path
+
+
+def _add_and_remove(env):
+    """What grubby does to every place for the largest change and for its undo"""
+    for option in ("--args", "--remove-args"):
+        _grubby(env, "--update-kernel=ALL", "%s=%s %s" % (option, ON, PT))
+
+
+@pytest.mark.parametrize("name", sorted(DAMAGED_ARGS))
+def test_bluevm_bootargs_damaged_args(hosts, name):
+    args = DAMAGED_ARGS[name]
+    env, builder = hosts(cmdline="")
+    paths = {_entry_id(each): _entry_path(each) for each in (KERNELS[0], RESCUE)}
+    for each in (KERNELS[0], RESCUE):
+        _set_options(builder, each, "%s %s %s" % (BASE, args, HARMLESS_ARGS))
+    start = _files(env)
+    texts = [_read(env, path) for path in paths.values()]
+    message = _damaged_by_shell(dict.fromkeys(paths, args))
+    for options in ((), ("--iommu-pt",)):
+        assert _refusal(env, *options) == (
+            "entry-format",
+            message,
+            _take_out(ENTRIES) + _then_setup(*options),
+        )
+        # Only root sees it, and it is no other plan
+        digest = _plan(_as_user(env), *options)["digest"]
+        assert _plan(env, *options, wanted=hostcli.EXIT_REFUSED)["digest"] == digest
+    assert _agreed(env)[0] == "entry-format"
+    assert _agreed(_as_user(env))[0] is None
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert (_updates(env), _files(env)) == ([], start)
+    # This is what grubby would have done
+    _add_and_remove(env)
+    for path, text in zip(paths.values(), texts):
+        assert _read(env, path) != text
+
+
+@pytest.mark.parametrize("name", sorted(DAMAGED_ARGS))
+def test_bluevm_bootargs_damaged_args_of_the_file(hosts, name):
+    args = DAMAGED_ARGS[name]
+    env, builder = hosts()
+    builder.write(CMDLINE, "%s %s %s\n" % (BASE, args, HARMLESS_ARGS))
+    if name == "ampersand":
+        # No sed writes this file
+        assert _problems(env) == []
+        before = _read(env, CMDLINE)
+        _run(env, "rollback", _setup(env, "--iommu-pt"), "--yes")
+        assert _read(env, CMDLINE) == before
+        return
+    message = _damaged_by_shell({CMDLINE: args})
+    _refused_format(env, ("kernel-cmdline-format", message, _take_out(CMDLINE)))
+    text = _read(env, CMDLINE)
+    _add_and_remove(env)
+    assert _read(env, CMDLINE) != text
+
+
+@pytest.mark.parametrize("args", ["b ?oot", "a='b * c'"])
+def test_bluevm_bootargs_damaged_args_of_the_defaults(hosts, args):
+    # A plain line, but one word in it is a pattern
+    env, _builder = hosts(cmdline="", grub='"quiet %s"' % args)
+    [word] = [word for word in args.split() if set(word) & set("*?")]
+    message = _damaged_by_shell({"GRUB_CMDLINE_LINUX": word})
+    _refused_format(env, ("grub-default-format", message, _take_out(GRUB_DEFAULTS)))
+    before = _args(env)[GRUB_DEFAULTS]
+    _add_and_remove(env)
+    assert _args(env)[GRUB_DEFAULTS] != before
+
+
+def test_bluevm_bootargs_dot_patterns(hosts):
+    # Before bash 5.2 a pattern also matches "." and "..", which are in no
+    # listing of /
+    env, _builder = hosts(cmdline="", grub='"quiet .?"')
+    message = _damaged_by_shell({"GRUB_CMDLINE_LINUX": ".?"})
+    _refused_format(env, ("grub-default-format", message, _take_out(GRUB_DEFAULTS)))
+
+
+def test_bluevm_bootargs_harmless_args(hosts):
+    env, builder = hosts()
+    line = "%s %s" % (BASE, HARMLESS_ARGS)
+    for name in (*KERNELS, RESCUE):
+        _set_options(builder, name, line)
+    builder.write(CMDLINE, line + "\n")
+    builder.grub_defaults(GRUB_CMDLINE_LINUX="\"quiet b=[c] a='b c'\"")
+    start = _files(env)
+    txid = _setup(env, "--iommu-pt")
+    assert _agreed(env)[0] is None
+    _run(env, "rollback", txid, "--yes")
+    assert _files(env) == start
+
+
 def test_bluevm_bootargs_every_problem(hosts):
     # All that has to be repaired, at once
     env, builder = hosts()
     builder.write(GRUB_DEFAULTS, "GRUB_CMDLINE_LINUX=quiet\n")
     builder.write(CMDLINE, "")
     builder.write(_entry_path(KERNELS[0]), "title x\nlinux /vmlinuz-%s\n" % KERNELS[0])
-    codes = ["grub-default-format", "kernel-cmdline-format", "entry-format"]
+    _make_link(env, _entry_path(KERNELS[0]))
+    codes = ["grub-default-format", "kernel-cmdline-format", "entry-format", "entry-format"]
     refusals = _plan(env, wanted=hostcli.EXIT_REFUSED)["refusals"]
     assert [refusal["code"] for refusal in refusals] == codes
     # Before any advice that names a grubby command
     builder.write(GRUB_DEFAULTS, "GRUB_CMDLINE_LINUX=intel_iommu=sm_on\n")
     refusals = _plan(env, wanted=hostcli.EXIT_REFUSED)["refusals"]
     assert [refusal["code"] for refusal in refusals] == codes
+
+
+def _crash(env, argv, *point, **kwargs):
+    """Run ``argv`` until a power cut at a fault point; returns the env after the next start"""
+    env.faults = fakes.FaultPlan().at(*point, crash=True, **kwargs)
+    fakes.run_cli(env, argv, expect_crash=True)
+    return fakes.recover(env.faults.frozen)
+
+
+# Hosts where the advice of check "iommu-params" names a grubby command for
+# all boot entries: the arguments of hosts()
+WITH_COMMAND = {
+    "amd-differs": (("iommu=off",), {"vendor": "AuthenticAMD", "grub": '"rhgb quiet"'}),
+    "intel-differs": (("iommu=off",), {"grub": '"rhgb quiet"'}),
+    "intel-value": (("intel_iommu=sm_on",), {}),
+    "stale-entry": ((), {"cmdline": ON, "grub": '"rhgb %s"' % ON}),
+}
+# What keeps every such command away: the code of its refusal, what makes
+# the host like that, and whether a normal user sees it too
+IN_THE_WAY = {
+    "entry-format": (
+        lambda env: _edit(env, _entry_path(KERNELS[0]), "options ", "options\t"),
+        False,
+    ),
+    "no-boot-entries": (lambda env: _unmount_boot(env) and None, False),
+    "entries-unreadable": (lambda env: fakes.FakeGrubby(env).script(fail=["info"]), False),
+    "container": (lambda env: fakes.SysfsBuilder(env.root).write("/run/.containerenv", ""), True),
+    "open-transaction": (
+        lambda env: _crash(env, OTHER_CHANGE, "rename", path="/etc/modprobe.d/*"),
+        True,
+    ),
+    "kernel-cmdline-format": (lambda env: fakes.SysfsBuilder(env.root).write(CMDLINE, ""), True),
+    "kernel-cmdline-missing": (
+        lambda env: (
+            fakes.SysfsBuilder(env.root).remove(CMDLINE),
+            _edit(env, _entry_path(RESCUE), " ro ", " ro a=1 "),
+        )
+        and None,
+        False,
+    ),
+}
+
+
+@pytest.mark.usefixtures("other_operation")
+@pytest.mark.parametrize("code", sorted(IN_THE_WAY))
+@pytest.mark.parametrize("name", sorted(WITH_COMMAND))
+def test_bluevm_bootargs_no_command(hosts, name, code):
+    # The check, too, names no grubby command that would damage something,
+    # that a container cannot run, or that hides an unfinished change
+    args, kwargs = WITH_COMMAND[name]
+    prepare, for_everybody = IN_THE_WAY[code]
+    env, _builder = hosts(*args, **kwargs)
+    assert "sudo grubby --update-kernel=ALL" in checks._one(env, "iommu-params").advice
+    env = prepare(env) or env
+    user = fakes.make_env(os.path.dirname(env.root), root=env.root, euid=1000)
+    for each in (env, user) if for_everybody else (env,):
+        result = checks._one(each, "iommu-params")
+        assert result.action is None
+        refusals = bootargs.setup_refusals(each)
+        for text in (result.advice, *(refusal.advice for refusal in refusals)):
+            assert "--update-kernel" not in text
+        if not refusals:
+            # As far as this run can see, only a restart is missing
+            assert result.status == checks.WARNING
+            assert result.advice.startswith("Restart the computer.")
+            assert _plan(each)["notes"][0].startswith("Restart to apply ")
+            continue
+        assert [refusal.code for refusal in refusals] == [code]
+        if code == "no-boot-entries":
+            assert "Mount /boot" in result.advice
+        else:
+            assert refusals[0].message in result.detail.split("\n")
 
 
 @pytest.mark.parametrize("name", [KERNELS[0], RESCUE])
@@ -1443,7 +1926,7 @@ def test_bluevm_bootargs_every_problem(hosts):
 )
 def test_bluevm_bootargs_entry_refusals(hosts, name, args, options, extra, code):
     # What the inverse call could not give back to one entry
-    env, builder = hosts(args)
+    env, builder = hosts(args, cmdline=args)
     _set_options(builder, name, BASE + " " + extra)
     start = fakes.host_tree(env.root)
     user = _plan(_as_user(env), *options)
@@ -1913,6 +2396,26 @@ def test_bluevm_bootargs_later_entry(hosts):
     assert _read(env, CMDLINE) is None
 
 
+def test_bluevm_bootargs_later_entry_not_written(hosts):
+    # The undo also has to take the argument from the entry of a kernel that
+    # was installed after the change
+    env, builder = hosts()
+    txid = _setup(env)
+    builder.simulate_kernel_update(NEW_KERNELS[0])
+    copy_env = fakes.recover(fakes.freeze(env))
+    _run(copy_env, "rollback", txid, "--yes")
+    fakes.FakeGrubby(env).script(unwritable=[_entry_path(NEW_KERNELS[0])])
+    out = _run(env, "rollback", txid, "--yes", wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+    text = "%s does not have its earlier kernel parameters."
+    for name in (*KERNELS, *NEW_KERNELS[:1]):
+        assert (text % _entry_id(name) in out) == (name == NEW_KERNELS[0])
+    assert ON in _args(env)[NEW_KERNELS[0]]
+    assert _finish(env, out, _args(copy_env))[:2] == [
+        'sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on"',
+        "sudo rm -f /etc/kernel/cmdline",
+    ]
+
+
 def test_bluevm_bootargs_seeded_again(hosts):
     # The inverse call makes the missing file from the last entry of now
     env, builder = hosts()
@@ -2003,6 +2506,12 @@ def _changed_since(place, now, before):
     )
 
 
+def _new_entry(env, options, name=NEW_KERNELS[0]):
+    """Somebody writes a boot entry by hand; ``options``: its lines for the arguments"""
+    text = "title %s\nlinux /vmlinuz-%s\ninitrd /initramfs-%s.img\n%s\n"
+    fakes.SysfsBuilder(env.root).write(_entry_path(name), text % (name, name, name, options))
+
+
 # What somebody else did after the change: (the arguments before it, the
 # edit), and what the refusal of the rollback says
 DRIFT = {
@@ -2063,6 +2572,41 @@ DRIFT = {
             )
         ],
     ),
+    "entry-args": (
+        "",
+        lambda env: _edit(env, _entry_path(KERNELS[0]), " " + ON, " a=b&c " + ON),
+        lambda env: [
+            _damaged_by_shell({_entry_id(KERNELS[0]): "a=b&c"}) + " " + _take_out(ENTRIES)
+        ],
+    ),
+    "file-args": (
+        "",
+        lambda env: _edit(env, CMDLINE, ON, "a=\\$b " + ON),
+        lambda env: [_damaged_by_shell({CMDLINE: "a=\\$b"}) + " " + _take_out(CMDLINE)],
+    ),
+    "entry-link": (
+        "",
+        lambda env: _make_link(env, _entry_path(KERNELS[0])),
+        lambda env: [" ".join(_link_problem(_entry_path(KERNELS[0])))],
+    ),
+    # The same for an entry that the change never saw
+    "new-entry-tab": (
+        "",
+        lambda env: _new_entry(env, "options\t" + BASE),
+        lambda env: [MISREAD % _entry_id(NEW_KERNELS[0]) + " " + ONE_LINE],
+    ),
+    "new-entry-lines": (
+        OFF,
+        lambda env: _new_entry(env, "options %s\noptions %s %s" % (BASE, BASE, ON)),
+        lambda env: [MISREAD % _entry_id(NEW_KERNELS[0]) + " " + ONE_LINE],
+    ),
+    "new-entry-args": (
+        OFF,
+        lambda env: _new_entry(env, "options %s a=\\$b" % BASE),
+        lambda env: [
+            _damaged_by_shell({_entry_id(NEW_KERNELS[0]): "a=\\$b"}) + " " + _take_out(ENTRIES)
+        ],
+    ),
 }
 
 
@@ -2073,6 +2617,42 @@ def test_bluevm_bootargs_drift(hosts, name):
     txid = _setup(env)
     edit(env)
     assert _drifted(env, txid) == wanted(env)
+
+
+@pytest.mark.parametrize("args", ["", OFF])
+def test_bluevm_bootargs_damaged_new_entry(hosts, args):
+    # The inverse call changes every entry, also one that came later and has
+    # nothing of the change
+    env, _builder = hosts(args)
+    start = _args(env)
+    txid = _setup(env)
+    _new_entry(env, "options\t" + BASE)
+    [message] = _drifted(env, txid)
+    # Whoever repairs the host by hand reads it before the command
+    text = _run(env, "rollback", txid, "--abandon", "--dry-run")
+    assert text.index(message) < text.index("sudo grubby --update-kernel=ALL")
+    # This is what the command would do to it
+    copy_env = fakes.recover(fakes.freeze(env))
+    _grubby(copy_env, *_record(env, txid)["steps"][0]["recovery"]["inverse"][1:])
+    assert "root=" not in _read(copy_env, _entry_path(NEW_KERNELS[0]))
+    # After a repair the rollback works
+    _new_entry(env, "options " + BASE)
+    _run(env, "rollback", txid, "--yes")
+    after = _args(env)
+    assert after.pop(NEW_KERNELS[0]) == sorted((BASE + " " + args).split())
+    assert after == start
+
+
+def test_bluevm_bootargs_damaged_new_entry_stays(hosts):
+    # When nothing is left to undo, no grubby call is in its way
+    env, _builder = hosts()
+    txid = _setup(env)
+    _grubby(env, *_record(env, txid)["steps"][0]["recovery"]["inverse"][1:])
+    _new_entry(env, "options\t" + BASE)
+    before = _read(env, _entry_path(NEW_KERNELS[0]))
+    calls = _updates(env)
+    _run(env, "rollback", txid, "--yes")
+    assert (_updates(env), _read(env, _entry_path(NEW_KERNELS[0]))) == (calls, before)
 
 
 def test_bluevm_bootargs_drift_of_emptied_defaults(hosts):
@@ -2274,10 +2854,6 @@ FAILURES = {
         [{"after": lambda env: fakes.SysfsBuilder(env.root).remove(_entry_path(KERNELS[0]))}],
         [WRONG % _entry_id(KERNELS[0])],
     ),
-    "other-argument": (
-        [{"after": lambda env: _edit(env, _entry_path(KERNELS[0]), " ro ", " ")}],
-        [WRONG % _entry_id(KERNELS[0])],
-    ),
 }
 
 
@@ -2300,8 +2876,6 @@ def test_bluevm_bootargs_failure(hosts, monkeypatch, name, args):
     if name == "entry-gone":
         # Nobody can bring it back
         del before[KERNELS[0]]
-    elif name == "other-argument":
-        before[KERNELS[0]].remove("ro")
     else:
         assert _files(env) == start
     assert after == before
@@ -2309,6 +2883,42 @@ def test_bluevm_bootargs_failure(hosts, monkeypatch, name, args):
     assert out.count("grubby reported: ") <= 1
     # Nothing is in the way of the next one
     _setup(env)
+
+
+@pytest.mark.parametrize("args", ["", OFF])
+@pytest.mark.parametrize(
+    ("name", "path", "place"),
+    [
+        (KERNELS[0], _entry_path(KERNELS[0]), _entry_id(KERNELS[0])),
+        (CMDLINE, CMDLINE, CMDLINE),
+        (GRUB_DEFAULTS, GRUB_DEFAULTS, "GRUB_CMDLINE_LINUX"),
+    ],
+)
+def test_bluevm_bootargs_other_argument_lost(hosts, monkeypatch, name, path, place, args):
+    # An argument that the change is not about is gone too, and no inverse
+    # call can know it. So the host is not as it was, and the user reads what
+    # is missing.
+    _script_updates(monkeypatch, {"after": lambda env: _edit(env, path, " quiet", "")})
+    env, _builder = hosts(args, cmdline=args)
+    start = _args(env)
+    out = _run(env, *SETUP, wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+    wrong, undone = out.split("The previous state was not restored completely:\n")
+    assert WRONG % place in wrong
+    assert undone.startswith(
+        "%s has lost kernel parameters that bluevm-host did not mean to change. Write them back: "
+        "quiet\n" % place
+    )
+    # Its own arguments are back, so the rollback is all that is left
+    left = _args(env)
+    assert left.pop(name) == sorted(set(start[name]) - {"quiet"})
+    assert left.items() <= start.items()
+    copy_env = fakes.recover(fakes.freeze(env))
+    _edit(env, path, "rhgb", "rhgb quiet")
+    assert _finish(env, out, start) == []
+    # Later nobody knows who took it, so the record can be closed without it
+    [txid] = fakes.txid_dirs(copy_env.root)
+    _run(copy_env, "rollback", txid, "--yes")
+    assert _record(copy_env, txid)["state"] == "rolled-back"
 
 
 def test_bluevm_bootargs_seeded_file_not_written(hosts, monkeypatch):
@@ -2377,6 +2987,8 @@ def test_bluevm_bootargs_undo_fails(hosts, monkeypatch, path, place, args):
     wrong, undone = out.split("The previous state was not restored completely:\n")
     assert WRONG % _entry_id(KERNELS[0]) in wrong
     assert "%s does not have its earlier kernel parameters." % place in undone
+    # Those of the change are named once, and no others are gone
+    assert "has lost" not in undone
     # The error of the undo, not the one of the change
     reported = undone.split("grubby reported: ")[1].split("\n")[0]
     assert os.path.dirname(path) in reported
@@ -2594,6 +3206,73 @@ def test_bluevm_bootargs_flush_fails(hosts, path):
     assert _files(env) == start
 
 
+def test_bluevm_bootargs_old_last_entry(hosts):
+    # grubby makes a missing /etc/kernel/cmdline from the last entry, and
+    # that is the rescue entry, which can be from an earlier installation
+    env, builder = hosts()
+    root, others = BASE.split(" ", 1)
+    old = "root=UUID=0ld " + others.replace(" quiet", "")
+    _set_options(builder, RESCUE, old)
+    settings = "%s: root=UUID=0ld; %s: %s quiet" % (_entry_id(RESCUE), _entry_id(KERNELS[-1]), root)
+    for options in ((), ("--iommu-pt",)):
+        assert _refusal(env, *options) == (
+            "kernel-cmdline-missing",
+            "/etc/kernel/cmdline does not exist, and grubby would create it from the last boot "
+            "entry. The next installed kernel would get the parameters of that entry, which "
+            "differ from those of the default one: " + settings,
+            NO_ROOT[2] + _then_setup(*options),
+        )
+        digest = _plan(_as_user(env), *options)["digest"]
+        assert _plan(env, *options, wanted=hostcli.EXIT_REFUSED)["digest"] == digest
+    assert _agreed(env)[0] == "kernel-cmdline-missing"
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert (_updates(env), _read(env, CMDLINE)) == ([], None)
+    # This is what would have happened
+    copy_env = fakes.recover(fakes.freeze(env))
+    _grubby(copy_env, "--update-kernel=ALL", "--args=" + ON)
+    fakes.SysfsBuilder(copy_env.root, copy_env).simulate_kernel_update(NEW_KERNELS[0])
+    assert "root=UUID=0ld" in _args(copy_env)[NEW_KERNELS[0]]
+    # With the file it does not, and every place keeps what it has
+    builder.write(CMDLINE, BASE + "\n")
+    start = _args(env)
+    txid = _setup(env)
+    _run(env, "rollback", txid, "--yes")
+    assert _args(env) == start
+
+
+def test_bluevm_bootargs_last_entry(hosts):
+    # What the change itself is about counts for the other refusals, and a
+    # variable of GRUB is not for the kernel
+    env, builder = hosts()
+    _set_options(builder, KERNELS[-1], BASE + " $tuned_params")
+    assert _agreed(env)[0] is None
+    _run(env, "rollback", _setup(env), "--yes")
+    # The default entry counts, and not the first one
+    _set_options(builder, KERNELS[-1], BASE + " a=1")
+    assert _agreed(env)[0] == "kernel-cmdline-missing"
+    builder.default_entry(KERNELS[0])
+    assert _agreed(env)[0] is None
+    # Unless nobody knows which one it is
+    fakes.FakeGrubby(env).script(fail=["default-index"])
+    assert _agreed(env)[0] == "kernel-cmdline-missing"
+
+
+def test_bluevm_bootargs_last_entry_iommu(hosts):
+    # Arguments of the IOMMU have refusals of their own, with a command that
+    # makes them the same everywhere. What the change leaves alone has none.
+    env, builder = hosts()
+    _set_options(builder, RESCUE, BASE + " iommu=soft")
+    code, message, advice = _refusal(env)
+    assert code == "kernel-cmdline-missing"
+    assert message.endswith(" those of the default one: %s: iommu=soft" % _entry_id(RESCUE))
+    assert advice == NO_ROOT[2] + _then_setup()
+    assert _refusal(env, "--iommu-pt")[0] == "entry-value"
+    assert _agreed(env)[0] == "kernel-cmdline-missing"
+    assert _agreed(_as_user(env))[0] is None
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert (_updates(env), _read(env, CMDLINE)) == ([], None)
+
+
 def test_bluevm_bootargs_package_manager(hosts, monkeypatch):
     env, builder = hosts()
     start = _files(env)
@@ -2741,6 +3420,7 @@ def test_bluevm_bootargs_other_seed(hosts, monkeypatch, crash):
     monkeypatch.setitem(fakes.SIMULATORS, "grubby", _SeedsFromFirst)
     env, builder = hosts(OFF)
     _set_options(builder, KERNELS[-1], BASE + " loglevel=3 " + OFF)
+    builder.default_entry(KERNELS[0])
     before = _args(env)
     if crash:
         env.faults = fakes.FaultPlan().at("runner:after", path="*--update-kernel=ALL*", crash=True)
@@ -2857,25 +3537,18 @@ MEANWHILE = {
         lambda b: b.write(_entry_path(KERNELS[0]), "title a\nlinux /vmlinuz\noptions\troot=a\n"),
         CHANGED,
     ),
+    "entry-args": (lambda b: _set_options(b, KERNELS[0], "%s a=b&c %s" % (BASE, OFF)), CHANGED),
     "defaults-value": (lambda b: b.grub_defaults(GRUB_CMDLINE_LINUX='"%s"' % ON), CHANGED),
     "defaults-form": (lambda b: b.grub_defaults(GRUB_CMDLINE_LINUX=OFF), CHANGED),
     "file-value": (lambda b: b.write(CMDLINE, BASE + "\n"), CHANGED),
     "file-form": (lambda b: b.write(CMDLINE, "%s %s\nquiet\n" % (BASE, OFF)), CHANGED),
+    "file-args": (lambda b: b.write(CMDLINE, "%s a=\\b %s\n" % (BASE, OFF)), CHANGED),
     "file-gone": (lambda b: b.write(CMDLINE, ""), CHANGED),
-    "defaults-link": (
-        lambda b: (
-            b.write(GRUB_DEFAULTS, "GRUB_CMDLINE_LINUX=\n"),
-            b.symlink("/etc/default/other", GRUB_DEFAULTS),
-            b.symlink(GRUB_DEFAULTS, "/etc/default/other"),
-        ),
-        None,
-    ),
-    "entry-link": (
-        lambda b: (
-            b.write("/boot/loader/other", _read(b, _entry_path(KERNELS[0]))),
-            b.symlink(_entry_path(KERNELS[0]), "/boot/loader/other"),
-        ),
-        _entry_path(KERNELS[0]) + " is not a regular file.",
+    "defaults-link": (lambda b: _make_link(b, GRUB_DEFAULTS), CHANGED),
+    "entry-link": (lambda b: _make_link(b, _entry_path(KERNELS[0])), CHANGED),
+    "file-directory": (
+        lambda b: (b.remove(CMDLINE), b.mkdir(CMDLINE)),
+        CMDLINE + " is not a regular file.",
     ),
 }
 
@@ -2896,9 +3569,7 @@ def test_bluevm_bootargs_changed_before_the_step(hosts, name):
     env, builder = hosts(OFF, cmdline=OFF)
     _during(env, "rpm_lock", lambda: edit(builder))
     out = _run(env, *SETUP, wanted=hostcli.EXIT_FAILED_RESTORED)
-    assert "The change failed: " in out
-    if wanted is not None:
-        assert wanted in out
+    assert "The change failed: " + wanted in out
     assert _updates(env) == []
     assert "The previous state was restored." in out
 
@@ -3068,12 +3739,35 @@ def test_bluevm_bootargs_damaged_record(hosts, name):
     assert (_files(env), _updates(env)) == (files, calls)
 
 
+@pytest.mark.parametrize("status", ["failed", "undoing", "undone"])
+def test_bluevm_bootargs_state_before_the_snapshot(hosts, status):
+    # Another program came first, so the step has recorded nothing, and then
+    # the power went while the engine closed the transaction
+    env, builder = hosts(OFF, cmdline=OFF)
+    _during(env, "rpm_lock", lambda: _set_options(builder, KERNELS[0], BASE))
+    _run(env, *SETUP, wanted=hostcli.EXIT_FAILED_RESTORED)
+    [txid] = fakes.txid_dirs(env.root)
+    record = _record(env, txid)
+    [step] = record["steps"]
+    assert step["before"] is None
+    record["state"] = "restoring"
+    step["status"] = status
+    step.pop("untouched", None)
+    path = "%s/%s" % (txn.TxStore.txdir(txid), txn.RECORD_NAME)
+    builder.write(path, json.dumps(record), mode=0o600)
+    assert " Nothing was changed.\n" in _run(env, "rollback", txid, "--abandon", "--dry-run")
+    files = _files(env)
+    _run(env, "rollback", txid, "--yes")
+    assert (_files(env), _updates(env)) == (files, [])
+
+
 def test_bluevm_bootargs_step_not_started():
     # A record from before the snapshot has nothing to undo
     data = dict(bootargs.KernelArgsStep([ON]).to_json(), index=0)
     assert (data["status"], data["before"]) == ("pending", None)
     step = _only(txn.load_steps({"steps": [data]}))
     assert step.drift(None) == step.undo_notes(None) == step.manual_undo(None, None) == []
+    assert step.state_lines(None) == ["Nothing was changed."]
     assert step.verify_undone(None) == []
     step.undo(None, None)
     [line] = step.preview_undo(None)
@@ -3147,14 +3841,14 @@ def test_bluevm_bootargs_reference_host(tmp_path):
         path = tmp_path / str(fresh)
         path.mkdir()
         env, _builder = checks._host(path, fresh=fresh)
-        for each in (env, fakes.make_env(path, euid=1000)):
+        nothing = "Nothing to do.\nThe IOMMU is on. No kernel parameter is needed.\n"
+        for each, wanted in (
+            (env, nothing),
+            (fakes.make_env(path, euid=1000), nothing + NEEDS_ROOT),
+        ):
             for argv in (["setup-iommu"], ["setup-iommu", "--dry-run"], list(SETUP)):
-                code, out, err = fakes.assert_read_only(each, argv)
-                assert (code, out, err) == (
-                    hostcli.EXIT_OK,
-                    "Nothing to do.\nThe IOMMU is on. No kernel parameter is needed.\n",
-                    "",
-                )
+                found = fakes.assert_read_only(each, argv)
+                assert found == (hostcli.EXIT_OK, wanted, "")
         digests = [
             _plan(each, *options)["digest"]
             for options in ((), ("--iommu-pt",))
@@ -3184,6 +3878,239 @@ def test_bluevm_bootargs_check(hosts):
             found.append(results["iommu-params"]["action"])
     # Only root sees the older entry
     assert found == ["setup-iommu", "setup-iommu", None, "setup-iommu"]
+
+
+def _lost(settings):
+    return checks.LOST % settings
+
+
+@pytest.mark.parametrize("etc", [False, True])
+@pytest.mark.parametrize("name", ["add", "replace-off", "remove", "passthrough", "everything"])
+def test_bluevm_bootargs_again_before_the_restart(hosts, name, etc):
+    # setup-iommu, restart, rollback, and setup-iommu once more: the IOMMU is
+    # still on, but the next start does not have what turned it on
+    (vendor, args, options), _summary, *_others = CHANGES[name]
+    env, builder = hosts(args, vendor=vendor, cmdline=args if etc else None)
+    start = _args(env)
+    txid = _setup(env, *options)
+    _restart(env, builder)
+    assert _agreed(env) == (None, None, [])
+    _run(env, "rollback", txid, "--yes")
+    for each in (env, _as_user(env)):
+        out = _run(each, "setup-iommu")
+        assert out.startswith("Nothing to do.\nThe IOMMU is on, but a restart or a new kernel may")
+        assert checks.RESTART_AND_SETUP + "\n" in out
+        assert _agreed(each) == (None, checks.RESTART_AND_SETUP, [])
+        if options:
+            refusal = _refusal(each, *options)
+            assert refusal[0] == "existing-value"
+            assert refusal[2] == "Restart the computer." + _then_setup(*options)
+    assert _args(env) == start
+    # What the text says leads to the change
+    _restart(env, builder)
+    _setup(env, *options)
+    _restart(env, builder)
+    assert _agreed(env) == (None, None, [])
+
+
+def test_bluevm_bootargs_lost(hosts):
+    # Typed once into the boot menu
+    env, builder = hosts(cmdline="", vendor="GenuineIntel")
+    user = _as_user(env)
+    builder.cmdline("%s %s" % (BASE, ON))
+    builder.iommu_group(0, [])
+    newest = _entry_id(KERNELS[-1])
+    files = "/proc/cmdline: intel_iommu=on; /etc/kernel/cmdline: none; GRUB_CMDLINE_LINUX: none"
+    assert _plan(env)["notes"] == [_lost(newest + ": none"), checks.RESTART_AND_SETUP]
+    assert _plan(user)["notes"][:2] == [_lost(files), checks.RESTART_AND_SETUP]
+    assert _agreed(env)[0] is None
+    assert _agreed(user)[0] is None
+    # iommu=pt alone would leave the IOMMU off. Only root sees that, in the
+    # default boot entry.
+    plan = _plan(user, "--iommu-pt")
+    assert plan["changes"][0]["params"]["add"] == [PT]
+    advice = "Restart the computer." + _then_setup("--iommu-pt")
+    assert plan["notes"][:2] == [_lost(files), advice]
+    assert _refusal(env, "--iommu-pt") == (
+        "entries-differ",
+        "The kernel parameters are not the same everywhere: %s: none" % newest,
+        advice + SHOW_ENTRIES,
+    )
+    digest = _plan(env, "--iommu-pt", wanted=hostcli.EXIT_REFUSED)["digest"]
+    assert digest == plan["digest"]
+    # On AMD it is the other way round
+    env, builder = hosts("iommu=off", vendor="AuthenticAMD")
+    builder.cmdline(BASE)
+    builder.iommu_group(0, [])
+    assert _plan(env)["notes"][0] == _lost(newest + ": iommu=off")
+    assert _agreed(_as_user(env))[1] == checks.RESTART_AND_SETUP
+    advice = "Restart the computer." + _then_setup("--iommu-pt")
+    assert _refusal(env, "--iommu-pt")[::2] == ("entries-differ", advice)
+    _restart(env, builder)
+    _setup(env, "--iommu-pt")
+
+
+def _only_one_entry(env, builder):
+    """grubby changed the default boot entry alone, as many guides say"""
+    _grubby(env, "--update-kernel=/boot/vmlinuz-" + KERNELS[-1], "--args=" + ON)
+    _restart(env, builder)
+
+
+def _mkconfig(env, builder):
+    """grub2-mkconfig wrote the boot entries from the empty GRUB_CMDLINE_LINUX"""
+    builder.grub_defaults(GRUB_CMDLINE_LINUX='""')
+    _setup(env)
+    _restart(env, builder)
+    for name in KERNELS:
+        _edit(env, _entry_path(name), " " + ON, "")
+
+
+@pytest.mark.parametrize("prepare", [_only_one_entry, _mkconfig])
+def test_bluevm_bootargs_lost_in_some_places(hosts, prepare):
+    # A restart does not make the places the same, but one command does
+    env, builder = hosts(cmdline="")
+    prepare(env, builder)
+    command = "Run 'sudo grubby --update-kernel=ALL --args=\"%s\"', then restart the computer." % ON
+    assert _agreed(env) == (None, command, [])
+    note, advice = _plan(env)["notes"][:2]
+    assert (note.startswith(_lost("")), advice) == (True, command)
+    # Not where something has to be repaired first
+    text = _read(env, _entry_path(KERNELS[0]))
+    builder.write(_entry_path(KERNELS[0]), text.replace("options ", "options\t"))
+    assert _agreed(env)[1] == ONE_LINE + _then_setup()
+    builder.write(_entry_path(KERNELS[0]), text)
+    # Nor where grubby must not run at all
+    builder.write("/run/.containerenv", "")
+    refusal = _only(bootargs.setup_refusals(env))
+    assert refusal.code == "container"
+    assert _plan(env, wanted=hostcli.EXIT_REFUSED)["notes"][1] == refusal.advice
+    assert checks._one(env, "iommu-params").advice == refusal.advice
+    builder.remove("/run/.containerenv")
+    _follow(env, builder, command)
+    for each in (env, _as_user(env)):
+        assert _agreed(each) == (None, None, [])
+        assert _plan(each)["notes"][0] == ACTIVE["intel"][0]
+
+
+def test_bluevm_bootargs_lost_passthrough(hosts):
+    # AMD needs no argument, so nothing but iommu=pt is lost. Without a
+    # restart it is in one boot entry, too.
+    env, builder = hosts(cmdline="", vendor="AuthenticAMD")
+    _grubby(env, "--update-kernel=/boot/vmlinuz-" + KERNELS[-1], "--args=" + PT)
+    _restart(env, builder)
+    command = "Run 'sudo grubby --update-kernel=ALL --args=\"%s\"', then restart the computer." % PT
+    assert _refusal(env, "--iommu-pt")[::2] == ("existing-value", command)
+    then_setup = "Restart the computer." + _then_setup("--iommu-pt")
+    assert _refusal(_as_user(env), "--iommu-pt")[2] == then_setup
+    assert _agreed(env) == (None, None, [])
+    _follow(env, builder, command)
+    assert _plan(env, "--iommu-pt")["notes"][1] == "iommu=pt is already set."
+
+
+def test_bluevm_bootargs_rescue_default(hosts):
+    # The change gives the rescue entry its old arguments back, so it would
+    # not reach the next start
+    env, builder = hosts(OFF, cmdline=OFF)
+    builder.default_entry("0-rescue-" + fakes.MACHINE_ID)
+    start = _files(env)
+    command = "sudo grubby --set-default=/boot/vmlinuz-" + KERNELS[-1]
+    for options in ((), ("--iommu-pt",)):
+        assert _refusal(env, *options) == (
+            "rescue-default",
+            "The default boot entry is the rescue entry, and setup-iommu leaves the kernel "
+            "parameters of that one as they are.",
+            "Choose another default boot entry, for example with '%s'." % command
+            + _then_setup(*options),
+        )
+        digest = _plan(_as_user(env), *options)["digest"]
+        assert _plan(env, *options, wanted=hostcli.EXIT_REFUSED)["digest"] == digest
+    result = checks._one(env, "iommu-params")
+    assert (result.status, result.action) == (checks.ERROR, None)
+    assert command in result.advice
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert (_updates(env), _files(env)) == ([], start)
+    # Neither is it one for a start that has the IOMMU by chance
+    builder.cmdline("%s %s" % (BASE, ON))
+    builder.iommu_group(0, [])
+    assert command in _agreed(env)[1]
+    builder.write("/run/.containerenv", "")
+    assert "grubby" not in checks._one(env, "iommu-params").advice
+    builder.remove("/run/.containerenv")
+    _restart(env, builder)
+    _by_hand(env, [command])
+    _setup(env)
+    _restart(env, builder)
+    assert _agreed(env) == (None, None, [])
+
+
+def test_bluevm_bootargs_rescue_default_later(hosts):
+    # After the change a restart does not help while that entry starts next,
+    # and the command for every entry would take its old parameters away
+    env, builder = hosts(OFF, cmdline=OFF)
+    _setup(env)
+    after = _files(env)
+    builder.default_entry(RESCUE + "-" + fakes.MACHINE_ID)
+    command = "sudo grubby --set-default=/boot/vmlinuz-" + KERNELS[-1]
+    advice = "Choose another default boot entry, for example with '%s'." % command
+    for options in ((), ("--iommu-pt",)):
+        code, _message, found = _refusal(env, *options)
+        assert (code, found) == ("rescue-default", advice + _then_setup(*options))
+    plan = _plan(_as_user(env))
+    assert plan["notes"][0] == INTEL_RESTART
+    assert _agreed(env) == ("rescue-default", advice + _then_setup(), [])
+    _restart(env, builder)
+    assert _agreed(env)[0] == "rescue-default"
+    _by_hand(env, [command])
+    _restart(env, builder)
+    assert _agreed(env) == (None, None, [])
+    assert _files(env) == after
+
+
+def test_bluevm_bootargs_rescue_default_passthrough(hosts):
+    # iommu=pt is everywhere but there, and the IOMMU of an AMD host is on
+    # with that entry as well
+    env, builder = hosts(vendor="AuthenticAMD", cmdline="")
+    builder.iommu_group(0, [])
+    _setup(env, "--iommu-pt")
+    _restart(env, builder)
+    assert _plan(env, "--iommu-pt")["notes"][1] == "iommu=pt is already set."
+    builder.default_entry(RESCUE + "-" + fakes.MACHINE_ID)
+    for _start in range(2):
+        code, _message, advice = _refusal(env, "--iommu-pt")
+        assert code == "rescue-default"
+        assert "--set-default=/boot/vmlinuz-%s'" % KERNELS[-1] in advice
+        # Nothing else needs that parameter
+        assert _agreed(env) == (None, None, [])
+        _restart(env, builder)
+
+
+def test_bluevm_bootargs_mkconfig(hosts):
+    # grub2-mkconfig drops the argument from the boot entries, and leaves
+    # /etc/kernel/cmdline alone when that is the newer file
+    env, builder = hosts(cmdline="", grub='""')
+    start = _args(env)
+    txid = _setup(env)
+    [note] = [note for note in _plan(env)["notes"] if "grub2-mkconfig" in note]
+    assert note == _mkconfig_note(ON)
+    for name in KERNELS:
+        _edit(env, _entry_path(name), " " + ON, "")
+    _restart(env, builder)
+    assert _agreed(env)[0] == "entries-differ"
+    # Only the command brings it back, and the rollback still works then
+    [command] = re.findall(r"Then run '(.*)'\.$", note)
+    _by_hand(env, [command])
+    _restart(env, builder)
+    assert _agreed(env)[0] is None
+    assert _plan(env)["notes"][0] == ACTIVE["intel"][0]
+    _run(env, "rollback", txid, "--yes")
+    assert _args(env) == start
+    # With --iommu-pt it has both arguments, and with a refusal there is none
+    _restart(env, builder)
+    _setup(env, "--iommu-pt")
+    assert _mkconfig_note(ON + " " + PT) in _plan(env)["notes"]
+    builder.write("/run/.containerenv", "")
+    notes = _plan(env, wanted=hostcli.EXIT_REFUSED)["notes"]
+    assert checks.MKCONFIG % (ON + " " + PT) in notes
 
 
 def test_bluevm_bootargs_needs_root(hosts):
@@ -3246,6 +4173,57 @@ def test_bluevm_bootargs_unfinished(hosts, point):
     assert _agreed(env)[0] is None
 
 
+@pytest.mark.usefixtures("other_operation")
+def test_bluevm_bootargs_invalid_record(hosts):
+    # Without root only the journal tells it, and not why. Whoever offers
+    # the command asks setup_refusals().
+    env, builder = hosts()
+    _run(env, *OTHER_CHANGE)
+    [txid] = fakes.txid_dirs(env.root)
+    builder.write("%s/%s" % (txn.TxStore.txdir(txid), txn.RECORD_NAME), "{", mode=0o600)
+    journal = json.loads(_read(env, txn.JOURNAL))
+    [entry] = [entry for entry in journal["transactions"] if entry["txid"] == txid]
+    entry["state"] = "invalid"
+    builder.write(txn.JOURNAL, json.dumps(journal))
+    for each in (env, _as_user(env)):
+        refusal = _only(bootargs.setup_refusals(each))
+        assert refusal.code == "record-invalid"
+        assert refusal.message.startswith("The record of %s cannot be read" % txid)
+        assert refusal.message.endswith(" cannot be read.") == (each is not env)
+        assert "rollback %s --abandon" % txid in refusal.advice
+        result = checks._one(each, "iommu-params")
+        assert (result.status, result.action) == (checks.ERROR, None)
+        assert result.detail.split("\n")[-1] == refusal.message
+        assert result.advice == refusal.advice
+        # The change itself is still the same for both, and refused once
+        plan = _plan(each, wanted=hostcli.EXIT_REFUSED)
+        assert plan["changes"][0]["params"]["add"] == [ON]
+        assert _only(plan["refusals"])["code"] == "record-invalid"
+    _run(env, *SETUP, wanted=hostcli.EXIT_REFUSED)
+    assert _updates(env) == []
+
+
+@pytest.mark.usefixtures("other_operation")
+def test_bluevm_bootargs_unsafe_state_directory(hosts):
+    # Nobody can trust the records, but the check still says what it found
+    env, _builder = hosts()
+    _run(env, *OTHER_CHANGE)
+    path = "/var/lib/bluevm"
+    os.chmod(os.path.join(env.root, path[1:]), 0o775)
+    refusal = _only(bootargs.setup_refusals(env))
+    assert refusal.code == "records-unreadable"
+    assert refusal.message == "%s is not safe to use: its group can write to it." % path
+    assert refusal.advice.startswith("Check %s: " % path)
+    result = checks._one(env, "iommu-params")
+    assert (result.status, result.action) == (checks.ERROR, None)
+    assert result.detail == checks.INTEL_OFF + "\n" + refusal.message
+    assert result.advice == refusal.advice
+    [shown] = _plan(env, wanted=hostcli.EXIT_REFUSED)["refusals"]
+    assert shown == {"code": refusal.code, "message": refusal.message, "advice": refusal.advice}
+    os.chmod(os.path.join(env.root, path[1:]), 0o755)
+    assert _agreed(env)[0] is None
+
+
 def test_bluevm_bootargs_restorecon_in_the_step(hosts):
     # T-01: outside a step nothing changes a label in /etc or /boot
     env, _builder = hosts()
@@ -3281,7 +4259,7 @@ def test_bluevm_bootargs_empty_defaults(hosts):
         env, builder = hosts(cmdline="")
         builder.grub_defaults(**settings)
         text = _read(env, GRUB_DEFAULTS)
-        dropped = checks.MKCONFIG % ON + " Then run setup-iommu again."
+        dropped = _mkconfig_note(ON)
         before = _args(env)
         plan = _plan(env)
         assert (dropped in plan["notes"]) == note

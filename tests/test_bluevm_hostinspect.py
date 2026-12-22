@@ -138,11 +138,15 @@ def test_bluevm_hostinspect_read_only(tmp_path, euid):
         "etc_cmdline": (env.hostfs,),
         "grub_cmdline": (env.hostfs,),
         "mkconfig_cmdline": (env.hostfs,),
+        "link_problem": (env.hostfs, "entry-format", "/boot"),
+        "damaged_args_problem": (env.hostfs, "entry-format", "/boot", {"entry": "a=*"}),
+        "write_cmdline_advice": (),
         "cmdline_problems": (env.hostfs,),
         "parse_grubby_info": ("index=0\n",),
         "kernel_present": (env.hostfs, NEWEST),
         "installed_kernels": (env.hostfs,),
         "boot_snapshot": (env,),
+        "unreadable_defaults": (hostinspect.boot_snapshot(env),),
         "pci_devices": (env.hostfs,),
         "function_state": (env.hostfs, RTX),
         "drm_connectors": (env.hostfs,),
@@ -306,8 +310,10 @@ def test_bluevm_hostinspect_cmdline_files(tmp_path, caplog):
     assert hostinspect.mkconfig_cmdline(env.hostfs) == ["rhgb", "quiet", "x=1"]
     assert _warnings(caplog) == []
     _grub_defaults(builder, 'GRUB_CMDLINE_LINUX="no end\n')
-    assert hostinspect.grub_cmdline(env.hostfs) is None
-    assert _warnings(caplog) == ["Could not parse /etc/default/grub: No closing quotation"]
+    with caplog.at_level(logging.INFO, logger="virtinst"):
+        assert hostinspect.grub_cmdline(env.hostfs) is None
+    assert "Could not parse /etc/default/grub: No closing quotation" in caplog.messages
+    assert _warnings(caplog) == []
     assert hostinspect.mkconfig_cmdline(env.hostfs) == []
     builder.remove("/etc/default/grub")
     assert hostinspect.grub_cmdline(env.hostfs) is None

@@ -2742,6 +2742,31 @@ def test_bluevm_txn_open_record_in_the_preview(hosts, ops):
     _run(user, *OTHER_CHANGE, wanted=hostcli.EXIT_NEEDS_ROOT)
 
 
+def test_bluevm_txn_unsafe_records_in_the_preview(hosts, ops):
+    # Whoever can write to the records can forge them, so nothing is changed
+    # by them, by an emergency exit either; and it is no "unexpected error"
+    _exits(ops)
+    env = hosts()
+    _apply(env, *MIXED)
+    path = "/var/lib/bluevm"
+    os.chmod(_local(env, path), 0o775)
+    for argv in (OTHER_CHANGE, EXIT_A):
+        for option in ("--dry-run", "--yes"):
+            code, out, err = fakes.assert_read_only(env, [argv[0], option, "--json"])
+            assert (code, err) == (hostcli.EXIT_REFUSED, "")
+            [refusal] = json.loads(out)["plan"]["refusals"]
+            assert refusal["code"] == "records-unreadable"
+            assert refusal["message"] == path + " is not safe to use: its group can write to it."
+            assert refusal["advice"] == (
+                "Check %s: it and the directories above it have to belong to root, and nobody "
+                "else may write to them." % path
+            )
+    # A user cannot change anything, and is told about root as always
+    _run(_as_user(env), *OTHER_CHANGE, wanted=hostcli.EXIT_NEEDS_ROOT)
+    os.chmod(_local(env, path), 0o755)
+    _apply(env, *OTHER_CHANGE)
+
+
 @pytest.mark.usefixtures("ops")
 @pytest.mark.parametrize("state", ["applying", "invalid"])
 def test_bluevm_txn_open_record_after_the_preview(hosts, state):

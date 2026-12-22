@@ -13,8 +13,9 @@ gives every place back what it had, because that call is the undo. What
 only root can read adds refusals and changes no decision.
 
 setupcheck.check_iommu_params() repeats the rules for what every user can
-read, names the same commands, and asks setup_refusals() before it offers
-this one.
+read, and names the same commands. What keeps a command away it takes from
+here: boot_problems(), general_refusals(), and before it offers this
+command setup_refusals().
 
 docs/rancangan/FASE4-BLUEVM-HOST.md, section 6.1, has the design.
 """
@@ -45,6 +46,8 @@ _ADDED = {
     "intel": ("intel_iommu=on", "intel_iommu=on,igfx_off", "iommu=pt"),
 }
 _PASSTHROUGH = "iommu=pt"
+# The settings of its key that --iommu-pt replaces
+_NO_PASSTHROUGH = ([], ["iommu=off"])
 
 _GRUB_DEFAULTS = "/etc/default/grub"
 _ETC_CMDLINE = "/etc/kernel/cmdline"
@@ -52,6 +55,10 @@ _BLS_ENTRIES = "/boot/loader/entries"
 _RESCUE_KERNEL = "/boot/vmlinuz-0-rescue-"
 # The variable of _GRUB_DEFAULTS that grubby changes
 _GRUB_ARGS = "GRUB_CMDLINE_LINUX"
+# The code of the problem that root could not read the boot entries
+_UNREADABLE = "entries-unreadable"
+# The code of the refusal because the default boot entry is the rescue entry
+RESCUE_DEFAULT = "rescue-default"
 
 
 def setup_iommu_operation():
@@ -154,15 +161,14 @@ class IOMMUSnapshot:
     boot, of /etc/kernel/cmdline (None without it) and of
     GRUB_CMDLINE_LINUX.
     mkconfig: the arguments that grub2-mkconfig writes into every boot
-    entry; file_problems: the FileProblems of these two files. Both are
-    empty with any of the reasons, because nobody needs them then.
-    reasons, notes, complete: as in BootSnapshot.
+    entry, none with any of the reasons, because nobody needs them then.
+    problems: boot_problems(). reasons, notes, complete: as in BootSnapshot,
+    but complete is also False when root could not read the entries.
     entries: a list of BootEntry, or None when they are not known, as
-    without root and with any of the reasons; entries_error: why root could
-    not read them. default_index: as in BootSnapshot. damaged: the ids of
-    the entries that grubby would damage.
-    general: the refusals that have nothing to do with kernel parameters:
-    inside a container, and because of unfinished transactions.
+    without root and with any of the reasons. default_index: as in
+    BootSnapshot.
+    general: the refusal inside a container. unfinished: those for the
+    records of other runs, which the engine adds to every plan itself.
     """
 
     __slots__ = (
@@ -173,15 +179,14 @@ class IOMMUSnapshot:
         "etc_kernel_cmdline",
         "grub_cmdline_linux",
         "mkconfig",
-        "file_problems",
+        "problems",
         "reasons",
         "notes",
         "complete",
         "entries",
-        "entries_error",
         "default_index",
-        "damaged",
         "general",
+        "unfinished",
     )
 
     def __init__(
@@ -193,15 +198,14 @@ class IOMMUSnapshot:
         etc_kernel_cmdline=None,
         grub_cmdline_linux=None,
         mkconfig=(),
-        file_problems=(),
+        problems=(),
         reasons=(),
         notes=(),
         complete=True,
         entries=None,
-        entries_error=None,
         default_index=None,
-        damaged=(),
         general=(),
+        unfinished=(),
     ):
         self.vendor = vendor
         self.firmware_table_present = firmware_table_present
@@ -210,30 +214,39 @@ class IOMMUSnapshot:
         self.etc_kernel_cmdline = etc_kernel_cmdline
         self.grub_cmdline_linux = grub_cmdline_linux
         self.mkconfig = mkconfig
-        self.file_problems = file_problems
+        self.problems = problems
         self.reasons = reasons
         self.notes = notes
         self.complete = complete
         self.entries = entries
-        self.entries_error = entries_error
         self.default_index = default_index
-        self.damaged = damaged
         self.general = general
+        self.unfinished = unfinished
+
+    @property
+    def blocked(self):
+        """The refusals that have nothing to do with kernel parameters"""
+        return [*self.general, *self.unfinished]
 
 
 def _entry_path(entry_id):
     return "%s/%s.conf" % (_BLS_ENTRIES, entry_id)
 
 
-def _damaged_entries(hostfs, entries):
+def _entry_problems(hostfs, entries):
     """
-    The ids of the entries that grubby would damage. It does not see the
-    arguments of an entry with a tab after "options", and loses them; and it
-    writes the arguments of two such lines into both of them.
+    The FileProblems of the ``entries`` that are a link or that grubby would
+    damage. It does not see the arguments of an entry with a tab after
+    "options", and loses them; it writes the arguments of two such lines
+    into both of them; and not every argument comes back as it was.
     """
-    damaged = []
+    problems = []
+    misread = []
+    written = {}
     for entry in entries:
         name = entry.entry_id or ""
+        link = hostinspect.link_problem(hostfs, "entry-format", _entry_path(name))
+        problems += [link] if link else []
         options = []
         try:
             lines = hostfs.read_bytes(_entry_path(name)).split(b"\n")
@@ -242,24 +255,91 @@ def _damaged_entries(hostfs, entries):
             log.info("Could not read the boot entry %s: %s", printable(name), e)
         whole = len(options) == 1 and bool(_setting(entry.args, "root"))
         if not whole or os.path.basename(name) != name:
-            damaged.append(name)
-    return damaged
+            misread.append(printable(name))
+        else:
+            written[name] = options[0].decode("utf-8", errors="replace").partition("options")[2]
+    if misread:
+        message = _(
+            "grubby would damage these boot entries, because it does not read their arguments "
+            "right: %(entries)s"
+        ) % {"entries": ", ".join(misread)}
+        advice = _(
+            "Compare 'sudo grubby --info=ALL' with the files in %(path)s. Each needs one line "
+            "that starts with 'options', a space and all arguments, root= among them."
+        ) % {"path": _BLS_ENTRIES}
+        problems.append(hostinspect.FileProblem("entry-format", message, advice))
+    # sed writes the new line, and has its own use for these characters
+    damaged = hostinspect.damaged_args_problem(
+        hostfs, "entry-format", _BLS_ENTRIES, written, lost="\\&"
+    )
+    return problems + ([damaged] if damaged else [])
+
+
+def _seed_problem(entries, default_index, ignored=()):
+    """
+    The FileProblem of a missing /etc/kernel/cmdline, or None. grubby makes
+    it from the last entry, which can be old, and the next kernel takes its
+    arguments from there. So the default entry must have the same ones, but
+    for those with a key in ``ignored``.
+    """
+    source = entries[-1]
+    default = next((entry for entry in entries if entry.index == default_index), entries[0])
+    parts = []
+    for entry, other in ((source, default), (default, source)):
+        only = [arg for arg in entry.args if arg not in other.args and _key(arg) not in ignored]
+        # A variable such as $tuned_params is for GRUB, not for the kernel
+        only = [arg for arg in only if not arg.startswith("$")]
+        if only:
+            parts.append("%s: %s" % (printable(entry.entry_id), printable(" ".join(only))))
+    if not parts:
+        return None
+    message = _(
+        "%(path)s does not exist, and grubby would create it from the last boot entry. The next "
+        "installed kernel would get the parameters of that entry, which differ from those of the "
+        "default one: %(settings)s"
+    ) % {"path": _ETC_CMDLINE, "settings": "; ".join(parts)}
+    advice = hostinspect.write_cmdline_advice()
+    return hostinspect.FileProblem("kernel-cmdline-missing", message, advice)
+
+
+def boot_problems(env, boot):
+    """
+    The FileProblems because of which no grubby command may run on the host
+    of the BootSnapshot ``boot`` before somebody repairs them. With a reason
+    there is at most the one that is this reason: grubby is of no use then.
+    """
+    if boot.reasons:
+        problem = hostinspect.unreadable_defaults(boot)
+        return [problem] if problem else []
+    problems = hostinspect.cmdline_problems(env.hostfs)
+    if env.privileged and boot.entries is None:
+        message = _("The boot entries cannot be read: %(error)s") % {"error": boot.default_error}
+        advice = _("Find out why 'sudo grubby --info=ALL' fails.")
+        problems.append(hostinspect.FileProblem(_UNREADABLE, message, advice))
+    found = _entry_problems(env.hostfs, boot.entries or [])
+    if boot.entries and not found and boot.etc_kernel_cmdline is None:
+        # What differs in the keys of the IOMMU has refusals of its own
+        seed = _seed_problem(boot.entries, boot.default_index, hostinspect.IOMMU_KEYS)
+        found = [seed] if seed else []
+    return problems + found
+
+
+def _in_container(env):
+    refusal = txn.container_refusal(env)
+    return [refusal] if refusal else []
 
 
 def _unfinished(env):
+    """The refusals that the engine adds to every plan for the records of other runs"""
+    return txn.plan_refusals(env, txn.TxStore(env), OPERATION, txn.Plan(OPERATION))
+
+
+def general_refusals(env):
     """
-    The refusals of the engine because of open and invalid records: without
-    root only of those that the journal lists as open
+    The refusals that have nothing to do with kernel parameters: inside a
+    container, and because of unfinished transactions
     """
-    store = txn.TxStore(env)
-    try:
-        found = store.records() if env.privileged else store.journal()
-    except (txn.JournalUnreadable, OSError) as e:
-        log.info("Could not look for unfinished transactions: %s", e)
-        return []
-    if not env.privileged:
-        found = [entry for entry in found if entry["state"] in txn.OPEN_STATES]
-    return txn.blocking_refusals(found, [KernelArgsStep.kind], overlapping_only=False)
+    return _in_container(env) + _unfinished(env)
 
 
 def inspect_iommu(env, _args=None):
@@ -267,11 +347,8 @@ def inspect_iommu(env, _args=None):
     hostfs = env.hostfs
     state = hostinspect.iommu_state(hostfs)
     boot = hostinspect.boot_snapshot(env)
-    container = txn.container_refusal(env)
+    problems = boot_problems(env, boot)
     usable = not boot.reasons
-    # With a reason these may not be the entries that the host boots
-    entries = boot.entries if usable else None
-    unread = env.privileged and usable and entries is None
     return IOMMUSnapshot(
         state.vendor,
         firmware_table_present=state.table_present,
@@ -280,15 +357,15 @@ def inspect_iommu(env, _args=None):
         etc_kernel_cmdline=boot.etc_kernel_cmdline,
         grub_cmdline_linux=boot.grub_cmdline_linux,
         mkconfig=hostinspect.mkconfig_cmdline(hostfs) if usable else [],
-        file_problems=hostinspect.cmdline_problems(hostfs) if usable else [],
+        problems=problems,
         reasons=boot.reasons,
         notes=boot.notes,
-        complete=boot.complete,
-        entries=entries,
-        entries_error=boot.default_error if unread else None,
+        complete=boot.complete and _UNREADABLE not in [problem.code for problem in problems],
+        # With a reason these may not be the entries that the host boots
+        entries=boot.entries if usable else None,
         default_index=boot.default_index,
-        damaged=_damaged_entries(hostfs, entries or ()),
-        general=[container] if container else [],
+        general=_in_container(env),
+        unfinished=_unfinished(env),
     )
 
 
@@ -313,10 +390,15 @@ def plan_setup_iommu(snapshot, iommu_pt=False):
         step, notes = planner.decide()
     except _Refused as e:
         refusals += e.refusals
-        return txn.Plan(OPERATION, refusals=refusals, complete_view=snapshot.complete)
+        return txn.Plan(
+            OPERATION, notes=snapshot.notes, refusals=refusals, complete_view=snapshot.complete
+        )
     refusals += planner.refusals
     notes += planner.dropped_note(step)
     if step is None:
+        notes += snapshot.notes
+        # With a change this is a refusal
+        notes += [each.message for each in snapshot.problems if each.code == _UNREADABLE]
         return txn.Plan(OPERATION, notes=notes, refusals=refusals, complete_view=snapshot.complete)
     warnings = []
     if _PASSTHROUGH in step.add:
@@ -330,7 +412,7 @@ def plan_setup_iommu(snapshot, iommu_pt=False):
         OPERATION,
         changes=[step.change(_entry_lines(snapshot.entries or ()))],
         steps=[step],
-        notes=notes + [_("The change takes effect after a restart.")] + list(snapshot.notes),
+        notes=[*notes, _("The change takes effect after a restart."), *snapshot.notes],
         warnings=warnings,
         refusals=refusals,
         reboot_required=True,
@@ -343,7 +425,14 @@ def setup_refusals(env):
     The refusals of "setup-iommu" for the host as it is, also those of the
     engine: whoever offers the command asks here first
     """
-    return plan_setup_iommu(inspect_iommu(env)).refusals or _unfinished(env)
+    snapshot = inspect_iommu(env)
+    refusals = plan_setup_iommu(snapshot).refusals
+    return [*snapshot.blocked, *refusals[len(snapshot.general) :]]
+
+
+def lost_at_restart(env):
+    """(message, advice) when the IOMMU is on and a restart may turn it off, else None"""
+    return _Planner(inspect_iommu(env), iommu_pt=False).lost_at_restart()
 
 
 def _entry_lines(entries):
@@ -388,31 +477,34 @@ class _Planner:
 
     def decide(self):
         """
-        (the KernelArgsStep, []), or (None, the notes that say why nothing
-        has to change). Look at refusals afterwards.
+        (the KernelArgsStep, the notes about it), or (None, the notes that
+        say why nothing has to change). Look at refusals afterwards.
         """
         if self.vendor not in _OFF:
             text = _("This CPU is neither from AMD nor from Intel; bluevm-host cannot set it up.")
             raise _Refused(txn.Refusal("cpu-unsupported", text))
         step, note = self._start_iommu()
         self._check_change(step, self._way_out())
-        notes = [note]
+        lost = self.lost_at_restart()
+        notes = list(lost or [note])
         if self.iommu_pt:
             step, note = self._add_passthrough(step)
             self._check_change(step, _without_passthrough())
             notes.append(note)
         if step is None:
             return None, [note for note in notes if note]
+        self._check_new_cmdline()
         self._check_grub_defaults(step)
-        return step, []
+        return step, list(lost or ())
 
     def dropped_note(self, step):
         """
         The note that a later grub2-mkconfig drops an added argument, one of
         ``step`` or an earlier one, because grubby cannot write it into
-        /etc/default/grub
+        /etc/default/grub. setup-iommu does not see that the entries lost it:
+        /etc/kernel/cmdline can still have it.
         """
-        if _GRUB_ARGS in self.places or self.snapshot.reasons:
+        if _GRUB_ARGS in self.places or self.snapshot.reasons or self.lost_at_restart():
             return []
         lists = [*self.places.values(), step.add if step else []]
         dropped = [
@@ -427,7 +519,52 @@ class _Planner:
             "it that way, so a later grub2-mkconfig writes the boot entries without "
             "%(parameters)s."
         ) % {"parameters": " ".join(dropped)}
-        return [text + " " + _("Then run setup-iommu again.")]
+        if self.refusals or self.snapshot.blocked or self.snapshot.problems:
+            return [text]
+        command = _shown_command([], _updated([], [], dropped))
+        return [text + " " + _("Then run '%(command)s'.") % {"command": command}]
+
+    def lost_at_restart(self):
+        """
+        (message, advice) when the IOMMU is on, but not after a later start,
+        else None: the default boot entry, or the files, from which a new
+        kernel gets its arguments, have other ones than this boot. Those
+        were typed into the boot menu, or a rollback took them out again.
+        """
+        snapshot = self.snapshot
+        if self.vendor not in _OFF or not snapshot.group_count or snapshot.reasons:
+            return None
+        entry = self.default_entry
+        stays = entry is None or self._turns_on(entry.args)
+        # Also with GRUB_CMDLINE_LINUX_DEFAULT, which is no place of grubby
+        lists = [*self.files, *filter(None, [snapshot.mkconfig])]
+        configured = any(self._turns_on(args) for args in lists)
+        if stays and (configured or not self.files):
+            return None
+        text = _(
+            "The IOMMU is on, but a restart or a new kernel may turn it off, because other kernel "
+            "parameters are configured: %(settings)s"
+        ) % {"settings": self._settings(self._covered(), [] if stays else [entry])}
+        rescue = not stays and _is_rescue(entry.kernel)
+        if entry is None or (stays == configured and not rescue):
+            return text, _("Restart the computer.") + " " + self._then_run()
+        refusals = [*snapshot.blocked, *self._hindrances()]
+        if refusals:
+            return text, " ".join(refusal.advice for refusal in refusals)
+        if rescue:
+            return text, self._other_default() + " " + self._then_run()
+        # After a restart they still differ, and setup-iommu changes only
+        # what is the same everywhere
+        return text, self._way_out(stale=True)
+
+    def _turns_on(self, args):
+        """True when the IOMMU is on after a start with ``args``"""
+        if self.snapshot.group_count and not _starts_iommu(self.vendor, self.booted):
+            # A default of the kernel did it, or an argument that is there twice
+            if _has_word(self.booted, "on") and not _has_word(args, "on"):
+                return False
+            return not REMOVABLE & (set(args) - set(self.booted))
+        return _starts_iommu(self.vendor, args)
 
     # Which arguments change
 
@@ -473,23 +610,36 @@ class _Planner:
             entry = self.default_entry
             if entry is not None and _setting(entry.args, "iommu") != [_PASSTHROUGH]:
                 command = _shown_command([], [_PASSTHROUGH])
-                self._refuse_entries("entries-differ", _run_advice(command), [entry], ["iommu"])
+                self._refuse_default(_run_advice(command), ["iommu"])
             if booted == [_PASSTHROUGH]:
                 return step, _("iommu=pt is already set.")
             return step, _(
                 "Restart to apply the kernel parameters: iommu=pt is configured, but this boot "
                 "was started without it."
             )
-        if any(setting != booted for setting in settings) or booted not in ([], ["iommu=off"]):
+        if any(setting != booted for setting in settings) or booted not in _NO_PASSTHROUGH:
             code = "entries-differ"
             if any(set(setting) - {"iommu=off"} for setting in settings):
                 code = "existing-value"
             if any(len(setting) > 1 for setting in settings):
                 code = "duplicate-args"
-            self._refuse(code, _without_passthrough(), ["iommu"])
+            self._refuse(code, self._passthrough_advice(booted, files), ["iommu"])
         step = step or KernelArgsStep()
         remove = step.remove + [arg for arg in booted if arg not in step.remove]
         return KernelArgsStep(step.add + [_PASSTHROUGH], remove, step.replaced), None
+
+    def _passthrough_advice(self, booted, files):
+        """How to come to the same iommu= everywhere; ``booted``, ``files``: the settings of now"""
+        lost = self.lost_at_restart()
+        if lost:
+            return lost[1]
+        if booted != [_PASSTHROUGH] or files[1:] != files[:-1] or files[0] not in _NO_PASSTHROUGH:
+            return _without_passthrough()
+        # Only this boot has it, as after a rollback, or only the entries
+        entry = self.default_entry
+        if entry is not None and _setting(entry.args, "iommu") == [_PASSTHROUGH]:
+            return _run_advice(_shown_command([], [_PASSTHROUGH]))
+        return _("Restart the computer.") + " " + self._then_run()
 
     def _is_configured(self, args):
         """True when a restart with ``args`` turns the IOMMU on and loses no igfx_off"""
@@ -509,7 +659,7 @@ class _Planner:
             self.refusals = self._hindrances()
         entry = self.default_entry
         if entry is not None and not self._is_configured(entry.args):
-            self._refuse_entries("entries-differ", self._way_out(stale=True), [entry])
+            self._refuse_default(self._way_out(stale=True))
         if self.vendor == "amd":
             present = [arg for arg in _OFF["amd"] if arg in self.booted]
             return _(
@@ -539,10 +689,23 @@ class _Planner:
             if code in codes:
                 self._refuse_entries(code, advice, codes[code], step.keys)
         entry = self.default_entry
-        if entry is None or self.snapshot.group_count:
-            return
-        if not _starts_iommu(self.vendor, step.changed(entry.args)):
-            self._refuse_entries("entries-differ", self._way_out(), [entry])
+        if entry is not None and (
+            _is_rescue(entry.kernel) or not self._turns_on(step.changed(entry.args))
+        ):
+            lost = self.lost_at_restart()
+            self._refuse_default(lost[1] if lost else self._way_out())
+
+    def _check_new_cmdline(self):
+        """
+        Refuse when grubby would create /etc/kernel/cmdline with other
+        arguments than the default entry has. boot_problems() leaves out
+        those of the IOMMU; without a refusal the keys of the change are the
+        same in every entry, but maybe not the others.
+        """
+        if self.entries and self.snapshot.etc_kernel_cmdline is None:
+            seed = _seed_problem(self.entries, self.snapshot.default_index)
+            if seed:
+                self._add_refusal(self._until(seed.code, seed.message, seed.advice))
 
     def _check_grub_defaults(self, step):
         """Refuse a ``step`` that takes the last argument out of GRUB_CMDLINE_LINUX"""
@@ -556,14 +719,16 @@ class _Planner:
 
     def _hindrances(self):
         """The refusals of a host whose arguments bluevm-host cannot change, whatever they are"""
-        snapshot = self.snapshot
-        refusals = []
-        reasons = list(snapshot.reasons)
-        if hostinspect.REASON_NO_ENTRIES in reasons:
-            reasons.remove(hostinspect.REASON_NO_ENTRIES)
+        reasons = self.snapshot.reasons
+        if self.snapshot.problems:
+            return [
+                self._until(problem.code, problem.message, problem.advice)
+                for problem in self.snapshot.problems
+            ]
+        if reasons == [hostinspect.REASON_NO_ENTRIES]:
             text = _("grubby lists no boot entry, so /boot is empty or not mounted.")
             advice = _("Mount /boot, so that 'sudo grubby --info=ALL' lists the boot entries.")
-            refusals.append(self._until(hostinspect.REASON_NO_ENTRIES, text, advice))
+            return [self._until(hostinspect.REASON_NO_ENTRIES, text, advice)]
         if reasons == [hostinspect.REASON_KERNELOPTS]:
             text = _(
                 "A boot entry takes its parameters from the variable $kernelopts, and grubby "
@@ -573,59 +738,72 @@ class _Planner:
                 "command": "sudo grep -r kernelopts " + _BLS_ENTRIES
             }
             advice = self._by_tool() + " " + advice
-            refusals.append(txn.Refusal(hostinspect.REASON_KERNELOPTS, text, advice))
-        elif reasons:
+            return [txn.Refusal(hostinspect.REASON_KERNELOPTS, text, advice)]
+        if reasons:
             text = _("bluevm-host cannot change kernel parameters on this host (%(reasons)s).")
             text %= {"reasons": ", ".join(reasons)}
-            refusals.append(txn.Refusal("backend", text, self._by_tool()))
-        if refusals:
-            return refusals
-        for problem in snapshot.file_problems:
-            refusals.append(self._until(problem.code, problem.message, problem.advice))
-        if snapshot.entries_error:
-            text = _("The boot entries cannot be read: %(error)s") % {
-                "error": snapshot.entries_error
-            }
-            advice = _("Find out why 'sudo grubby --info=ALL' fails.")
-            refusals.append(self._until("entries-unreadable", text, advice))
-        if snapshot.damaged:
-            text = _(
-                "grubby would damage these boot entries, because it does not read their "
-                "arguments right: %(entries)s"
-            ) % {"entries": ", ".join(printable(name) for name in snapshot.damaged)}
-            advice = _(
-                "Compare 'sudo grubby --info=ALL' with the files in %(path)s. Each needs one line "
-                "that starts with 'options', a space and all arguments, root= among them."
-            ) % {"path": _BLS_ENTRIES}
-            refusals.append(self._until("entry-format", text, advice))
-        return refusals
+            return [txn.Refusal("backend", text, self._by_tool())]
+        return []
 
     def _until(self, code, text, advice):
         """The refusal ``code`` of a host on which this command works after a repair"""
+        return txn.Refusal(code, text, advice + " " + self._then_run())
+
+    def _then_run(self):
         command = "sudo bluevm-host " + OPERATION + (" --iommu-pt" if self.iommu_pt else "")
-        advice += " " + _("Then run '%(command)s'.") % {"command": command}
-        return txn.Refusal(code, text, advice)
+        return _("Then run '%(command)s'.") % {"command": command}
+
+    def _other_default(self):
+        """How to choose a default boot entry that is not the rescue entry"""
+        kernels = [entry.kernel for entry in self.entries if entry.kernel]
+        kernel = next((kernel for kernel in kernels if not _is_rescue(kernel)), "...")
+        return _("Choose another default boot entry, for example with '%(command)s'.") % {
+            "command": "sudo grubby --set-default=" + shlex.quote(printable(kernel))
+        }
 
     def _most_urgent(self, refusal):
         """
         [``refusal``], or else what keeps every change away: the advice of
-        ``refusal`` holds a grubby command
+        ``refusal`` holds a grubby command, which must not run in a container,
+        before an unfinished transaction is closed, or on files that it
+        would damage
         """
+        if self.snapshot.blocked:
+            return self._hindrances()
         return self._hindrances() or [refusal]
 
     def _refuse(self, code, advice, keys=None):
         """Raise the refusal ``code`` with the settings of the places for ``keys``"""
         raise _Refused(*self._most_urgent(self._argument_refusal(code, advice, (), keys)))
 
-    def _refuse_entries(self, code, advice, entries, keys=None):
+    def _add_refusal(self, refusal):
         """
-        Add the refusal ``code`` with the settings of ``entries``, unless
-        there is one already: its advice may solve this one too
+        Add what only root can see, unless there is a refusal already: its
+        advice may solve this one too
         """
         if not self.refusals:
-            advice += " " + _("'sudo grubby --info=ALL' shows the boot entries.")
-            refusal = self._argument_refusal(code, advice, entries, keys)
             self.refusals = self._most_urgent(refusal)
+
+    def _refuse_entries(self, code, advice, entries, keys=None):
+        """_add_refusal() for ``code`` with the settings of ``entries``"""
+        advice += " " + _("'sudo grubby --info=ALL' shows the boot entries.")
+        self._add_refusal(self._argument_refusal(code, advice, entries, keys))
+
+    def _refuse_default(self, advice, keys=None):
+        """
+        Add the refusal of a default boot entry that would not have the right
+        arguments. The change does not reach the rescue entry, and a command
+        for every entry would take its old arguments, the way back, from it.
+        """
+        entry = self.default_entry
+        if not _is_rescue(entry.kernel):
+            self._refuse_entries("entries-differ", advice, [entry], keys)
+            return
+        text = _(
+            "The default boot entry is the rescue entry, and setup-iommu leaves the kernel "
+            "parameters of that one as they are."
+        )
+        self._add_refusal(self._until(RESCUE_DEFAULT, text, self._other_default()))
 
     def _argument_refusal(self, code, advice, entries, keys):
         """The refusal ``code`` with the settings that are in the way"""
@@ -965,7 +1143,7 @@ class KernelArgsStep(txn.Step):
         lists += [args for args in (now.cmdline, now.grub) if args]
         if (
             hostinspect.cmdline_problems(env.hostfs)
-            or _damaged_entries(env.hostfs, entries)
+            or _entry_problems(env.hostfs, entries)
             or any(self.mismatch(args) for args in lists)
         ):
             # The planner saw nothing of this, but package managers could
@@ -1138,17 +1316,50 @@ class KernelArgsStep(txn.Step):
             for place, args in self._parts(now).items()
             if args is not None and self._stage(place, args) is None
         ]
-        if found or self._is_undone(now):
-            return found
-        # The inverse call would damage what somebody wrote into these files
-        return self._file_problems(env, now)
+        # The inverse call would damage what somebody wrote into the files
+        return found or self._file_problems(env, now)
 
     def _file_problems(self, env, now):
-        """The FileProblems of what the undo leaves there, as texts"""
+        """
+        The FileProblems of what the undo leaves there, as texts; none when
+        it has nothing to call grubby for
+        """
+        if self._is_undone(now):
+            return []
         problems = hostinspect.cmdline_problems(env.hostfs)
         if self.before["cmdline"] is None and self._is_leftover(now.cmdline):
             problems = [each for each in problems if each.code != "kernel-cmdline-format"]
+        problems += _entry_problems(env.hostfs, now.entries.values())
         return [problem.message + " " + problem.advice for problem in problems]
+
+    def _earlier(self):
+        """{place: its arguments before the change}, for every place that was there"""
+        earlier = {entry["id"]: entry["args"] for entry in self.before["entries"]}
+        earlier[_ETC_CMDLINE] = self.before["cmdline"] or []
+        earlier[_GRUB_ARGS] = self.before["grub"]
+        return earlier
+
+    def _lost(self, now):
+        """
+        Texts about the arguments with other keys that are gone. They count
+        only right after a failed change: the rpm lock has kept the package
+        managers away, so the change took them. Later anybody may have.
+        """
+        text = _(
+            "%(place)s has lost kernel parameters that bluevm-host did not mean to change. Write "
+            "them back: %(parameters)s"
+        )
+        earlier = self._earlier()
+        problems = []
+        for place, args in self._parts(now).items():
+            if args is None:
+                continue
+            others = [arg for arg in earlier[place] if _key(arg) not in self.keys]
+            lost = [arg for arg in others if arg not in args]
+            if lost:
+                names = {"place": printable(place), "parameters": printable(_command_line(lost))}
+                problems.append(text % names)
+        return problems
 
     def _compared(self, place, args):
         """What a message says about ``place``, whose arguments are ``args`` now"""
@@ -1156,9 +1367,7 @@ class KernelArgsStep(txn.Step):
         before = " ".join(self.given_back)
         if place != _GRUB_ARGS and not _setting(args, "root"):
             # More than the arguments of the step is lost
-            earlier = {entry["id"]: entry["args"] for entry in self.before["entries"]}
-            earlier[_ETC_CMDLINE] = self.before["cmdline"]
-            now, before = _command_line(args), _command_line(earlier[place])
+            now, before = _command_line(args), _command_line(self._earlier()[place])
         return {
             "place": printable(place),
             "now": printable(now) or _("none"),
@@ -1247,9 +1456,11 @@ class KernelArgsStep(txn.Step):
         wrong += self._later_entries(now)
         text = _("%(place)s does not have its earlier kernel parameters.")
         problems = self._problems(env, text, wrong)
-        if _GRUB_ARGS in wrong:
-            # The form of the file can be why grubby left it as it was
-            problems += self._file_problems(env, now)
+        # The form of a file can be why grubby did not change it, and the
+        # command of manual_undo() must not run before it is repaired
+        problems += self._file_problems(env, now)
+        if self.transaction is not None and self.transaction.record["state"] == "restoring":
+            problems += self._lost(now)
         if self.before["cmdline"] is None and now.cmdline is not None:
             if self._is_seed(now.cmdline):
                 text = _("%(path)s, which grubby created during the change, is still there.")
@@ -1281,15 +1492,19 @@ class KernelArgsStep(txn.Step):
         return commands
 
     def state_lines(self, env):
+        if self.before is None:
+            return [_("Nothing was changed.")]
         none = _("none")
         lines = [
             _("Before the change: %s") % (" ".join(self.given_back) or none),
             _("After the change: %s") % (" ".join(self.add) or none),
         ]
-        for place, args in self._parts(_BootState(env)).items():
-            now = _("not known") if args is None else " ".join(self._touched(args)) or none
-            lines.append("%s: %s" % (place, now))
-        return lines
+        now = _BootState(env)
+        for place, args in self._parts(now).items():
+            found = _("not known") if args is None else " ".join(self._touched(args)) or none
+            lines.append("%s: %s" % (place, found))
+        # The commands that follow in the preview would damage these files
+        return lines + self._file_problems(env, now)
 
     def history_lines(self):
         titles = (

@@ -1554,6 +1554,18 @@ def test_bluevm_hooks_remove_beside_its_own(hosts, monkeypatch, operation, text)
     _applied(env, *REMOVE)
 
 
+def test_bluevm_hooks_remove_beside_unsafe_records(hosts):
+    # Others than root can write to the records, so nothing goes by them:
+    # only the way out by hand is left
+    env = hosts(_installed)
+    txn.TxStore(env).ensure_layout()
+    os.chmod(_local(env, "/var/lib/bluevm"), 0o775)
+    code, _out, err = fakes.assert_read_only(env, REMOVE)
+    assert code == hostcli.EXIT_ERROR
+    assert "/var/lib/bluevm is not safe to use: its group can write to it." in err
+    assert BY_HAND_LINE in err
+
+
 # When remove-hooks fails, the hook stays, and so does whatever is wrong with
 # it. The user must not be left without the command that removes it.
 

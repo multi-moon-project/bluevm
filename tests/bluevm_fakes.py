@@ -2114,6 +2114,12 @@ class FakeGrubby:
     Without root, grubby sees no entries, and only a call that names a
     kernel exits 1.
 
+    It is a shell script that works on words, in / because bluevm-host runs
+    it there: a word that is a pattern becomes the names that match it, and
+    blanks in quotes become one space. sed writes the line of an entry and
+    of GRUB_CMDLINE_LINUX, where "&" stands for the old line and a backslash
+    is lost, as it is where the shell reads /etc/kernel/cmdline.
+
     script() sets what the state file /.fake/grubby.json holds:
     fail: calls that exit 1 for root too, "info" and "default-index".
     update_failures: one item per coming update call: None lets it work, 0
@@ -2197,7 +2203,21 @@ class FakeGrubby:
         """The arguments of an entry, with the value that grubenv has for $kernelopts"""
         value = self._load()["kernelopts"] or "$kernelopts"
         args = entry["options"].split()
-        return " ".join(value if arg == "$kernelopts" else arg for arg in args).split()
+        args = " ".join(value if arg == "$kernelopts" else arg for arg in args).split()
+        return self._expanded(args)
+
+    def _expanded(self, words):
+        """``words`` after a shell in / put the names that match in place of each pattern"""
+        found = []
+        for word in words:
+            names = []
+            if set(word) & set("*?["):
+                pattern = glob.escape(self.env.root) + "/" + word.lstrip("/").replace("[^", "[!")
+                start = "/" if word.startswith("/") else ""
+                paths = sorted(glob.glob(pattern))
+                names = [start + os.path.relpath(path, self.env.root) for path in paths]
+            found += names or [word]
+        return found
 
     def default_index(self, entries):
         """The index of the default entry, or -1 when it names none"""
@@ -2247,9 +2267,15 @@ class FakeGrubby:
             text = re.sub(r"(^|\s)%s(\s|$|=\S*)" % item.partition("=")[0], " ", text)
         return text.split() + list(add)
 
+    @staticmethod
+    def _by_sed(line, new):
+        """What "s/^.*/<new>/" makes of ``line``; escapes such as \\n are not known here"""
+        return re.sub(r"\\(.)|&", lambda match: match.group(1) or line, new)
+
     def _set_options(self, entry, args):
+        new = "options " + " ".join(args)
         lines = [
-            "options " + " ".join(args) if re.match(r"options(\s|$)", line) else line
+            self._by_sed(line, new) if re.match(r"options(\s|$)", line) else line
             for line in self._read(entry["path"]).split("\n")
         ]
         self._write(entry["path"], "\n".join(lines))
@@ -2283,17 +2309,16 @@ class FakeGrubby:
 
     def _update_grub_defaults(self, remove, add):
         """
-        The new value goes between double quotes as it is, and "&" stands
-        for the old line as in every sed command, so a value with quotes or
-        "&" breaks the file
+        The new value goes between double quotes as it is, so a value with
+        quotes breaks the file, and so does one with "&"
         """
         text = self._read(self.GRUB_DEFAULTS) or ""
-        args = self._sourced(text).split()
+        args = self._expanded(self._sourced(text).split())
         if not args:
             return
         new = 'GRUB_CMDLINE_LINUX="%s"' % " ".join(self.update_args(args, remove, add))
         lines = [
-            new.replace("&", line) if line.startswith("GRUB_CMDLINE_LINUX=") else line
+            self._by_sed(line, new) if line.startswith("GRUB_CMDLINE_LINUX=") else line
             for line in text.split("\n")
         ]
         self._write(self.GRUB_DEFAULTS, "\n".join(lines))
@@ -2317,7 +2342,10 @@ class FakeGrubby:
         errors += self._update_entries(chosen, data, remove, add, limit)
         text = self._read(self.CMDLINE)
         if text is not None:
-            args = text.split("\n")[0].split()
+            # "read" without -r: a backslash also joins two lines
+            line = re.match(r"(?:\\.|[^\\\n])*", text, re.DOTALL).group()
+            line = re.sub(r"\\(.)", lambda match: match.group(1).strip("\n"), line, flags=re.DOTALL)
+            args = self._expanded(line.split())
         elif entries:
             args = self._args(entries[-1])
         else:

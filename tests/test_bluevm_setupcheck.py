@@ -317,9 +317,17 @@ FIXTURES = {
         None,
     ),
     "intel-empty-grub-active": (
-        _iommu_fixture("intel", booted="intel_iommu=on", grub=None, groups=True),
+        _iommu_fixture(
+            "intel", booted="intel_iommu=on", grub=None, entry="intel_iommu=on", groups=True
+        ),
         {},
         None,
+    ),
+    # A normal user does not see that the boot entry has no intel_iommu=on
+    "intel-only-booted": (
+        _iommu_fixture("intel", booted="intel_iommu=on", grub="intel_iommu=on", groups=True),
+        {"iommu-params": [WARNING]},
+        {},
     ),
     "amd-only-grub-argument": (
         lambda builder: (
@@ -656,6 +664,11 @@ INTEL_RESTART = (
     "started with other parameters."
 )
 INTEL_REFUSED = "VT-d is off, and bluevm-host does not change the settings that exist for it:"
+LOST = (
+    "The IOMMU is on, but a restart or a new kernel may turn it off, because other kernel "
+    "parameters are configured: %s"
+)
+RESTART_AND_SETUP = "Restart the computer. Then run 'sudo bluevm-host setup-iommu'."
 ENTRY_DIFFERS = (
     "The IOMMU is off, and a restart does not apply the configured kernel parameters, because the "
     "default boot entry has other ones:"
@@ -700,15 +713,34 @@ ON_IGFX_OFF = "intel_iommu=on,igfx_off"
 # and of GRUB_CMDLINE_LINUX), the finding, (what grubby has to remove, what
 # it has to set)). None: there is no such file, or the variable is empty,
 # which is no place then (R-04). The findings:
-# active: the kernel made IOMMU groups. firmware: the ACPI table is missing.
+# active: the kernel made IOMMU groups. lost: the same, but no file has what
+# the next start needs for that. firmware: the ACPI table is missing.
 # inactive: no argument explains that there are no groups.
 # setup: setup-iommu makes the change. refused: it does not.
 # restart: the files are right already.
 IOMMU_RULES = {
+    "amd-active": ("amd", ("", None, ""), "active", ("", "")),
+    "intel-active": ("intel", (ON, None, ON), "active", ("", "")),
+    # Only one file has it, but the boot entry may have it too
+    "amd-active-one-file": ("amd", ("", "iommu=off", ""), "active", ("", "")),
+    "intel-active-one-file": ("intel", (ON, ON, OFF), "active", ("", "")),
+    # The kernel turned VT-d on by itself
+    "intel-active-default": ("intel", ("", None, ""), "active", ("", "")),
+    # GRUB_CMDLINE_LINUX and GRUB_CMDLINE_LINUX_DEFAULT have it
+    "intel-active-twice": ("intel", (ON + " " + ON, ON + " " + ON, ON), "active", ("", "")),
+    "amd-lost": ("amd", ("", None, "iommu=off"), "lost", ("iommu=off", "")),
+    "amd-lost-etc": (
+        "amd",
+        ("iommu=pt", "amd_iommu=off", "iommu=off"),
+        "lost",
+        ("amd_iommu=off iommu=off", ""),
+    ),
+    "intel-lost": ("intel", (ON, None, ""), "lost", ("", ON)),
+    "intel-lost-etc": ("intel", (ON, OFF, "iommu=off " + ON), "lost", ("iommu=off", ON)),
+    "intel-lost-default": ("intel", ("", None, OFF), "lost", ("", ON)),
+    "intel-lost-twice": ("intel", (ON + " " + ON, None, ""), "lost", ("", ON)),
     # The arguments do not matter
-    "amd-active": ("amd", ("", None, "iommu=off"), "active", ("", "")),
     "amd-firmware": ("amd", ("iommu=off", None, "iommu=off"), "firmware", ("", "")),
-    "intel-active": ("intel", ("", None, OFF), "active", ("", "")),
     "intel-firmware": ("intel", ("", None, ON), "firmware", ("", "")),
     "other-cpu": ("other", ("iommu=off", None, ""), "other", ("", "")),
     # AMD: nothing turns it off
@@ -834,6 +866,12 @@ IOMMU_RULES = {
         "refused",
         ("intel_iommu", ON),
     ),
+    "intel-bare-key": (
+        "intel",
+        ("intel_iommu", None, "intel_iommu"),
+        "refused",
+        ("intel_iommu", ON),
+    ),
     "intel-off-booted": ("intel", (OFF, None, ""), "refused", ("intel_iommu", ON)),
     "intel-off-configured": ("intel", ("", OFF, OFF), "refused", ("intel_iommu", ON)),
     # Intel: twice in one place, also when one of the two is "on"
@@ -908,7 +946,12 @@ IOMMU_RULES = {
         ("", ON_IGFX_OFF),
     ),
     "intel-no-grub-active": ("intel", (ON, None, None), "active", ("", "")),
-    "intel-no-grub-active-other": ("intel", ("intel_iommu=on,sm_on", "", None), "active", ("", "")),
+    "intel-no-grub-active-other": (
+        "intel",
+        ("intel_iommu=on,sm_on", "intel_iommu=on,sm_on", None),
+        "active",
+        ("", ""),
+    ),
     "intel-no-grub-inactive": ("intel", (ON, ON, None), "inactive", ("", "")),
     "intel-no-grub-refused": ("intel", (OFF, ON + " " + OFF, None), "refused", ("intel_iommu", ON)),
     "other-no-grub": ("other", ("iommu=pt", None, None), "other", ("", "")),
@@ -995,7 +1038,7 @@ ENTRY_RULES = {
     "intel-igfx-off": ("intel", ("", None, ON), (IGFX_OFF, ""), "stale", ("", ON_IGFX_OFF), ""),
     "intel-stale-older-entries": (
         "intel",
-        ("", None, ON),
+        ("", ON, ON),
         ("", "quiet iommu=off iommu.strict=1 " + IGFX_OFF),
         "stale",
         ("iommu=off", ON_IGFX_OFF),
@@ -1091,14 +1134,21 @@ def _iommu_answers(vendor, places, finding, change, entry=None, others=""):
         detail = "The IOMMU is off, and this CPU is neither from AMD nor from Intel."
         answer = (ERROR, detail, None, None)
     else:
-        assert finding == "active"
+        assert finding in ("active", "lost")
         needs = {
             "amd": "No kernel parameter is needed.",
             "intel": "The kernel parameters need no change.",
         }
         types = "Default domain type of the IOMMU groups: DMA-FQ (translated) for 11 groups."
         answer = (OK, "The IOMMU is on. %s\n%s" % (needs[vendor], types), None, None)
-    return dict.fromkeys(("user", "root", "ostree"), answer)
+    answers = dict.fromkeys(("user", "root", "ostree"), answer)
+    if finding == "lost":
+        detail = LOST % "; ".join(settings("").split("\n")[1:]) + "\n" + types
+        answers["user"] = (WARNING, detail, RESTART_AND_SETUP, None)
+        # Root sees that a restart changes nothing: the boot entries have the
+        # arguments of this boot
+        answers["root"] = (WARNING, detail, by_command, None)
+    return answers
 
 
 def _with_mkconfig(answers, dropped):
@@ -1117,7 +1167,7 @@ def _with_mkconfig(answers, dropped):
 def _iommu_host(tmp_path, vendor, places, finding):
     """The host of a row, as root and without root: (root, user, builder)"""
     facts = dict(zip(("booted", "etc", "grub"), places))
-    facts.update(table=finding not in ("firmware", "other"), groups=finding == "active")
+    facts.update(table=finding not in ("firmware", "other"), groups=finding in ("active", "lost"))
     root, builder = _host(tmp_path, _iommu_fixture(vendor, **facts))
     return root, fakes.make_env(tmp_path, euid=1000), builder
 
@@ -1139,12 +1189,14 @@ def test_bluevm_setupcheck_iommu_rules(tmp_path, name):
         _boot_entries(builder, places[1] if places[2] is None else places[2], places[0])
     assert _facts(_one(root, "iommu-params")) == answers["root"]
     # Root that cannot read the default entry is told what the user is told,
-    # but setup-iommu has to see the entries
+    # but without the entries no command may change them
     for call in ("default-index", "info"):
         fakes.FakeGrubby(root).script(fail=[call])
         facts = _facts(_one(root, "iommu-params"))
-        if call == "info" and finding == "setup":
-            assert (facts[0], facts[3]) == (ERROR, None)
+        if call == "info" and finding in ("setup", "refused", "restart"):
+            assert (facts[0], facts[3]) == (answers["user"][0], None)
+            assert "Find out why 'sudo grubby --info=ALL' fails." in facts[2]
+            assert "--update-kernel" not in facts[2]
         else:
             assert facts == answers["user"], call
     builder.write("/run/ostree-booted", "")
@@ -1279,8 +1331,9 @@ def _iommu_in_memory(monkeypatch, vendor):
     monkeypatch.setattr(hostinspect, "etc_cmdline", lambda _hostfs: facts["etc"])
     monkeypatch.setattr(hostinspect, "grub_cmdline", lambda _hostfs: facts["grub"])
     monkeypatch.setattr(hostinspect, "mkconfig_cmdline", lambda _hostfs: facts["grub"])
-    monkeypatch.setattr(hostinspect, "cmdline_problems", lambda _hostfs: [])
     monkeypatch.setattr(hostinspect, "boot_snapshot", lambda _env: facts["boot"])
+    monkeypatch.setattr(bootargs, "boot_problems", lambda _env, _boot: [])
+    monkeypatch.setattr(bootargs, "general_refusals", lambda _env: [])
     monkeypatch.setattr(bootargs, "setup_refusals", lambda _env: [])
     env = SimpleNamespace(hostfs=None)
 
@@ -1511,17 +1564,20 @@ def test_bluevm_setupcheck_iommu_last_grub_argument(tmp_path, args):
 @pytest.mark.parametrize("groups", [True, False])
 @pytest.mark.parametrize("booted", ["", "iommu=pt"])
 def test_bluevm_setupcheck_iommu_broken_grub_file(tmp_path, caplog, booted, groups):
-    # Every read of such a file prints a warning on stderr, so the check
-    # reads it once, and once more only when it needs the boot backend. That
-    # is not known then, so nothing is said about grub2-mkconfig.
+    # The checks read such a file several times, but only the result of
+    # "boot-backend" speaks about it, nothing on stderr. The boot backend is
+    # not known then, so nothing is said about grub2-mkconfig.
     env, builder = _host(tmp_path, _iommu_fixture("amd", booted=booted, groups=groups))
     builder.write("/etc/default/grub", 'GRUB_CMDLINE_LINUX="rhgb\n')
     with caplog.at_level(logging.WARNING, logger="virtinst"):
         detail = _one(env, "iommu-params").detail
-    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    reads = 1 if groups and not booted else 2
-    assert warnings == ["Could not parse /etc/default/grub: No closing quotation"] * reads
+        backend = _one(env, "boot-backend")
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
     assert "grub2-mkconfig" not in detail
+    assert backend.detail.endswith(
+        "A shell cannot read /etc/default/grub, for example because a quotation mark is missing."
+    )
+    assert backend.advice == "Repair /etc/default/grub."
 
 
 def test_bluevm_setupcheck_iommu_firmware(tmp_path):
