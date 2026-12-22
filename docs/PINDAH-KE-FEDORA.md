@@ -737,7 +737,7 @@ rpm -qa | grep -i -E 'nvidia|akmod'; dnf repolist --enabled; lspci -nnk -d 10de:
   - **Before part C**, the rescue entry of the GRUB menu is started once, because setup-vfio rebuilds the image of every installed kernel.
   - **A second way in**, ready before part C: the text console (Ctrl+Alt+F3, log in with the Fedora user name and password; back with Ctrl+Alt+F2, or Ctrl+Alt+F1 if that stays dark), tried once with the owner beforehand; or SSH from another computer, which means enabling `sshd`, a host change under rule 6 (keep it on the local network and turn it off afterwards). Keep the monitor on the motherboard output.
   - Record each result as "terverifikasi di hardware nyata" with the date, kernel, libvirt version, BIOS version and BIOS settings. Part J's tool transcripts feed S13.
-- **Later, for the Windows install.** virtio-win is not in the Fedora repositories: the stable ISO is at https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso.
+- **For the wizard, before part D of the checklist and for the Windows install.** The wizard needs the Windows 11 ISO and the virtio-win ISO. virtio-win is not in the Fedora repositories: the stable ISO is at https://fedorapeople.org/groups/virt/virtio-win/direct-downloads/stable-virtio/virtio-win.iso.
 
 ### 4.9 Recording the Fedora environment
 
@@ -778,7 +778,7 @@ Setelah pesan pertama, Claude bekerja seperti di Windows. Rinciannya tidak diula
    - **SSH**, hanya kalau kamu punya komputer lain: masuk ke PC ini dari komputer itu lewat jaringan rumah. Menyalakan SSH mengubah Fedora (membuka layanan login di jaringan), jadi Claude hanya melakukannya dengan izinmu, dan mematikannya lagi setelah selesai.
 
    Hasil checklist juga dipakai untuk bagian S13. Jangan pernah menjalankan `virsh nodedev-detach` ([alasannya](#libvirt-menyuruh-melepas-gpu-secara-manual)).
-6. **Uji passthrough pertama dan Windows 11.** Setelah checklist: VM Windows 11 lewat wizard, driver resmi NVIDIA di dalam VM, Looking Glass, dan pemeriksaan fitur keamanan Windows (Secure Boot, TPM, VBS, dan HVCI) ([daftar di PROGRESS](PROGRESS.md#rencana-kerja-sampai-pindah-ke-fedora)). Kabel monitor kedua ke RTX 3070 Ti baru dicolok setelah VFIO siap (lihat [Tahap 9](PANDUAN-DUALBOOT.md#langkah-bluevm-berikutnya)).
+6. **Uji passthrough pertama dan Windows 11.** Setelah checklist: VM Windows 11 lewat wizard, driver resmi NVIDIA di dalam VM, Looking Glass, dan pemeriksaan fitur keamanan Windows (Secure Boot, TPM, VBS, dan HVCI) ([daftar di PROGRESS](PROGRESS.md#rencana-kerja-sampai-pindah-ke-fedora)). Setelah driver NVIDIA terpasang di Windows, dua langkah checklist (bagian F nomor 2 dan 4) diulang, untuk memastikan kartunya tetap sehat setiap kali VM dimatikan. Kabel monitor kedua ke RTX 3070 Ti baru dicolok setelah VFIO siap (lihat [Tahap 9](PANDUAN-DUALBOOT.md#langkah-bluevm-berikutnya)).
 
 Keputusan yang masih menunggumu ada di [Butuh keputusan pemilik](PROGRESS.md#butuh-keputusan-pemilik). Sampai kamu memutuskan, Claude memakai pilihan paling hati-hati yang tertulis di rancangan. Dua keputusan dari perpindahan ini sudah dijawab pada 22 Desember 2026:
 
