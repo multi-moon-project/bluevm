@@ -459,16 +459,17 @@ def check_iommu_params(env, _conn):
         status = STATUS_ERROR
         detail = _("The IOMMU is off, and this CPU is neither from AMD nor from Intel.")
     added = _present(_IOMMU_ADDED.get(state.vendor, ()), places.values())
-    kept = hostinspect.mkconfig_cmdline(env.hostfs)
-    added = [arg for arg in added if arg not in kept]
     if added and _GRUB_ARGS not in places:
         boot = boot or hostinspect.boot_snapshot(env)
         if not boot.reasons:
-            detail += "\n" + _(
-                "GRUB_CMDLINE_LINUX in /etc/default/grub is empty or not set, and grubby leaves "
-                "it that way, so a later grub2-mkconfig writes the boot entries without "
-                "%(parameters)s."
-            ) % {"parameters": " ".join(added)}
+            kept = hostinspect.mkconfig_cmdline(env.hostfs)
+            added = [arg for arg in added if arg not in kept]
+            if added:
+                detail += "\n" + _(
+                    "GRUB_CMDLINE_LINUX in /etc/default/grub is empty or not set, and grubby "
+                    "leaves it that way, so a later grub2-mkconfig writes the boot entries "
+                    "without %(parameters)s."
+                ) % {"parameters": " ".join(added)}
     results = [CheckResult(CHECK_IOMMU_PARAMS, status, title, detail, advice, action)]
     if state.vendor == "amd" and _present(["amd_iommu=on"], places.values()):
         detail = _(

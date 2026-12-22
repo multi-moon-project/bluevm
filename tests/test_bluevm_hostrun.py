@@ -426,7 +426,7 @@ def test_bluevm_hostrun_template_fault_points(tmp_path):
     env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.socket"], mutating=True)
 
 
-def test_bluevm_hostrun_template_package_managers(tmp_path):
+def test_bluevm_hostrun_template_package_managers(tmp_path, caplog):
     env, _builder = _tool_env(tmp_path, "grubby", "dracut", "systemctl")
     handler, calls = _recorder()
     runner = fakes.FakeRunner(env, handlers={"grubby": handler, "dracut": handler})
@@ -450,9 +450,15 @@ def test_bluevm_hostrun_template_package_managers(tmp_path):
     env.runner.run([systemctl, "try-reload-or-restart", "virtqemud.service"], mutating=True)
     runner.run([grubby, "--info=ALL"])
     assert len(scans) == 2
-    # Elsewhere it is logged, and the call goes on
+    # Elsewhere it is logged, and the call goes on. The user reads this line,
+    # so it must not call dracut, kernel-install or grubby a package manager.
     env.phase = "undo"
-    runner.run([grubby, "--update-kernel=ALL", "--args=x"], mutating=True)
+    with caplog.at_level(logging.WARNING, logger="virtinst"):
+        runner.run([grubby, "--update-kernel=ALL", "--args=x"], mutating=True)
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == [
+        "Programs that work on boot files run during undo: ['kernel-install (pid 4242)']"
+    ]
     assert calls == [[grubby, "--info=ALL"], [grubby, "--update-kernel=ALL", "--args=x"]]
     # The default scan finds nothing
     env.package_scan = getattr(hostrun, "_nothing_busy")

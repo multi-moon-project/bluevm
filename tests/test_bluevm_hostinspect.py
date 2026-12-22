@@ -385,7 +385,7 @@ def test_bluevm_hostinspect_boot_snapshot_root(tmp_path, caplog):
     assert [entry.args for entry in boot.entries] == [ENTRY_ARGS] * 4
     assert [entry.index for entry in boot.entries] == [0, 1, 2, 3]
     assert boot.entries[0].initrd == "/boot/initramfs-%s.img $tuned_initrd" % NEWEST
-    assert (boot.default_index, boot.default_error) == (0, None)
+    assert (boot.default_index, boot.default_error, boot.default_advice) == (0, None, None)
     assert boot.etc_kernel_cmdline == ENTRY_ARGS
     assert boot.grub_cmdline_linux == ["rhgb", "quiet"]
     assert [kernel.kver for kernel in boot.kernels] == [NEWEST, MIDDLE, OLDEST]
@@ -633,6 +633,11 @@ GRUB_DEFAULTS = {
     ),
     "broken-file": (_set_grub('GRUB_DEFAULT="saved\n'), "/etc/default/grub could not be read"),
 }
+SAVED_ADVICE = (
+    "Set GRUB_DEFAULT=saved in /etc/default/grub, and check that GRUB_CMDLINE_LINUX there has "
+    "all kernel parameters that you need, because the next command writes those of every boot "
+    "entry anew from this file. Then run 'sudo grub2-mkconfig -o /etc/grub2.cfg'."
+)
 
 
 @pytest.mark.parametrize("name", sorted(GRUB_DEFAULTS))
@@ -645,9 +650,19 @@ def test_bluevm_hostinspect_grub_default(tmp_path, name):
     prepare(env, builder)
     boot = hostinspect.boot_snapshot(env)
     assert (boot.default_index, boot.default_error) == (None, error)
+    # Nor does it show the reason, so the advice must not be to call it
+    repair = "Repair /etc/default/grub: a shell cannot read it."
+    assert boot.default_advice == (repair if name == "broken-file" else SAVED_ADVICE)
     # The entries are read all the same, and grubby is not asked for the index
     assert [entry.kernel for entry in boot.entries][-1] == RESCUE_KERNEL
     assert ["/usr/bin/grubby", "--default-index"] not in env.runner.calls
+    # Without root the reason is another one
+    user = hostinspect.boot_snapshot(fakes.make_env(tmp_path, euid=1000))
+    assert (user.default_error, user.default_advice) == ("needs root", None)
+    # Whoever follows the advice has a default entry
+    builder.grub_defaults(GRUB_DEFAULT="saved")
+    boot = hostinspect.boot_snapshot(env)
+    assert (boot.default_index, boot.default_error, boot.default_advice) == (1, None, None)
 
 
 def test_bluevm_hostinspect_grub_savedefault(tmp_path):
@@ -725,6 +740,15 @@ DEFAULT_ERRORS = {
         False,
         "/usr/bin/grubby --info=ALL exited with status 1: fake grubby: --info=ALL failed",
     ),
+    # The failed call is the reason, so nothing is said about GRUB_DEFAULT
+    "info-fails-not-saved": (
+        lambda env, builder: (
+            builder.grub_defaults(GRUB_DEFAULT="0"),
+            fakes.FakeGrubby(env).script(fail=["info"]),
+        ),
+        False,
+        "/usr/bin/grubby --info=ALL exited with status 1: fake grubby: --info=ALL failed",
+    ),
     "info-hangs": (
         _grubby_hangs("--info=ALL", "slow \x1b\n"),
         False,
@@ -785,6 +809,8 @@ def test_bluevm_hostinspect_default_error(tmp_path, name):
     boot = hostinspect.boot_snapshot(env)
     assert boot.default_index is None
     assert boot.default_error == error
+    # Nothing in /etc/default/grub is the reason
+    assert boot.default_advice is None
     assert (boot.entries is not None) is readable
     # The world-readable facts are there all the same
     assert [kernel.kver for kernel in boot.kernels] == [NEWEST, MIDDLE, OLDEST]

@@ -397,9 +397,12 @@ class BootSnapshot:
     names one of entries. None when it is not known.
     default_error: why default_index is None, for messages: "needs root",
     the grubby call that failed with its error text, that the saved default
-    names no entry, that GRUB_DEFAULT is not "saved", or that grubby is
-    missing or was not run on this boot setup. None when default_index is
-    set. It says nothing about the backend.
+    names no entry, that GRUB_DEFAULT is not "saved" or its file cannot be
+    read, or that grubby is missing or was not run on this boot setup. None
+    when default_index is set. It says nothing about the backend.
+    default_advice: how the user repairs /etc/default/grub when that file is
+    why default_index is None, for messages, because no call of grubby shows
+    that. Else None.
     etc_kernel_cmdline: the arguments in /etc/kernel/cmdline, or None
     without that file.
     grub_cmdline_linux: the arguments of GRUB_CMDLINE_LINUX, or None
@@ -427,6 +430,7 @@ class BootSnapshot:
         "default_error",
         "notes",
         "complete",
+        "default_advice",
     )
 
     def __init__(
@@ -443,6 +447,7 @@ class BootSnapshot:
         default_error=None,
         notes=(),
         complete=True,
+        default_advice=None,
     ):
         self.backend = backend
         self.reasons = list(reasons)
@@ -456,6 +461,7 @@ class BootSnapshot:
         self.default_error = default_error
         self.notes = list(notes)
         self.complete = complete
+        self.default_advice = default_advice
 
     def __repr__(self):
         return "<BootSnapshot %s default=%s>" % (self.backend, self.default_index)
@@ -613,47 +619,55 @@ def _uses_kernelopts(hostfs, entries, notes):
 
 def _not_saved(grub_variables):
     """
-    Why GRUB does not start the saved default entry, or None when it does;
+    (error, advice): why GRUB does not start the saved default entry, and
+    how the user changes that; (None, None) when it does.
     ``grub_variables``: those of /etc/default/grub, None when not readable
     """
+    names = {"path": _GRUB_DEFAULTS}
     if grub_variables is None:
-        return _("%(path)s could not be read") % {"path": _GRUB_DEFAULTS}
+        error = _("%(path)s could not be read")
+        return error % names, _("Repair %(path)s: a shell cannot read it.") % names
     value = grub_variables.get("GRUB_DEFAULT")
     if value == "saved":
-        return None
+        return None, None
     if value is None:
-        return _(
+        error = _(
             "GRUB_DEFAULT is not set in %(path)s, so GRUB starts the first entry, not the saved one"
-        ) % {"path": _GRUB_DEFAULTS}
-    return _("GRUB_DEFAULT is '%(value)s' in %(path)s, so GRUB does not start the saved entry") % {
-        "value": printable(value),
-        "path": _GRUB_DEFAULTS,
-    }
+        )
+    else:
+        names["value"] = printable(value)
+        error = _("GRUB_DEFAULT is '%(value)s' in %(path)s, so GRUB does not start the saved entry")
+    advice = _(
+        "Set GRUB_DEFAULT=saved in %(path)s, and check that GRUB_CMDLINE_LINUX there has all "
+        "kernel parameters that you need, because the next command writes those of every boot "
+        "entry anew from this file. Then run 'sudo grub2-mkconfig -o /etc/grub2.cfg'."
+    )
+    return error % names, advice % names
 
 
 def _read_entries(env, grubby, grub_variables):
-    """(entries, default_index, default_error) from grubby, as root"""
+    """(entries, default_index, default_error, default_advice) from grubby, as root"""
     try:
         entries = parse_grubby_info(env.runner.run([grubby, "--info=ALL"]).stdout)
     except _COMMAND_ERRORS as e:
-        return None, None, printable(e)
+        return None, None, printable(e), None
     # grubby answers from the saved entry whatever GRUB_DEFAULT is
-    error = _not_saved(grub_variables)
+    error, advice = _not_saved(grub_variables)
     if error:
-        return entries, None, error
+        return entries, None, error, advice
     try:
         answer = env.runner.run([grubby, "--default-index"]).stdout.strip()
     except _COMMAND_ERRORS as e:
-        return entries, None, printable(e)
+        return entries, None, printable(e), None
     if not answer:
-        return entries, None, _("the saved default entry names no boot entry")
+        return entries, None, _("the saved default entry names no boot entry"), None
     if not _GRUBBY_ANSWER_RE.fullmatch(answer):
         error = _("grubby --default-index printed no index: '%(output)s'")
-        return entries, None, error % {"output": printable(answer)}
+        return entries, None, error % {"output": printable(answer)}, None
     index = int(answer)
     if index not in [entry.index for entry in entries]:
-        return entries, None, _("index %(index)d names no entry") % {"index": index}
-    return entries, index, None
+        return entries, None, _("index %(index)d names no entry") % {"index": index}, None
+    return entries, index, None, None
 
 
 def _owners(env, hostpath):
@@ -716,7 +730,7 @@ def boot_snapshot(env):
         elif owners != {"grubby"}:
             codes.add(REASON_NOT_RPM)
 
-    entries = default_index = None
+    entries = default_index = default_advice = None
     other_tool = codes & {REASON_OSTREE, REASON_SDUBBY, REASON_NOT_RPM}
     if not env.privileged:
         default_error = _("needs root")
@@ -727,7 +741,9 @@ def boot_snapshot(env):
             "reasons": ", ".join(sorted(other_tool))
         }
     else:
-        entries, default_index, default_error = _read_entries(env, grubby, grub_variables)
+        entries, default_index, default_error, default_advice = _read_entries(
+            env, grubby, grub_variables
+        )
         if _uses_kernelopts(hostfs, entries, notes):
             codes.add(REASON_KERNELOPTS)
 
@@ -757,6 +773,7 @@ def boot_snapshot(env):
         default_error,
         notes,
         complete,
+        default_advice,
     )
 
 

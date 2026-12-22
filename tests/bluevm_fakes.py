@@ -485,6 +485,11 @@ class FakeSystemctl:
     failing_reloads: how many coming reloads of a running unit fail with
     exit 1; the unit stays active.
     reloads: the units that were reloaded, in this order.
+
+    Every unit is taken for one that systemd can reload, like
+    virtqemud.service: a reload of one that is not active, or that is only
+    starting, is dropped, and the call exits 0. Any other unit would be
+    restarted instead, and the call would wait for one that is starting.
     """
 
     DEFAULT_UNITS = {

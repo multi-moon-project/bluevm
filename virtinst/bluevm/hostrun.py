@@ -986,7 +986,7 @@ class HostEnv:
         self.cancel = None
         self.inherit_fds = ()
         # Set by the engine for operations that change kernel arguments or
-        # the initramfs: returns the busy package-manager processes
+        # the initramfs: returns the other programs that work on boot files
         self.package_scan = _nothing_busy
         self.runner = field("runner", lambda: RealRunner(self))
 
@@ -1030,7 +1030,7 @@ class HostEnv:
             return
         if self.phase == "apply":
             raise PackageManagerBusy(", ".join(str(item) for item in busy))
-        log.warning("Package managers busy during %s: %s", self.phase, busy)
+        log.warning("Programs that work on boot files run during %s: %s", self.phase, busy)
 
     def fault_point(self, point, path):
         """Tests' FaultPlan hook; nothing in production"""
@@ -1087,7 +1087,7 @@ class HostEnv:
 
 
 def _nothing_busy():
-    """The package_scan of a run that does not watch package managers"""
+    """The package_scan of a run that changes no boot files"""
     return []
 
 

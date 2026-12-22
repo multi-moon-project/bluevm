@@ -389,7 +389,9 @@ def test_bluevm_fakes_systemctl_units(tmp_path):
     error = "Failed to reload-or-try-restart %s: Unit %s not found.\n" % (missing, missing)
     assert run("try-reload-or-restart", missing, mutating=True) == (5, "", error)
 
-    # Units in all states; a reload of one that does not run does nothing
+    # Units in all states; a reload of one that does not run does nothing.
+    # "activating" is not from a recording but from job_type_collapse() of
+    # systemd: only an active or reloading unit gets a job to reload it.
     enabled = {"enabled": 0, "static": 0, "alias": 0, "indirect": 0, "disabled": 1, "masked": 1}
     active = {"active": 0, "reloading": 0, "inactive": 3, "failed": 3, "activating": 3}
     for state, status in enabled.items():

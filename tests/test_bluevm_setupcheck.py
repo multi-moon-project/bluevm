@@ -13,6 +13,7 @@ every registered provider says about it.
 """
 
 import itertools
+import logging
 import os
 import re
 import shlex
@@ -1498,6 +1499,22 @@ def test_bluevm_setupcheck_iommu_last_grub_argument(tmp_path, args):
     _update_all(root, "--args=" + args)
     assert args in fakes.FakeGrubby(root).entries()[0]["options"]
     assert root.hostfs.read_text("/etc/default/grub") == emptied
+
+
+@pytest.mark.parametrize("groups", [True, False])
+@pytest.mark.parametrize("booted", ["", "iommu=pt"])
+def test_bluevm_setupcheck_iommu_broken_grub_file(tmp_path, caplog, booted, groups):
+    # Every read of such a file prints a warning on stderr, so the check
+    # reads it once, and once more only when it needs the boot backend. That
+    # is not known then, so nothing is said about grub2-mkconfig.
+    env, builder = _host(tmp_path, _iommu_fixture("amd", booted=booted, groups=groups))
+    builder.write("/etc/default/grub", 'GRUB_CMDLINE_LINUX="rhgb\n')
+    with caplog.at_level(logging.WARNING, logger="virtinst"):
+        detail = _one(env, "iommu-params").detail
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    reads = 1 if groups and not booted else 2
+    assert warnings == ["Could not parse /etc/default/grub: No closing quotation"] * reads
+    assert "grub2-mkconfig" not in detail
 
 
 def test_bluevm_setupcheck_iommu_firmware(tmp_path):
