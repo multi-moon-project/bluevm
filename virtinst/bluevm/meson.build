@@ -13,6 +13,7 @@ virtinst_bluevm_sources = files(
   'provisioning.py',
   'setupcheck.py',
   'topology.py',
+  'wizard.py',
 )
 
 install_data(

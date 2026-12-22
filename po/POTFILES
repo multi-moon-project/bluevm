@@ -186,6 +186,7 @@ virtinst/bluevm/profile.py
 virtinst/bluevm/provisioning.py
 virtinst/bluevm/setupcheck.py
 virtinst/bluevm/topology.py
+virtinst/bluevm/wizard.py
 virtManager/bluevm/hostcheck.py
 virtManager/bluevm/menu.py
 virtManager/bluevm/window.py
