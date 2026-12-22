@@ -2899,8 +2899,11 @@ def test_bluevm_wizard_create_new_volume(monkeypatch):
     root = ET.fromstring(volume.XMLDesc(0))
     assert root.find("target/format").get("type") == "qcow2"
     assert (volume.info()[1], volume.info()[2]) == (80 * GIB, 0)
-    assert meter.calls[0] == ("start", "Allocating '%s'" % NEW_VOLUME, 80 * GIB)
-    assert meter.calls[-1] == ("end",)
+    # The thread that watches the allocation may add an update after the end
+    assert [call for call in meter.calls if call[0] != "update"] == [
+        ("start", "Allocating '%s'" % NEW_VOLUME, 80 * GIB),
+        ("end",),
+    ]
 
     guest = provisioning.require_bluevm_domain(session.conn, dom).guest
     assert [disk.get_source_path() for disk in guest.devices.disk] == [
