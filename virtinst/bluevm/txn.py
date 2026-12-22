@@ -1581,9 +1581,11 @@ class TxStore:
         except PermissionError:
             raise
         except (HostWriteError, OSError, RecordInvalid) as e:
-            # The directory is missing, or one above it
-            if getattr(e, "reason", None) == "missing" and self.txdir(txid).startswith(e.hostpath):
-                return None
+            # Without the directory, or one above it, there never was a
+            # record here, or somebody removed it by hand (section 11.6)
+            if getattr(e, "reason", None) == "missing":
+                if (self.txdir(txid) + "/").startswith(e.hostpath + "/"):
+                    return None
             return dict(entry, state="invalid", error=str(e))
         if all(_is_temp(name) for name in names):
             return dict(entry, state="interrupted")

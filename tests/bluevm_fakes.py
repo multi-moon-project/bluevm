@@ -41,6 +41,7 @@ import subprocess
 import sys
 import tempfile
 import types
+import xml.etree.ElementTree as ET
 
 import pytest
 
@@ -4100,3 +4101,258 @@ HOST_DEFAULTS += [
         lambda _tmp_path: lambda: hostclient.helper_path(False, prefix="/usr"),
     ),
 ]
+
+
+##############################################
+# Slice S12: a host like the PC of the owner #
+##############################################
+
+B550_XML = os.path.join(utils.DATADIR, "testdriver", "bluevm-b550.xml")
+# The drivers of that PC whose module has another name; pcieport has none
+_B550_MODULES = {"xhci_hcd": "xhci_pci", "piix4_smbus": "i2c_piix4", "pcieport": None}
+
+
+def b550_connect():
+    """An env.connect() of its own on bluevm-b550.xml, which has no VM"""
+    conn = utils.URIs.openconn(reference_uri().replace(REFERENCE_XML, B550_XML))
+    return lambda: conn
+
+
+def fedora_access(_scon, _tcon, _tclass, perms):
+    """env.selinux_access of Fedora 45: no rule for libvirt's hooks, but a permissive domain"""
+    denied = [perm for perm in perms if perm in ("execute", "execute_no_trans", "map")]
+    return hostrun.AccessDecision(denied, permissive=True)
+
+
+class B550(SysfsBuilder):
+    """
+    The reference PC as its owner runs it, see pc(). Real are the PCI
+    functions, their drivers and the IOMMU groups, which bluevm-b550.xml
+    lists, the kernel, the boot entries, the modes, the SSD that has
+    Fedora, the ports and interfaces of the USB devices, and the programs
+    that have the nodes of the graphics card open. Made up are the ids of
+    the USB devices and the numbers of the DRM nodes.
+    """
+
+    KERNELS = ("7.2.11-300.fc45.x86_64",)
+    IGPU = "0000:07:00.0"
+    IGPU_AUDIO = "0000:07:00.1"
+    NVME = "0000:04:00.0"
+    # The SSD that Fedora does not use. It may hold data of the owner.
+    OTHER_NVME = "0000:06:00.0"
+    USB = "0000:07:00.3"
+    CHIPSET_USB = "0000:02:00.0"
+    NIC = "0000:05:00.0"
+    MEMORY_KIB = 32201008
+    GIB = 1 << 30
+    DISK_FREE = {
+        "/": (70 * GIB, 116 * GIB),
+        "/boot": (14 * 10**8, 2 * 10**9),
+        "/boot/efi": (GIB // 2, 600 << 20),
+    }
+    KEYBOARD_ID = (0xFFFE, 0x1001)
+    # Its mouse has a keyboard interface as well
+    MOUSE_ID = (0xFFFE, 0x1002)
+    JOYSTICK_ID = (0xFFFE, 0x1003)
+    # pid -> program: what has the nodes of the card open
+    DESKTOP = {2210: "Xwayland", 2304: "gnome-software", 2511: "ptyxis", 2608: "loupe"}
+    PACKAGE_DAEMON = 1450
+
+    def pc(self, disks=("nvme0n1", "nvme1n1"), rescue=True):
+        """
+        Build the host as it is before blueVM changes anything. ``disks``:
+        the names of Fedora's SSD and of the other one at this start; they
+        are not stable. The real PC has a ``rescue`` entry.
+        """
+        self.write("/etc/machine-id", MACHINE_ID + "\n", mode=0o444)
+        self.write("/etc/os-release", 'NAME="Fedora Linux"\nVERSION_ID=45\nID=fedora\n')
+        self.symlink("/lib", "/usr/lib")
+        self.cpu()
+        self.acpi_table("IVRS")
+        self.grub_defaults()
+        self.write("/etc/kernel/cmdline", self.BOOT_ARGS + " \n")
+        self.mkdir("/etc/libvirt", 0o700)
+        self.mkdir("/etc/modprobe.d")
+        self.mkdir("/etc/dracut.conf.d")
+        self.mkdir("/var/lib")
+        self.mkdir("/var/log")
+        self.mkdir("/var/tmp", 0o1777)
+        for name in ("grubby", "dracut", "lsinitrd", "modprobe", "systemctl", "restorecon"):
+            self.tool(name)
+        for name in ("rpm", "virtqemud"):
+            self.tool(name)
+        self.rpm_lock_file()
+        self._b550_devices()
+        self._b550_disks(*disks)
+        self.meminfo(self.MEMORY_KIB, 27 * 1048576)
+        self.hugepage_pool(1048576)
+        for kver in self.KERNELS:
+            self.kernel(kver)
+        if rescue:
+            self.rescue()
+        self.mkdir("/boot/efi", 0o700)
+        self.mkdir("/boot/efi/EFI/fedora", 0o700)
+        self.selinux("enforcing")
+        self.secure_boot(True)
+        self.write("/proc/1/comm", "systemd\n")
+        self.write("/proc/1/environ", b"TERM=linux\0", mode=0o400)
+        self.process(self.PACKAGE_DAEMON, "dnf5daemon-server", "/usr/bin/dnf5daemon-server")
+        self._boot_state(FIXED_NOW - datetime.timedelta(hours=1))
+        self._desktop()
+
+    def _b550_devices(self):
+        """The PCI tree of bluevm-b550.xml, and what the desktop needs of it"""
+        nodes = {"amdgpu": ("card0", "renderD128"), "nouveau": ("card1", "renderD129")}
+        for device in ET.parse(B550_XML).getroot().findall("device"):
+            pci = device.find("capability[@type='pci']")
+            if pci is None:
+                continue
+            path, driver = device.findtext("path"), device.findtext("driver/name")
+            parent, bdf = path.split("/")[-2:]
+            group = pci.find("iommuGroup")
+            self.pci(
+                bdf,
+                int(pci.find("vendor").get("id"), 16),
+                int(pci.find("product").get("id"), 16),
+                int(pci.findtext("class"), 16),
+                driver=driver,
+                module=_B550_MODULES.get(driver, driver),
+                boot_vga=driver == "amdgpu" if driver in nodes else None,
+                group=None if group is None else int(group.get("number")),
+                drm=nodes.get(driver, ()),
+                parent=parent if parent in self.devpaths else None,
+            )
+            assert self.devpaths[bdf] == path
+        self.write("/sys/kernel/iommu_groups/2/type", "identity\n")
+        self.drm_connector("card0", "HDMI-A-1", "connected", self.IGPU)
+        self.drm_connector("card1", "DP-1", "disconnected", self.RTX)
+        keys = "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe"
+        keyboard, mouse, other = (3, 1, 1, keys), (3, 1, 2, ""), (3, 0, 0, "")
+        self.usb_device(self.CHIPSET_USB, "5", *self.KEYBOARD_ID, [keyboard, mouse, other])
+        self.usb_device(self.CHIPSET_USB, "10", *self.JOYSTICK_ID, [other])
+        self.usb_device(self.USB, "2", *self.MOUSE_ID, [keyboard, mouse, other])
+
+    def _b550_disks(self, fedora, other):
+        """Fedora on one SSD; the other one has a partition that Fedora does not know"""
+        esp, boot, root = ["%sp%d" % (fedora, number) for number in (1, 2, 3)]
+        self.block(fedora, self.NVME, (esp, boot, root), devnum="259:0")
+        self.block(other, self.OTHER_NVME, (other + "p1",), devnum="259:4")
+        self.block("zram0", None, devnum="251:0")
+        for disk, name in ((fedora, "nvme-FEDORA_1"), (other, "nvme-OTHER_2")):
+            self.symlink("/dev/disk/by-id/" + name, "/dev/" + disk)
+            self.symlink("/dev/disk/by-id/%s-part1" % name, "/dev/%sp1" % disk)
+        self.btrfs(self.ROOT_UUID, [root])
+        vfat = "rw,fmask=0077,dmask=0077"
+        self.mountinfo(
+            [
+                (60, 1, "0:30", "/root", "/", "btrfs", "/dev/" + root, "rw,subvol=/root"),
+                (61, 60, "0:30", "/home", "/home", "btrfs", "/dev/" + root, "rw,subvol=/home"),
+                (62, 60, "259:2", "/", "/boot", "ext4", "/dev/" + boot, "rw"),
+                (63, 62, "259:1", "/", "/boot/efi", "vfat", "/dev/" + esp, vfat),
+                (64, 60, "0:40", "/", "/dev/hugepages", "hugetlbfs", "hugetlbfs", "rw,pagesize=2M"),
+            ]
+        )
+        self.mounts(
+            [
+                ("/dev/" + root, "/", "btrfs", "rw,subvol=/root"),
+                ("/dev/" + root, "/home", "btrfs", "rw,subvol=/home"),
+                ("/dev/" + boot, "/boot", "ext4", "rw"),
+                ("/dev/" + esp, "/boot/efi", "vfat", vfat),
+                ("hugetlbfs", "/dev/hugepages", "hugetlbfs", "rw,pagesize=2M"),
+            ]
+        )
+        self.mkdir("/dev/hugepages")
+        self.swaps([("/dev/zram0", "partition", 8388604)])
+
+    def process(self, pid, comm, exe=None, opened=()):
+        """A process of the host, with the files ``opened``; its links are texts, as in procfs"""
+        self.write("/proc/%d/comm" % pid, comm + "\n")
+        links = [("exe", exe)] if exe else []
+        links += [("fd/%d" % number, path) for number, path in enumerate(opened)]
+        for name, target in links:
+            local = self.local("/proc/%d/%s" % (pid, name))
+            self._parents("/proc/%d/%s" % (pid, name))
+            if os.path.lexists(local):
+                os.unlink(local)
+            os.symlink(target, local)
+
+    def _desktop(self):
+        """The programs of the desktop open the nodes of every card that has some"""
+        for pid, name in self.DESKTOP.items():
+            self.remove("/proc/%d" % pid)
+            nodes = sorted(os.listdir(self.local("/dev/dri")))
+            cards = [node for node in nodes if self._node_owner(node) == self.RTX]
+            self.process(pid, name, opened=["/dev/dri/" + node for node in cards])
+
+    def _node_owner(self, node):
+        link = os.readlink(self.local("/sys/class/drm/" + node))
+        return re.findall(r"[0-9a-f]{4}(?::[0-9a-f]{2}){2}\.[0-7]", link)[-1]
+
+    def pci_inventory(self):
+        """Without the two functions that have no IOMMU group; no driver changes there"""
+        inventory = {}
+        for bdf, devpath in sorted(self.devpaths.items()):
+            link = self.local(devpath + "/iommu_group")
+            if os.path.lexists(link):
+                names = ("vendor", "device", "class")
+                values = [int(_root_text(self, devpath + "/" + name), 16) for name in names]
+                inventory[bdf] = (*values, int(os.path.basename(os.readlink(link))))
+        return inventory
+
+    def simulate_reboot(self, now):
+        super().simulate_reboot(now)
+        self._blacklist()
+        self._desktop()
+
+    def _blacklist(self):
+        """
+        No module of module_blacklist= gets a device. REBOOT_RULES only know
+        what vfio_pci there means.
+        """
+        args = _root_text(self, "/proc/cmdline").split()
+        values = [arg.partition("=")[2] for arg in args if arg.startswith("module_blacklist=")]
+        names = values[-1].split(",") if values else []
+        for bdf, devpath in list(self.devpaths.items()):
+            link = self.local(devpath + "/driver/module")
+            if os.path.lexists(link) and os.path.basename(os.readlink(link)) in names:
+                self.rebind(bdf, None)
+
+    def dnf_kernel(self, kver):
+        """
+        What "dnf upgrade" does with a new kernel: the boot entry of
+        kernel-install and an image that dracut builds with the
+        configuration of the host. Of four kernels the oldest goes
+        (installonly_limit=3), never the running one or the rescue entry.
+        """
+        self.simulate_kernel_update(kver)
+        image, _errors = FakeDracut(self.env).build(kver)
+        path = "/boot/initramfs-%s.img" % kver
+        mtime = os.lstat(self.local("/boot/vmlinuz-" + kver)).st_mtime
+        self.write(path, image.to_bytes(), mode=0o600)
+        os.utime(self.local(path), (mtime, mtime))
+        running = _root_text(self, "/proc/sys/kernel/osrelease").strip()
+        kernels = [entry["kver"] for entry in FakeGrubby(self).entries()]
+        kernels = [each for each in kernels if not each.startswith("0-rescue-")]
+        for old in list(reversed(kernels))[: max(0, len(kernels) - 3)]:
+            if old != running:
+                self.remove_kernel(old)
+
+    def remove_kernel(self, kver):
+        """What the removal of a kernel package takes away"""
+        for path in (
+            "/boot/vmlinuz-" + kver,
+            "/boot/initramfs-%s.img" % kver,
+            "/boot/loader/entries/%s-%s.conf" % (MACHINE_ID, kver),
+            "/usr/lib/modules/" + kver,
+        ):
+            self.remove(path)
+
+
+def b550_env(path, **kwargs):
+    """
+    make_env() with what only the PC of the owner has: its SELinux policy,
+    its free disk space and its libvirt; ``path``/root is a B550 host
+    """
+    kwargs.setdefault("selinux_access", fedora_access)
+    kwargs.setdefault("disk_free", FakeDiskFree(B550.DISK_FREE))
+    return make_env(path, **kwargs)

@@ -1,0 +1,1729 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+The way through bluevm-host from the first check to the last rollback, with
+every command run by hostcli.main() (sections 12.5 and 14 of
+docs/rancangan/FASE4-BLUEVM-HOST.md).
+
+First come the flow and the read-only matrix of section 12.5 on the reference
+host. The other tests run on a fake host like the PC of the owner
+(bluevm_fakes.B550): the checklist of section 14 in its order, with the exit
+status and the texts that it names, the drills in which a step fails, is
+killed or is cancelled, kernel updates, and what stays when the package is
+removed first. What only the real tools can show, such as the desktop, the
+firmware, the SELinux policy and QEMU, is not here.
+"""
+
+# "== []" also fails for None, and pytest shows what was there instead
+# pylint: disable=use-implicit-booleaness-not-comparison
+
+import contextlib
+import fcntl
+import functools
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import uuid
+import xml.etree.ElementTree as ET
+
+import libvirt
+import pytest
+
+from tests import bluevm_fakes as fakes
+from tests import utils
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
+from virtinst.bluevm import hostcli, hostrun, txn, vfio
+
+RTX = fakes.SysfsBuilder.RTX
+AUDIO = fakes.SysfsBuilder.RTX_AUDIO
+HOOK = hostrun.HOOK_PATH
+VFIO = vfio.VFIO_DRIVER
+BINDING = "gpu-binding:" + RTX
+
+NOT_CONFIRMED = hostcli.EXIT_NOT_CONFIRMED
+WARNINGS = hostcli.EXIT_CHECK_WARNINGS
+ERRORS = hostcli.EXIT_CHECK_ERRORS
+RESTORED = hostcli.EXIT_FAILED_RESTORED
+INCOMPLETE = hostcli.EXIT_RESTORE_INCOMPLETE
+REFUSED = hostcli.EXIT_REFUSED
+NEEDS_ROOT = hostcli.EXIT_NEEDS_ROOT
+PLAN_CHANGED = hostcli.EXIT_PLAN_CHANGED
+BUSY = hostcli.EXIT_BUSY
+
+PAGE_KIB = 2048
+COMPAREDIR = os.path.join(utils.DATADIR, "bluevm", "compare")
+
+
+##############################
+# A host and what runs on it #
+##############################
+
+
+class Check:
+    """
+    What "bluevm-host check" says: the ``text`` on the terminal and the
+    ``results`` of --json, which say the same
+    """
+
+    def __init__(self, text, report):
+        self.text = text
+        self.results = report["results"]
+        for result in self.results:
+            for value in [result["title"], *(result["advice"] or "").splitlines()]:
+                assert value in text, value
+
+    def found(self, check_id):
+        return [result for result in self.results if result["id"] == check_id]
+
+    def status(self, check_id):
+        return [result["status"] for result in self.found(check_id)]
+
+    def problems(self):
+        """The (id, status) of all that is neither OK nor only information"""
+        return [
+            (result["id"], result["status"])
+            for result in self.results
+            if result["status"] not in ("ok", "info")
+        ]
+
+    def actions(self):
+        """What the "Fix" button of the GUI would offer: {check id: subcommand}"""
+        return {result["id"]: result["action"] for result in self.results if result["action"]}
+
+    def advice(self):
+        """What the problems tell the owner to do, in the order of the text"""
+        return [
+            result["advice"]
+            for result in self.results
+            if result["status"] not in ("ok", "info") and result["advice"]
+        ]
+
+
+class Host:
+    """
+    A fake host and the commands that somebody runs on it one after the
+    other. Each gets a HostEnv of its own, as each is a process of its own on
+    a real host; time and random numbers go on from one to the next.
+    """
+
+    def __init__(self, path, builder=fakes.SysfsBuilder, make_env=fakes.make_env, connect=None):
+        self.root = str(path / "root")
+        self._path = path
+        self._make_env = make_env
+        monotonic = fakes.FakeMonotonic()
+        self.seams = {
+            "clock": fakes.FakeClock(),
+            "boottime": fakes.FakeBoottime(),
+            "monotonic": monotonic,
+            "sleep": monotonic.sleep,
+            "rand_hex": fakes.CounterHex(),
+            "connect": connect or fakes.reference_connect(),
+        }
+        # The commands as somebody types them, the tools that they ran, and
+        # those of the calls that change something
+        self.typed = set()
+        self.tools = set()
+        self.changing = set()
+        self.build = builder(self.root, self.env())
+        self.vms = VMs(self)
+
+    def env(self, user=False, answer=None, **seams):
+        """
+        The env of one command: that of root through sudo, or of the ``user``.
+        ``answer`` is typed at its question; None means that it has no
+        terminal.
+        """
+        return self._make_env(
+            self._path,
+            root=self.root,
+            euid=1000 if user else 0,
+            environ={} if user else {"SUDO_UID": "1000"},
+            tty_answers=None if answer is None else [answer],
+            **dict(self.seams, **seams),
+        )
+
+    def call(self, env, *argv, wanted=hostcli.EXIT_OK):
+        """Run bluevm-host in ``env``: (standard output, standard error)"""
+        words = ["<TXID>" if txn.is_txid(word) else word for word in argv]
+        sudo = ["sudo"] if env.privileged else []
+        program = "bluevm-host" if env.code_dir == fakes.CODE_DIR else "./bluevm-host"
+        self.typed.add(" ".join([*sudo, program, *words]))
+        env.faults.record = True
+        code, out, err = fakes.run_cli(env, argv)
+        self.tools |= {os.path.basename(call[0]) for call in env.runner.calls}
+        calls = [item["path"] for item in env.faults.passed if item["point"] == "runner:before"]
+        self.changing.update(calls)
+        assert code == wanted, "%s: exit %s, not %s\n%s%s" % (argv, code, wanted, out, err)
+        return out, err
+
+    def run(self, *argv, wanted=hostcli.EXIT_OK, **kwargs):
+        """Run bluevm-host and return what the terminal shows; ``kwargs`` are those of env()"""
+        return "".join(self.call(self.env(**kwargs), *argv, wanted=wanted))
+
+    def json(self, *argv, wanted=hostcli.EXIT_OK, **kwargs):
+        return json.loads(self.call(self.env(**kwargs), *argv, "--json", wanted=wanted)[0])
+
+    def check(self, wanted=hostcli.EXIT_OK, **kwargs):
+        """Run "check", whose exit status must be ``wanted``"""
+        report = self.json("check", wanted=wanted, **kwargs)
+        return Check(self.run("check", wanted=wanted, **kwargs), report)
+
+    def transactions(self, operation, state="applied"):
+        """The ids of the ``operation`` records with this state in "history", newest first"""
+        rows = [line.split() for line in self.run("history").splitlines()[1:]]
+        return [row[0] for row in rows if row[1:3] == [operation, state]]
+
+    def newest(self, operation, state="applied"):
+        found = self.transactions(operation, state)
+        assert found, "no %s with the state %s" % (operation, state)
+        return found[0]
+
+    def reboot(self):
+        self.vms.power_off()
+        self.build.simulate_reboot(self.seams["clock"]())
+
+    def later(self, minutes):
+        """Time goes by without a command"""
+        self.seams["clock"].advance(60 * minutes)
+        self.seams["boottime"].set(self.seams["boottime"]() + 60 * minutes)
+
+    def local(self, hostpath):
+        return os.path.join(self.root, hostpath.lstrip("/"))
+
+    def read(self, hostpath):
+        with open(self.local(hostpath), encoding="utf-8") as f:
+            return f.read()
+
+    def tree(self):
+        return fakes.host_tree(self.root)
+
+    def drivers(self):
+        """The drivers of the two functions of the RTX, None for a function without one"""
+        links = [self.local("/sys/bus/pci/devices/%s/driver" % bdf) for bdf in (RTX, AUDIO)]
+        return [
+            os.path.basename(os.readlink(link)) if os.path.lexists(link) else None for link in links
+        ]
+
+    def nodes(self):
+        return sorted(os.listdir(self.local("/dev/dri")))
+
+    def pool(self):
+        """HugePages_Total in /proc/meminfo"""
+        return int(re.search(r"(?m)^HugePages_Total: +(\d+)$", self.read("/proc/meminfo")).group(1))
+
+    def ledgers(self):
+        """The files in /run/bluevm/hugepages, or [] without the directory"""
+        path = self.local("/run/bluevm/hugepages")
+        return sorted(os.listdir(path)) if os.path.isdir(path) else []
+
+
+def _bdf(device):
+    """The PCI address of a <hostdev> or of a <disk type="nvme">"""
+    address = device.find("source/address")
+    numbers = [int(address.get(key), 0) for key in ("domain", "bus", "slot", "function")]
+    return "%04x:%02x:%02x.%x" % tuple(numbers)
+
+
+def _drop(parent, *tags):
+    """Remove the children of an XML element that have one of the ``tags``"""
+    for child in [child for child in parent if child.tag in tags]:
+        parent.remove(child)
+
+
+def _pci_device(bdf):
+    parts = re.split("[:.]", bdf)
+    return (
+        "<hostdev mode='subsystem' type='pci' managed='no'><source><address domain='0x%s' "
+        "bus='0x%s' slot='0x%s' function='0x%s'/></source></hostdev>" % tuple(parts)
+    )
+
+
+def _nvme_disk(bdf):
+    parts = re.split("[:.]", bdf)
+    return (
+        "<disk type='nvme' device='disk'><source type='pci' managed='no' namespace='1'><address "
+        "domain='0x%s' bus='0x%s' slot='0x%s' function='0x%s'/></source>"
+        "<target dev='vda' bus='virtio'/></disk>" % tuple(parts)
+    )
+
+
+def _block_disk(path):
+    return (
+        "<disk type='block' device='disk'><source dev='%s'/>"
+        "<target dev='vda' bus='virtio'/></disk>" % path
+    )
+
+
+def _usb_device(numbers):
+    return (
+        "<hostdev mode='subsystem' type='usb' managed='yes'><source><vendor id='0x%04x'/>"
+        "<product id='0x%04x'/></source></hostdev>" % numbers
+    )
+
+
+class VMs:
+    """
+    What libvirt 12.6.0 and QEMU do when a VM starts and ends, as far as
+    blueVM takes part in it: the calls of the installed hook, the test of the
+    passed PCI devices, and the huge pages (F4.2 to F4.4 and F9.19 in
+    FASE4-FAKTA-PLATFORM.md). The VMs are those of the test driver, so
+    "check" sees them.
+    """
+
+    UNMANAGED = (
+        "Requested operation is not valid: Unmanaged PCI device %s must be manually detached "
+        "from the host"
+    )
+    NO_MEMORY = "unable to map backing store for guest RAM: Cannot allocate memory"
+
+    def __init__(self, host):
+        self.host = host
+        self.conn = host.seams["connect"]()
+        # {name of a running VM: its huge pages}, and the lines of the hook
+        self.running = {}
+        self.journal = []
+
+    def kernel(self):
+        return fakes.SimKernel(self.host.root, trusted_uid=os.getuid())
+
+    def define(self, xml):
+        """virsh define; returns the name"""
+        return self.conn.defineXML(xml).name()
+
+    def undefine(self, name):
+        self.conn.lookupByName(name).undefine()
+
+    def dumpxml(self, name):
+        return self.conn.lookupByName(name).XMLDesc(0)
+
+    def hook(self, xml, *args):
+        """
+        Run the installed hook: (its exit status, what it says). Where there
+        is none, libvirt has nothing to call.
+        """
+        path = self.host.local(HOOK)
+        if not os.path.exists(path):
+            return 0, ""
+        assert os.access(path, os.X_OK), "libvirt runs only executable files"
+        hook = fakes.load_hook_copy(path)
+        times = {name: self.host.seams[name] for name in ("monotonic", "sleep", "boottime")}
+        ledger = hook["Ledger"](self.host.root, trusted_uid=os.getuid(), **times)
+        log, out, err = fakes.ListLog(), io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            stdin = io.BytesIO(xml.encode("utf-8"))
+            code = hook["run_hook"]([HOOK, *args], stdin, self.kernel(), ledger, log)
+        assert out.getvalue() == ""
+        self.journal += [text for _level, text in log.lines]
+        return code, err.getvalue()
+
+    def start(self, name):
+        """virsh start: None, or the error that the start is refused with"""
+        return self._start(self.dumpxml(name), self.conn.lookupByName(name).create)
+
+    def create(self, xml):
+        """virsh create: the same for a VM without a definition"""
+        return self._start(xml, lambda: self.conn.createXML(xml, 0))
+
+    def _start(self, xml, create):
+        domain = ET.fromstring(xml)
+        name = domain.findtext("name")
+        pages = int(domain.findtext("memory")) // PAGE_KIB
+        if domain.find("memoryBacking/hugepages") is None:
+            pages = 0
+        code, error = self.hook(xml, name, "prepare", "begin", "-")
+        if code == 0:
+            error = self._device_error(domain)
+        if not error:
+            assert self.hook(xml, name, "start", "begin", "-") == (0, "")
+            if pages > self.kernel().read_pool(PAGE_KIB).available:
+                error = self.NO_MEMORY
+        if error:
+            self._ended(xml, name, "failed")
+            return error
+        create()
+        self.running[name] = pages
+        self._use_pages()
+        assert self.hook(xml, name, "started", "begin", "-") == (0, "")
+        return None
+
+    def _device_error(self, domain):
+        for hostdev in domain.findall("devices/hostdev[@type='pci']"):
+            bdf = _bdf(hostdev)
+            link = self.host.local("/sys/bus/pci/devices/%s/driver" % bdf)
+            if os.path.lexists(link) and os.path.basename(os.readlink(link)) == VFIO:
+                continue
+            # With managed='yes' libvirt takes the device from its driver
+            # now. No test does that to the card while the desktop runs.
+            assert hostdev.get("managed") != "yes", bdf
+            return self.UNMANAGED % bdf
+        return ""
+
+    def _ended(self, xml, name, reason):
+        for operation in ("stopped", "release"):
+            assert self.hook(xml, name, operation, "end", reason) == (0, "")
+
+    def _use_pages(self):
+        self.kernel().set_in_use(PAGE_KIB, sum(self.running.values()))
+
+    def restart_daemon(self):
+        """systemctl restart virtqemud: the VMs go on, and the hook hears of each"""
+        for name in self.running:
+            assert self.hook(self.dumpxml(name), name, "reconnect", "begin", "-") == (0, "")
+
+    def destroy(self, name, hook=True):
+        """virsh destroy; without ``hook`` libvirt calls none, for whatever reason"""
+        xml = self.dumpxml(name)
+        self.conn.lookupByName(name).destroy()
+        del self.running[name]
+        self._use_pages()
+        if hook:
+            self._ended(xml, name, "destroyed")
+
+    def power_off(self):
+        """The computer restarts or loses power: every VM is gone, and no hook runs"""
+        for name in self.running:
+            self.conn.lookupByName(name).destroy()
+        self.running.clear()
+
+
+@pytest.fixture(name="path")
+def _path(tmp_path, monkeypatch):
+    """A directory for hosts, without the waits for a slow disk"""
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    return tmp_path
+
+
+############################
+# The flow of section 12.5 #
+############################
+
+
+def _reference(path, fresh=True):
+    host = Host(path)
+    host.build.reference_host(fresh=fresh)
+    return host
+
+
+def _profile_vm(host, name):
+    """Define the VM of a golden file for the test driver; returns its name"""
+    with open(os.path.join(COMPAREDIR, name), encoding="utf-8") as f:
+        return host.vms.define(f.read().replace('<domain type="kvm">', '<domain type="test">'))
+
+
+def test_bluevm_hostflow_reference(path):
+    # T-11: the first check, the changes, a VM, a check without problems, and
+    # the way back to the very same host
+    host = _reference(path)
+    start = host.tree()
+    assert host.check(ERRORS).actions() == {BINDING: "setup-vfio", "hook": "install-hooks"}
+    assert "Nothing to do." in host.run("setup-iommu", "--yes")
+    host.run("setup-vfio", "--gpu", RTX, "--yes")
+    host.reboot()
+    assert (host.drivers(), host.nodes()) == ([VFIO, VFIO], ["card0", "renderD128"])
+    host.run("install-hooks", "--yes")
+
+    name = _profile_vm(host, "profile-default.xml")
+    pages = [host.pool()]
+    assert host.vms.start(name) is None
+    pages.append(host.pool())
+    host.vms.destroy(name)
+    pages.append(host.pool())
+    assert (pages, host.ledgers()) == ([0, 12288, 0], [])
+
+    assert host.check().problems() == []
+    for _ in range(2):
+        host.run("rollback", "--last", "--yes")
+    host.reboot()
+    assert host.tree() == start
+
+
+def test_bluevm_hostflow_configured(path):
+    # The fake hosts of the other tests that are "configured" are what the
+    # commands make of a fresh one, down to the last file
+    host = _reference(path)
+    host.run("setup-vfio", "--yes")
+    host.reboot()
+    host.run("install-hooks", "--yes")
+    (path / "other").mkdir()
+    assert host.tree() == _reference(path / "other", fresh=False).tree()
+
+
+########################
+# The read-only matrix #
+########################
+
+DRY = "--dry-run"
+# Subcommand -> the arguments of each run that changes nothing. TXID stands
+# for a setup-vfio.
+READ_ONLY = {
+    "check": [(), ("--setup-only",)],
+    "history": [(), ("TXID",)],
+    "hugepages": [
+        ("status",),
+        ("alloc", "--profile", "default", DRY),
+        ("alloc", "--profile", "balanced", DRY),
+        ("alloc", "--gib", "2", "--page-size", "2M", DRY),
+        ("free", DRY),
+        ("free", "--stale", DRY),
+    ],
+    "install-hooks": [(DRY,), ("--from-source", DRY)],
+    "remove-hooks": [(DRY,)],
+    "remove-vfio": [(DRY,)],
+    "rollback": [("TXID", DRY), ("--last", DRY), ("TXID", "--abandon", DRY)],
+    "setup-iommu": [(DRY,), ("--iommu-pt", DRY)],
+    "setup-vfio": [(DRY,), ("--gpu", RTX, DRY)],
+}
+# The exit statuses (of root, of a user) that are not 0. Only root can read
+# the records, and see that pages are reserved already.
+NEVER_CHANGED = {
+    ("history", "TXID"): (REFUSED, REFUSED),
+    ("rollback", "TXID", DRY): (REFUSED, NEEDS_ROOT),
+    ("rollback", "--last", DRY): (0, NEEDS_ROOT),
+    ("rollback", "TXID", "--abandon", DRY): (REFUSED, NEEDS_ROOT),
+}
+EXITS = {
+    "fresh": {
+        **NEVER_CHANGED,
+        ("check",): (ERRORS, ERRORS),
+        ("check", "--setup-only"): (ERRORS, ERRORS),
+    },
+    "configured": NEVER_CHANGED,
+    "changed": {
+        ("history", "TXID"): (0, NEEDS_ROOT),
+        **{("rollback", *args): (0, NEEDS_ROOT) for args in READ_ONLY["rollback"]},
+        **{
+            ("hugepages", *args): (REFUSED, 0)
+            for args in READ_ONLY["hugepages"]
+            if args[0] == "alloc"
+        },
+    },
+}
+
+
+def _changed(host):
+    """All that bluevm-host can leave: both changes, reserved pages, and those of a lost VM"""
+    host.run("setup-vfio", "--yes")
+    host.reboot()
+    host.run("install-hooks", "--yes")
+    host.run("hugepages", "alloc", "--gib", "2", "--yes")
+    name = _profile_vm(host, "profile-default.xml")
+    assert host.vms.start(name) is None
+    host.vms.destroy(name, hook=False)
+    host.later(minutes=60)
+    assert len(host.ledgers()) == 2
+
+
+@pytest.mark.parametrize("state", list(EXITS))
+def test_bluevm_hostflow_read_only(path, state):
+    # T-12, R1-SEC-NF-02: nothing that only looks changes anything, for root
+    # and for a user, as text and as JSON
+    assert set(READ_ONLY) == set(hostcli.SUBCOMMANDS)
+    host = _reference(path, fresh=state != "configured")
+    txid = "20261221T101500Z-setup-vfio-0001"
+    if state == "changed":
+        _changed(host)
+        txid = host.newest("setup-vfio")
+    planned = {operation: set() for operation in txn.OPERATION_CHANGE_IDS}
+    for command, variants in READ_ONLY.items():
+        for args in variants:
+            argv = [command, *(txid if arg == "TXID" else arg for arg in args)]
+            codes = EXITS[state].get((command, *args), (0, 0))
+            for user, wanted in zip((False, True), codes):
+                code, _out, err = fakes.assert_read_only(host.env(user=user), argv)
+                assert (code, "Traceback" in err) == (wanted, False), (argv, user, err)
+                code, out, err = fakes.assert_read_only(host.env(user=user), [*argv, "--json"])
+                report = json.loads(out)
+                found = (code, report["exit"], report["command"], report["privileged"])
+                assert found == (wanted, wanted, command, not user), (argv, user, err)
+                plan = report.get("plan")
+                if command in planned:
+                    planned[command] |= {change["id"] for change in plan["changes"]}
+                elif command == "rollback" and plan and "--last" not in args:
+                    ids = [change["id"] for change in plan["changes"]]
+                    abandoned = ids == ["record:" + txid]
+                    assert abandoned or txn.in_operation_class("setup-vfio", ids), ids
+    for operation, ids in planned.items():
+        assert ids, operation
+        assert txn.in_operation_class(operation, ids), ids
+
+
+#######################
+# The PC of the owner #
+#######################
+
+KERNEL = fakes.B550.KERNELS[0]
+# What Fedora brings later
+UPDATES = ["7.2.12-300.fc45.x86_64", "7.2.14-300.fc45.x86_64", "7.3.4-300.fc45.x86_64"]
+MODPROBE_CONF = vfio.MODPROBE_CONF
+DRACUT_CONF = vfio.DRACUT_CONF
+GIB_KIB = 1 << 20
+# MemAvailable of the real PC when part A was run, with many programs open
+BUSY_KIB = 18303260
+VM = "win11"
+DRILL = "bluevm-drill-do-not-start"
+HOST_DRIVERS = ["nouveau", "snd_hda_intel"]
+DESIGN = os.path.join(utils.TOPDIR, "docs", "rancangan", "FASE4-BLUEVM-HOST.md")
+
+
+def _image(kver=KERNEL):
+    return "/boot/initramfs-%s.img" % kver
+
+
+class PC(Host):
+    """The fake PC of the owner, on which blueVM has not changed anything yet"""
+
+    def __init__(self, path, **kwargs):
+        super().__init__(path, fakes.B550, fakes.b550_env, fakes.b550_connect())
+        self.build.pc(**kwargs)
+
+    def boot(self, entry=None, typed=""):
+        """
+        Restart with a choice in the GRUB menu that only this start sees:
+        another ``entry``, "rescue" or the version of a kernel, or arguments
+        ``typed`` at the end of its line
+        """
+        grubby = fakes.FakeGrubby(self.build)
+        entries = grubby.entries()
+        default = entries[grubby.default_index(entries)]
+        self.build.default_entry(entry or default["kver"])
+        chosen = entries[grubby.default_index(entries)]
+        text = self.read(chosen["path"])
+        line = r"\g<0> " + typed if typed else r"\g<0>"
+        self.build.write(chosen["path"], re.sub("(?m)^options .*$", line, text))
+        self.reboot()
+        self.build.write(chosen["path"], text)
+        self.build.default_entry(default["kver"])
+
+    def early(self, kver=KERNEL):
+        """True when the image of ``kver`` binds the card before nouveau gets it"""
+        image = fakes.FakeImage.read(self.build, _image(kver))
+        config = image.files.get(MODPROBE_CONF)
+        assert image.has_module(VFIO) == (config is not None)
+        assert config in (None, fakes.vfio_golden("modprobe.conf").decode())
+        return config is not None
+
+    def configure(self):
+        """What the first day leaves: early binding is active, and the hook is installed"""
+        self.run("setup-vfio", "--yes")
+        self.reboot()
+        self.run("install-hooks", "--yes")
+
+    def add_vm(self):
+        """The VM that the wizard makes, with the balanced profile"""
+        with open(os.path.join(COMPAREDIR, "wizard-install.xml"), encoding="utf-8") as f:
+            xml = f.read()
+        for old, new in (
+            ('<domain type="kvm">', '<domain type="test">'),
+            ("<name>win11-nvidia<", "<name>%s<" % VM),
+            (">%d<" % (24 * GIB_KIB), ">%d<" % (16 * GIB_KIB)),
+            ('profile="default"', 'profile="balanced"'),
+        ):
+            assert old in xml
+            xml = xml.replace(old, new)
+        return self.vms.define(xml)
+
+    def checkout(self):
+        """The seams of ./bluevm-host in a checkout, whose files its user can change"""
+        code = "/home/user/bluevm"
+        hook = "/virtinst/bluevm/qemuhook.py"
+        self.build.write(code + hook, self.read(fakes.CODE_DIR + hook))
+        self.build.mkdir(code, 0o777)
+        return {"code_dir": code, "packaged_hook_path": code + hook}
+
+    def gate(self):
+        """The gate of part D: the VM may start"""
+        domain = ET.fromstring(self.vms.dumpxml(VM))
+        cards = domain.findall("devices/hostdev[@type='pci']")
+        assert [(_bdf(card), card.get("managed")) for card in cards] == [
+            (RTX, "no"),
+            (AUDIO, "no"),
+        ]
+        assert {disk.get("type") for disk in domain.findall("devices/disk")} == {"file"}
+        assert self.drivers() == [VFIO, VFIO]
+        assert self.check().status("hook") == ["ok"]
+
+    def self_test(self):
+        """The hook as root runs it with --self-test"""
+        self.typed.add("sudo %s --self-test" % HOOK)
+        result = fakes.FakeHook(self.env())([HOOK, "--self-test"], None)
+        assert (result.returncode, result.stderr) == (0, "")
+        return json.loads(result.stdout)
+
+    def drill(self, name, gib, device="", plain=False):
+        """
+        A drill copy of the VM by the recipe of part E, with ``device`` in
+        it. A ``plain`` one is no VM of blueVM.
+        """
+        domain = ET.fromstring(self.vms.dumpxml(VM))
+        domain.find("name").text = name
+        domain.find("uuid").text = str(uuid.uuid5(uuid.NAMESPACE_DNS, name))
+        for tag in ("memory", "currentMemory"):
+            domain.find(tag).text = str(gib * GIB_KIB)
+        del domain.find("os").attrib["firmware"]
+        _drop(domain.find("os"), "firmware", "loader", "nvram")
+        _drop(domain.find("devices"), "disk", "hostdev", "interface", "filesystem", "shmem", "tpm")
+        if plain:
+            _drop(domain, "metadata", "memoryBacking")
+        xml = ET.tostring(domain, encoding="unicode")
+        left = re.search("`grep -nE '([^']+)' <copy>` must print nothing", _checklist()).group(1)
+        assert re.findall(left, xml) == []
+        return xml.replace("</devices>", device + "</devices>")
+
+    def fedora_ssd(self):
+        """What step E.7 finds: the PCI address of Fedora's SSD, its paths, those of its ESP"""
+        [esp] = re.findall(r"(?m) /boot/efi .* - vfat (\S+)", self.read("/proc/self/mountinfo"))
+        names = [os.path.basename(esp)]
+        names.append(os.path.basename(os.path.dirname(os.path.realpath(self._block(names[0])))))
+        address = re.search(r"([^/]+)/nvme/", os.path.realpath(self._block(names[1]))).group(1)
+        by_id = "/dev/disk/by-id"
+        links = [(path, os.readlink(self.local(by_id + "/" + path))) for path in self._ids()]
+        found = [
+            ["%s/%s" % (by_id, path) for path, target in links if target.endswith("/" + name)]
+            for name in names
+        ]
+        assert all(found), links
+        return address, found[1], found[0]
+
+    def _block(self, name):
+        return self.local("/sys/class/block/" + name)
+
+    def _ids(self):
+        return sorted(os.listdir(self.local("/dev/disk/by-id")))
+
+
+def test_bluevm_hostflow_pc(path):
+    # The fake PC has the hardware that libvirt reports of the real one, and
+    # a restart alone changes nothing on it
+    pc = PC(path)
+    inventory = pc.build.pci_inventory()
+    groups = {}
+    for bdf, (_vendor, _device, _class, group) in inventory.items():
+        groups.setdefault(group, []).append(bdf)
+    for dev in pc.vms.conn.listAllDevices():
+        found = ET.fromstring(dev.XMLDesc(0))
+        pci = found.find("capability[@type='pci']")
+        if pci is None or pci.find("iommuGroup") is None:
+            continue
+        bdf = found.findtext("path").rsplit("/", 1)[-1]
+        numbers = [pci.find(key).get("id") for key in ("vendor", "product")]
+        numbers = [int(number, 16) for number in [*numbers, pci.findtext("class")]]
+        assert inventory.pop(bdf) == (*numbers, int(pci.find("iommuGroup").get("number")))
+    assert inventory == {}
+    # Both SSDs share a group, and only the card has one without other devices
+    build = pc.build
+    assert {build.NVME, build.OTHER_NVME, build.NIC, build.CHIPSET_USB} <= set(groups[1])
+    assert {build.IGPU, build.USB} <= set(groups[2])
+    assert groups[0] == ["0000:00:01.0", "0000:00:01.1", RTX, AUDIO]
+    assert (pc.drivers(), len(pc.nodes())) == (HOST_DRIVERS, 4)
+    start = pc.tree()
+    for entry in (None, "rescue", None):
+        pc.boot(entry)
+    assert pc.tree() == start
+
+
+###############################
+# The checklist of section 14 #
+###############################
+
+
+@functools.lru_cache(maxsize=None)
+def _checklist():
+    """The text of section 14"""
+    with open(DESIGN, encoding="utf-8") as f:
+        return re.search(r"(?ms)^## 14\. .*?(?=^## )", f.read()).group(0)
+
+
+def _says(output, *texts):
+    """A command says the ``texts``, and section 14 quotes them"""
+    for text in texts:
+        assert text in _checklist(), text
+        assert text in output, "%r is not in:\n%s" % (text, output)
+
+
+def _part_a(pc):
+    """Step 11, and what the installation after part A says"""
+    checkout = pc.checkout()
+    assert pc.check(ERRORS, user=True, **checkout).actions() == {BINDING: "setup-vfio"}
+    check = pc.check(ERRORS, **checkout)
+    _says(check.text, "Running as root from", "which is not owned by root")
+    assert check.actions() == {BINDING: "setup-vfio", "hook": "install-hooks"}
+    assert check.found("host-devices")[0]["detail"].splitlines() == [
+        pc.build.CHIPSET_USB + " USB: keyboard on USB device fffe:1001",
+        pc.build.NVME + " NVMe: /, /home, /boot, /boot/efi, btrfs",
+        pc.build.USB + " USB: keyboard on USB device fffe:1002",
+    ]
+    assert check.status("selinux-hooks") == ["info"]
+    # What "fuser" shows in step 2, which only root can see
+    for pid, name in pc.build.DESKTOP.items():
+        assert "%s (pid %d) has /dev/dri/card1 open." % (name, pid) in check.text
+    # The figures of step 7 decide about one more warning
+    capacity = "hugepages-capacity"
+    assert capacity in _checklist()
+    assert check.status(capacity) == ["ok"]
+    pc.build.meminfo(pc.build.MEMORY_KIB, BUSY_KIB)
+    for user in (False, True):
+        assert pc.check(ERRORS, user=user, **checkout).status(capacity) == ["warning"]
+    pc.build.meminfo(pc.build.MEMORY_KIB, 27 * GIB_KIB)
+    _says(pc.run("install-hooks", wanted=REFUSED, answer="y", **checkout), "--from-source")
+    # Only an installed bluevm-host knows its version
+    assert pc.run("--version", user=True).startswith("bluevm-host")
+
+
+def _part_b(pc):
+    _says(pc.run("setup-iommu", "--dry-run"), "Nothing to do")
+
+
+def _part_c(pc):
+    start = pc.tree()
+    # Before step 2: the PC starts without early binding
+    pc.boot("rescue")
+    assert (pc.drivers(), len(pc.nodes())) == (HOST_DRIVERS, 4)
+    pc.reboot()
+    assert pc.tree() == start
+
+    # 1
+    plans = [pc.json("setup-vfio", "--dry-run", user=user)["plan"] for user in (False, True)]
+    assert plans[0]["digest"] == plans[1]["digest"]
+
+    # 2
+    inhibit = fakes.FakeInhibit()
+    out = pc.run("setup-vfio", answer="y", inhibit=inhibit)
+    assert plans[0]["digest"] in out
+    _says(out, "Restart required.")
+    assert [what for what, _why in inhibit.calls] == ["shutdown:sleep"]
+    assert pc.early()
+    image = fakes.FakeImage.read(pc.build, _image())
+    assert image.files[image.FORCED] == "rd.driver.pre=vfio_pci\n"
+
+    # 3 and 4
+    pc.reboot()
+    _assert_bound(pc)
+
+    # 5, the H-9 gate. No choice at the GRUB menu lasts longer than one start.
+    pc.boot(typed="module_blacklist=vfio_pci")
+    _not_bound(pc, HOST_DRIVERS, "vfio_pci in the module_blacklist= argument")
+    pc.boot("rescue")
+    _not_bound(pc, ["nouveau", VFIO], "The rescue entry was started")
+    # The default entry is another one now, as if the menu had saved the choice
+    pc.build.default_entry("rescue")
+    assert "After a normal restart %s stays with its host driver" % RTX in pc.check(ERRORS).text
+    pc.build.default_entry(KERNEL)
+    assert "After a normal restart" not in pc.check(ERRORS).text
+    pc.reboot()
+
+    # 6
+    pc.run("rollback", "--last", answer="y")
+    pc.reboot()
+    assert pc.tree() == start
+    assert pc.check(ERRORS, user=True).actions()[BINDING] == "setup-vfio"
+    _setup_again(pc)
+
+    # 7
+    pc.build.dnf_kernel(UPDATES[0])
+    assert pc.early(UPDATES[0])
+    pc.run("rollback", pc.newest("setup-vfio"), answer="y")
+    assert [pc.early(), pc.early(UPDATES[0])] == [False, False]
+    _setup_again(pc)
+
+
+def _assert_bound(pc):
+    """Steps 3 and 4 of part C: the card is on vfio-pci, and the desktop has the iGPU"""
+    assert pc.drivers() == [VFIO, VFIO]
+    assert not os.path.exists(pc.local("/sys/bus/pci/devices/%s/drm" % RTX))
+    assert pc.nodes() == ["card0", "renderD128"]
+    # Before part D the missing hook is the only thing that is left to do
+    problems = [] if os.path.exists(pc.local(HOOK)) else [("hook", "warning")]
+    for check in (pc.check(user=True), pc.check(WARNINGS if problems else 0)):
+        assert check.status(BINDING) == ["ok", "info"]
+        _says(check.text, "The rescue entry is the fallback")
+    assert check.problems() == problems
+
+
+def _not_bound(pc, drivers, cause):
+    """A start without early binding on purpose: the desktop has both cards"""
+    assert (pc.drivers(), len(pc.nodes())) == (drivers, 4)
+    check = pc.check(ERRORS)
+    assert check.status(BINDING) == ["error", "info"]
+    _says(check.text, "Early binding did not take effect")
+    assert cause in check.text
+    assert "Restart into the default boot entry." in check.advice()[0]
+
+
+def _setup_again(pc):
+    """setup-vfio and a restart, after an earlier one was taken back"""
+    pc.run("setup-vfio", answer="y")
+    pc.reboot()
+    _assert_bound(pc)
+
+
+def _part_d(pc):
+    # The VM of parts D to F, which waits for the hook
+    pc.add_vm()
+
+    # 1 and 2
+    pc.run("install-hooks", answer="y")
+    assert os.listdir(pc.local(os.path.dirname(HOOK))) == ["bluevm"]
+    pc.gate()
+    found = pc.self_test()["inventory"]
+    assert pc.build.NVME in found["storage_pci"]
+    assert pc.build.OTHER_NVME not in found["storage_pci"]
+    assert {pc.build.CHIPSET_USB, pc.build.USB} <= set(found["input_pci"])
+    assert (found["keyboards"], found["errors"]) == (2, [])
+
+    # 3
+    assert pc.vms.start(VM) is None
+    [name] = pc.ledgers()
+    ledger = "/run/bluevm/hugepages/" + name
+    assert VM not in pc.read(ledger)
+    assert os.stat(pc.local(ledger)).st_mode & 0o777 == 0o600
+    pages = [pc.pool()]
+    pc.vms.destroy(VM)
+    pages.append(pc.pool())
+    assert (pages, pc.ledgers()) == ([8192, 0], [])
+    assert [line.split(":")[0] for line in pc.vms.journal] == [
+        operation + " " + VM for operation in ("prepare", "started", "release")
+    ]
+
+    # 6
+    plain = "bluevm-drill-plain"
+    lines = len(pc.vms.journal)
+    assert pc.vms.create(pc.drill(plain, 2, plain=True)) is None
+    assert (pc.pool(), pc.ledgers(), len(pc.vms.journal)) == (0, [], lines)
+    pc.vms.destroy(plain)
+
+    # 7
+    _assert_ready(pc)
+    assert "Needs root to check: /etc/libvirt/hooks." in pc.check(user=True).text
+
+
+def _assert_ready(pc):
+    """Step 7 of part D"""
+    check = pc.check()
+    assert check.status("hook") == check.status("domain-guard:" + VM) == ["ok"]
+    assert check.status("selinux-hooks") == ["info"]
+    # Section 14 gives the title of each check that it names by its id. In
+    # "firmware" it means the attribute in the XML of a VM.
+    titles = {}
+    for result in check.results:
+        titles.setdefault(result["id"].partition(":")[0], result["title"])
+    given = dict(re.findall('`([a-z-]+)` as "([^"]+)"', _checklist()))
+    named = set(re.findall("`([a-z-]+)`", _checklist())) & set(titles)
+    assert set(given) == named - {"firmware"}
+    for check_id, title in given.items():
+        assert titles[check_id].startswith(title)
+
+
+def _part_e(pc):
+    # 1, and with the least memory that part D names for a start
+    pc.build.meminfo(pc.build.MEMORY_KIB, BUSY_KIB)
+    assert "needs 16.0 GiB of free memory" in pc.vms.start(VM)
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+    enough = re.search("when it shows less than ([0-9]+) kB", _checklist()).group(1)
+    pc.build.meminfo(pc.build.MEMORY_KIB, int(enough))
+    assert pc.vms.start(VM) is None
+    pc.vms.destroy(VM)
+    pc.build.meminfo(pc.build.MEMORY_KIB, 27 * GIB_KIB)
+
+    # 2
+    pc.run("hugepages", "alloc", "--profile", "default", answer="y")
+    assert pc.pool() == 12288
+    pc.run("hugepages", "free", answer="y")
+    assert pc.pool() == 0
+
+    # 3
+    names = ["bluevm-drill-a", "bluevm-drill-b"]
+    assert [pc.vms.create(pc.drill(name, 4)) for name in names] == [None, None]
+    pages = [(pc.pool(), len(pc.ledgers()))]
+    for name in names:
+        pc.vms.destroy(name)
+        pages.append((pc.pool(), len(pc.ledgers())))
+    assert pages == [(4096, 2), (2048, 1), (0, 0)]
+
+    # 4
+    assert pc.vms.start(VM) is None
+    pc.vms.restart_daemon()
+    assert pc.pool() == 8192
+    pc.vms.destroy(VM)
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+
+    _signals(pc)
+
+    # 6
+    assert pc.vms.start(VM) is None
+    pc.later(minutes=1)
+    out = pc.run("remove-hooks", answer="y")
+    assert "8192 huge pages are still reserved for the VM %s" % VM in out
+    pc.vms.destroy(VM)
+    assert pc.pool() == 8192
+    pc.run("hugepages", "free", "--stale", answer="y")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+    pc.run("install-hooks", answer="y")
+    _assert_ready(pc)
+
+    _guard(pc)
+
+
+def _cancelled_by(signum):
+    return "Cancelled by %s; the previous state was restored." % hostrun.signal_name(signum)
+
+
+def _signals(pc):
+    """Step 5: setup-vfio is cancelled twice while dracut runs, and then killed"""
+    pc.run("remove-vfio", answer="y")
+    before = pc.tree()
+    for signum in (signal.SIGINT, signal.SIGHUP):
+        cancel = DuringDracut(lambda env, signum=signum: setattr(env, "cancel", signum))
+        out = pc.run("setup-vfio", wanted=RESTORED, answer="y", faults=cancel)
+        assert _cancelled_by(signum) in out
+        assert pc.tree() == before
+    assert len(pc.transactions("setup-vfio", "failed-restored")) == 2
+
+    orphan = Orphan(pc)
+    pc.run("setup-vfio", wanted=REFUSED, answer="y")
+    pc.seams["monotonic"].slept.clear()
+    pc.run("rollback", "--last", wanted=BUSY, answer="y")
+    assert sum(pc.seams["monotonic"].slept) == pytest.approx(30)
+    orphan.end()
+    pc.run("setup-vfio", wanted=REFUSED, answer="y")
+    pc.run("rollback", "--last", answer="y")
+    assert pc.tree() == before
+    assert not [name for name in os.listdir(pc.local("/boot")) if name.endswith(".tmp")]
+    _setup_again(pc)
+    pc.gate()
+
+
+class DuringDracut(fakes.FaultPlan):
+    """Something happens while the ``nth`` dracut of a command works: ``action(env)``"""
+
+    def __init__(self, action, nth=1):
+        super().__init__()
+        self._action = action
+        self._left = nth
+
+    def hit(self, point, path, env):
+        super().hit(point, path, env)
+        if point == "runner:before" and path.startswith("/usr/bin/dracut "):
+            self._left -= 1
+            if self._left == 0:
+                self._action(env)
+
+
+class Orphan:
+    """
+    The dracut that goes on after "kill -9" of the setup-vfio that started
+    it. It has a session of its own, and it holds the setup lock.
+    """
+
+    PID = 4242
+
+    def __init__(self, pc):
+        self.pc = pc
+        plan = fakes.FaultPlan().at("runner:before", path="/usr/bin/dracut *", crash=True)
+        fakes.run_cli(pc.env(answer="y", faults=plan), ["setup-vfio"], expect_crash=True)
+        shutil.rmtree(pc.root)
+        os.rename(plan.frozen, pc.root)
+        pc.build.write(_image() + ".tmp", b"half of an image", mode=0o600)
+        pc.build.process(self.PID, "dracut", "/usr/bin/bash")
+        self._lock = os.open(pc.local(txn.SETUP_LOCK), os.O_RDWR)
+        fcntl.flock(self._lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def end(self):
+        """It is done: the image is a new one, and the lock is free"""
+        image, _errors = fakes.FakeDracut(self.pc.build).build(KERNEL)
+        self.pc.build.write(_image() + ".tmp", image.to_bytes(), mode=0o600)
+        os.replace(self.pc.local(_image() + ".tmp"), self.pc.local(_image()))
+        self.pc.build.remove("/proc/%d" % self.PID)
+        os.close(self._lock)
+
+
+def _guard(pc):
+    """Step 7: the installed hook and what a VM must never get"""
+    address, disk, esp = pc.fedora_ssd()
+    assert address == pc.build.NVME
+    storage = ("holds host storage", "host-storage")
+    keyboard = ("carries a keyboard of the host", "host-input")
+    refused = [
+        (_pci_device(address), *storage),
+        (_nvme_disk(address), *storage),
+        *((_block_disk(path), *storage) for path in disk + esp),
+        (_usb_device(pc.build.KEYBOARD_ID), *keyboard),
+        (_usb_device(pc.build.MOUSE_ID), *keyboard),
+    ]
+    for device, sentence, code in refused:
+        status, error = _by_hand(pc, pc.drill(DRILL, 2, device), "prepare", "begin", "-")
+        assert (status, pc.pool(), pc.ledgers()) == (1, 0, [])
+        _says(error, sentence)
+        _says(pc.vms.journal[-1], code)
+
+    # Only the first of them is ever defined
+    pc.vms.define(pc.drill(DRILL, 2, refused[0][0]))
+    assert pc.check(ERRORS).problems() == [("domain-guard:" + DRILL, "error")]
+    _says(pc.vms.start(DRILL), "holds host storage")
+    pc.vms.undefine(DRILL)
+
+    joystick = pc.drill(DRILL, 2, _usb_device(pc.build.JOYSTICK_ID))
+    assert _by_hand(pc, joystick, "prepare", "begin", "-") == (0, "")
+    assert pc.pool() == 1024
+    assert _by_hand(pc, joystick, "release", "end", "-") == (0, "")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+    assert [domain.name() for domain in pc.vms.conn.listAllDomains()] == [VM]
+
+
+def _by_hand(pc, xml, *args):
+    """The hook as root runs it in a terminal, with ``xml`` in test.xml"""
+    pc.typed.add("sudo %s %s %s < test.xml" % (HOOK, DRILL, " ".join(args)))
+    return pc.vms.hook(xml, DRILL, *args)
+
+
+def _part_e8(pc):
+    """Step 8 of part E, long after the others: a kernel of that time is gone"""
+    applied, *older = pc.transactions("setup-vfio")
+    for kver in UPDATES[1:]:
+        pc.build.dnf_kernel(kver)
+        assert pc.early(kver)
+        pc.reboot()
+        _assert_bound(pc)
+    assert not os.path.exists(pc.local(_image()))
+    # The records of part C that are not its business any more
+    assert len(older) == 1
+    out = pc.run("rollback", older[0], wanted=REFUSED, answer="y")
+    assert applied in out
+    refusals = pc.json("rollback", older[0], wanted=REFUSED)["plan"]["refusals"]
+    _says(refusals[0]["code"], "later-transaction")
+    for txid in pc.transactions("setup-vfio", "rolled-back"):
+        _says(pc.run("rollback", txid, answer="y"), "Nothing to do")
+    # "rollback --last" would take the hook away
+    last = pc.json("rollback", "--last", "--dry-run")["plan"]
+    assert last["changes"][0]["target"] == HOOK
+
+    out = pc.run("rollback", applied, answer="y")
+    assert "Skip %s (kernel removed since the change)" % KERNEL in out
+    assert not any(pc.early(kver) for kver in UPDATES)
+    _setup_again(pc)
+    pc.gate()
+
+
+def _part_f(pc):
+    # 1 and 2, with fewer cycles
+    pc.gate()
+    for _cycle in range(3):
+        assert pc.vms.start(VM) is None
+        pc.vms.destroy(VM)
+        assert (pc.drivers(), pc.pool(), pc.ledgers()) == ([VFIO, VFIO], 0, [])
+
+    # 3. The guard answers while a GPU driver has the card, else libvirt does
+    guard = "is driven by the host driver"
+    libvirts = "must be manually detached from the host"
+    for blacklist, drivers, message in (
+        ("vfio_pci", HOST_DRIVERS, guard),
+        ("vfio_pci,nouveau", [None, HOST_DRIVERS[1]], libvirts),
+    ):
+        pc.boot(typed="module_blacklist=" + blacklist)
+        assert pc.check(ERRORS).status("hook") == ["ok"]
+        for _start in ("virt-manager", "virsh"):
+            lines = len(pc.vms.journal)
+            _says(pc.vms.start(VM), message)
+            assert (pc.drivers(), pc.pool(), pc.ledgers()) == (drivers, 0, [])
+            prepare = pc.vms.journal[lines]
+            assert prepare.startswith("prepare %s: " % VM)
+            assert prepare.endswith("(gpu-in-use-by-host)") == (message == guard)
+    _says("(gpu-in-use-by-host)", "gpu-in-use-by-host")
+    pc.reboot()
+
+    # 4
+    pc.gate()
+    copy = pc.vms.dumpxml(VM).replace("managed='no'", "managed='yes'")
+    assert copy.count("managed='yes'") == 2
+    assert pc.vms.create(copy) is None
+    pc.vms.destroy(VM)
+    assert (pc.drivers(), pc.pool()) == ([VFIO, VFIO], 0)
+    pc.gate()
+
+
+def _differences(start, end):
+    """What is another one in ``end``, without the files of kernels that came or went"""
+    changed = {path for path in {**start, **end} if start.get(path) != end.get(path)}
+    kernels = (KERNEL, *UPDATES)
+    return sorted(path for path in changed if not any(kver in path for kver in kernels))
+
+
+def _part_h(pc, start):
+    """The protections: only the files of blueVM are new, and nothing else changed"""
+    running = ("/dev/", "/proc/", "/sys/")
+    changed = _differences(start, pc.tree())
+    assert [path for path in changed if not path.startswith(running)] == [
+        DRACUT_CONF,
+        "/etc/libvirt/hooks",
+        "/etc/libvirt/hooks/qemu.d",
+        HOOK,
+        MODPROBE_CONF,
+    ]
+    assert "amd_iommu" not in pc.read("/proc/cmdline")
+    # blueVM started no other program that could change something
+    assert {re.sub(" /.*", "", command) for command in pc.changing} == {
+        "/usr/bin/dracut --force",
+        "/usr/bin/restorecon",
+        "/usr/bin/systemctl try-reload-or-restart virtqemud.service",
+    }
+
+
+def _part_i(pc):
+    """The commands around the start of the VM, which is nothing for a fake host"""
+    pc.run("rollback", pc.newest("setup-vfio"), answer="y")
+    pc.reboot()
+    assert pc.drivers() == HOST_DRIVERS
+    pc.run("hugepages", "alloc", "--profile", "balanced", answer="y")
+    pc.run("remove-hooks", answer="y")
+    assert pc.pool() == 8192
+    pc.run("hugepages", "free", answer="y")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+    _setup_again(pc)
+    pc.run("install-hooks", answer="y")
+    pc.gate()
+
+
+def _commands():
+    """The commands of blueVM that section 14 gives, as Host.typed has them"""
+    spans = [span.replace("; echo $?", "") for span in re.findall("`([^`\n]+)`", _checklist())]
+    return {span for span in spans if re.match(r"(sudo )?((\./)?bluevm-host|%s) " % HOOK, span)}
+
+
+def test_bluevm_hostflow_checklist(path):
+    # Every command that section 14 gives the owner, in the order of its
+    # parts. "sudo bluevm-host" is an euid of 0, and the answer is always y.
+    pc = PC(path)
+    pc.checkout()
+    start = pc.tree()
+    for part in (_part_a, _part_b, _part_c, _part_d, _part_e, _part_f):
+        part(pc)
+    _part_h(pc, start)
+    _part_e8(pc)
+    _part_i(pc)
+    _part_h(pc, start)
+    commands = _commands()
+    assert {"sudo bluevm-host setup-vfio", "sudo %s --self-test" % HOOK} <= commands
+    assert commands - pc.typed == set()
+    # Only polkit asks for its password, so nobody can try this here
+    assert re.findall("`(pkexec bluevm-host[^`]*)`", _checklist()) == ["pkexec bluevm-host check"]
+
+    # What the part "Install blueVM" names for the way back
+    pc.run("remove-hooks", answer="y")
+    pc.run("remove-vfio", answer="y")
+    pc.reboot()
+    assert not any(pc.early(kver) for kver in UPDATES)
+    assert _differences(start, pc.tree()) == ["/proc/cmdline", "/proc/sys/kernel/osrelease"]
+
+
+#############################
+# The first day, and errors #
+#############################
+
+
+def test_bluevm_hostflow_first_day(path):
+    # What the owner does, one after the other. With enough free memory each
+    # "check" names the next command and nothing else.
+    pc = PC(path)
+    start = pc.tree()
+    check = pc.check(ERRORS)
+    assert "sudo bluevm-host setup-vfio" in check.advice()[0]
+    pc.boot("rescue")
+    assert pc.check(ERRORS).advice() == check.advice()
+    pc.reboot()
+    assert "Nothing to do." in pc.run("setup-iommu", answer="y")
+
+    # Without a yes and without root nothing changes
+    no = {"": "Nothing was changed.", "n": "Nothing was changed.", None: "run it in a terminal"}
+    for answer, message in no.items():
+        assert message in pc.run("setup-vfio", wanted=NOT_CONFIRMED, answer=answer)
+    assert "sudo bluevm-host setup-vfio" in pc.run("setup-vfio", wanted=NEEDS_ROOT, user=True)
+    assert pc.tree() == start
+
+    out = pc.run("setup-vfio", answer="y")
+    txid = pc.newest("setup-vfio")
+    assert "Undo: sudo bluevm-host rollback " + txid in out
+    assert set(pc.check(WARNINGS).advice()[:-1]) == {"Restart the computer."}
+    pc.reboot()
+    assert pc.check(user=True).problems() == []
+    assert pc.check(WARNINGS).advice() == ["Run 'sudo bluevm-host install-hooks'."]
+    pc.run("install-hooks", answer="y")
+    assert "\nNo problems found.\n" in pc.check().text
+
+    pc.add_vm()
+    pc.gate()
+    assert pc.vms.start(VM) is None
+    pc.vms.destroy(VM)
+    # A second time, there is nothing to do
+    tree = pc.tree()
+    for command in ("setup-iommu", "setup-vfio", "install-hooks"):
+        assert "Nothing to do." in pc.run(command, answer="y")
+    assert pc.tree() == tree
+
+
+def test_bluevm_hostflow_other_order(path):
+    # The hook first, and a VM that is started before its time: every start is
+    # refused, and what "check" says then leads to the same host in the end
+    pc = PC(path)
+    pc.add_vm()
+    unmanaged = pc.vms.UNMANAGED % RTX
+    assert pc.vms.start(VM) == unmanaged
+    pc.run("install-hooks", answer="y")
+    assert "is driven by the host driver nouveau" in pc.vms.start(VM)
+    pc.run("setup-vfio", answer="y")
+    assert "is driven by the host driver nouveau" in pc.vms.start(VM)
+    assert (pc.pool(), pc.ledgers(), pc.drivers()) == (0, [], HOST_DRIVERS)
+    pc.reboot()
+    pc.gate()
+    assert pc.vms.start(VM) is None
+    pc.vms.destroy(VM)
+
+    # Without the hook nobody makes the pages
+    pc.run("remove-hooks", answer="y")
+    assert pc.vms.start(VM) == pc.vms.NO_MEMORY
+    assert pc.check(WARNINGS).advice() == ["Run 'sudo bluevm-host install-hooks'."]
+
+    (path / "other").mkdir()
+    other = PC(path / "other")
+    other.configure()
+    pc.run("install-hooks", answer="y")
+    assert pc.tree() == other.tree()
+
+
+def test_bluevm_hostflow_rescue(path):
+    # Step 3 of part C: the desktop does not come up after the restart. The
+    # start with the rescue entry leads back, with either command.
+    pc = PC(path)
+    start = pc.tree()
+    for command in (("rollback", "--last"), ("remove-vfio",)):
+        pc.run("setup-vfio", "--yes")
+        pc.boot("rescue")
+        assert (pc.drivers(), len(pc.nodes())) == (["nouveau", VFIO], 4)
+        pc.run(*command, answer="y")
+        pc.reboot()
+        assert (pc.drivers(), pc.early()) == (HOST_DRIVERS, False)
+        assert _differences(start, pc.tree()) == [], command
+
+
+def test_bluevm_hostflow_no_rescue(path):
+    # Part C stops at a PC without a rescue entry, and this is why: only the
+    # escape of step 5 is left. "check" also names it as the reason when
+    # somebody makes it permanent.
+    pc = PC(path, rescue=False)
+    out = pc.run("setup-vfio", answer="y")
+    assert "Warning: No boot entry is left without early binding." in out
+    pc.reboot()
+    left = pc.check(WARNINGS)
+    assert left.status(BINDING) == ["ok", "warning"]
+    assert "No boot entry without early binding remains" in left.text
+    escape = "module_blacklist=vfio_pci"
+    pc.boot(typed=escape)
+    assert (pc.drivers(), len(pc.nodes())) == (HOST_DRIVERS, 4)
+    pc.reboot()
+    assert pc.drivers() == [VFIO, VFIO]
+
+    def grubby(option):
+        fakes.FakeGrubby(pc.env())(["/usr/bin/grubby", "--update-kernel=ALL", option], None)
+
+    grubby("--args=" + escape)
+    check = pc.check(WARNINGS)
+    assert check.status(BINDING) == ["ok", "warning", "warning"]
+    assert "The default boot entry blacklists vfio_pci" in check.advice()[0]
+    pc.reboot()
+    assert pc.drivers() == HOST_DRIVERS
+    assert pc.check(ERRORS).advice()[0] == check.advice()[0]
+    grubby("--remove-args=" + escape)
+    pc.reboot()
+    assert pc.check(WARNINGS).problems() == left.problems()
+
+
+@pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+@pytest.mark.parametrize("command", ["setup-vfio", "remove-vfio"])
+def test_bluevm_hostflow_cancelled(path, command, signum):
+    # Step 5 of part E while each of two images is made: dracut is never
+    # stopped in its work, and what it made is taken back
+    pc = PC(path)
+    if command == "remove-vfio":
+        pc.configure()
+    pc.build.dnf_kernel(UPDATES[0])
+    before = pc.tree()
+    for number in (1, 2):
+        cancel = DuringDracut(lambda env: setattr(env, "cancel", signum), number)
+        env = pc.env(answer="y", faults=cancel)
+        assert _cancelled_by(signum) in "".join(pc.call(env, command, wanted=RESTORED))
+        built = {call[-1] for call in env.runner.calls if call[0] == "/usr/bin/dracut"}
+        assert len(built) == number
+        assert pc.tree() == before
+        assert pc.newest(command, "failed-restored")
+    # Nothing is in the way of the next one
+    pc.run(command, answer="y")
+    pc.reboot()
+    assert pc.drivers() == ([VFIO, VFIO] if command == "setup-vfio" else HOST_DRIVERS)
+
+
+def test_bluevm_hostflow_killed(path):
+    # Step 5 of part E when dracut ends while the rollback waits for its
+    # lock: the plan is another one then, and the next rollback does it
+    pc = PC(path)
+    before = pc.tree()
+    orphan = Orphan(pc)
+    check = pc.check(ERRORS)
+    assert check.status("setup-transactions") == ["error"]
+    txid = pc.newest("setup-vfio", "applying")
+    assert "sudo bluevm-host rollback " + txid in check.advice()[0]
+    plan = pc.json("setup-vfio", "--dry-run", wanted=REFUSED)["plan"]
+    codes = [refusal["code"] for refusal in plan["refusals"]]
+    assert codes == ["package-manager", "open-transaction"]
+
+    waited = []
+
+    def sleep(seconds):
+        waited.append(seconds)
+        if len(waited) == 5:
+            orphan.end()
+        pc.seams["monotonic"].sleep(seconds)
+
+    out = pc.run("rollback", "--last", wanted=PLAN_CHANGED, answer="y", sleep=sleep)
+    _says(out, "The plan is not the expected one any more")
+    assert pc.early()
+    pc.run("rollback", "--last", answer="y")
+    assert pc.tree() == before
+    assert pc.transactions("setup-vfio", "rolled-back") == [txid]
+
+
+@pytest.mark.parametrize("mode", [mode for mode in fakes.FakeDracut.MODES if mode != "noise"])
+def test_bluevm_hostflow_dracut_fails(path, mode):
+    # dracut fails, is killed, or makes an image without early binding. The
+    # PC starts as it did before, and the next try finds nothing in its way.
+    pc = PC(path)
+    before = pc.tree()
+    fakes.FakeDracut(pc.build).script(mode)
+    out = pc.run("setup-vfio", wanted=RESTORED, answer="y")
+    assert "The change failed: " in out
+    assert "The previous state was restored." in out
+    # What a killed dracut has in /var/tmp is not blueVM's
+    pc.build.remove(fakes.FakeDracut.WORKDIR)
+    assert pc.tree() == before
+    assert pc.check(ERRORS).actions()[BINDING] == "setup-vfio"
+    pc.run("setup-vfio", answer="y")
+    pc.reboot()
+    assert pc.drivers() == [VFIO, VFIO]
+
+
+def test_bluevm_hostflow_not_restored(path):
+    # Neither the change nor the way back works: the commands that are left
+    # for the owner are named, and "rollback --last" is one that does it all
+    pc = PC(path)
+    before = pc.tree()
+    fakes.FakeDracut(pc.build).script("module")
+    plan = fakes.FaultPlan().at("rename", path=_image())
+    out = pc.run("setup-vfio", wanted=INCOMPLETE, answer="y", faults=plan)
+    txid = pc.newest("setup-vfio", "restore-failed")
+    commands = [line.strip() for line in out.splitlines() if line.strip().startswith("sudo ")]
+    assert commands[-1] == "sudo bluevm-host rollback " + txid
+    [backup] = re.findall(r"^sudo cp \S*\s*(/var/lib/bluevm/\S+) %s" % _image(), commands[0])
+    with open(pc.local(backup), "rb") as f:
+        assert f.read() == b"fake initramfs"
+    assert commands[-1] in pc.check(ERRORS).advice()[0]
+    assert "(open-transaction)" in pc.run("setup-vfio", wanted=REFUSED, answer="y")
+    pc.run("rollback", "--last", answer="y")
+    assert pc.tree() == before
+
+
+def test_bluevm_hostflow_power_cut(path):
+    # The power goes at any moment of setup-vfio, except while blueVM only
+    # writes its own records. With everything on the disk that was written,
+    # the PC starts with a whole image, its desktop has the iGPU, and
+    # "rollback --last" leads back.
+    pc = PC(path)
+    start = pc.tree()
+    count = 0
+
+    def make():
+        # Every run at the same time, so that all of them are the same
+        nonlocal count
+        count += 1
+        shutil.copytree(pc.root, path / str(count) / "root", symlinks=True)
+        return fakes.b550_env(path / str(count), connect=pc.seams["connect"])
+
+    argv = ["setup-vfio", "--yes"]
+    points = [
+        point
+        for point in fakes.run_points(make, argv)
+        if not (point.path or "").startswith(("/var/lib/bluevm", "/run/bluevm"))
+    ]
+    copies = fakes.crash_copies(make, argv, points)
+    pc.later(minutes=60)
+    bound = set()
+    for point, root in copies:
+        pc.root = pc.build.root = root
+        if point.path.startswith("/usr/bin/dracut "):
+            pc.build.write(_image() + ".tmp", fakes.FakeImage.CUT, mode=0o600)
+        pc.reboot()
+        assert fakes.FakeImage.read(pc.build, _image()).whole, point
+        assert "card0" in pc.nodes(), point
+        bound.add(tuple(pc.drivers()))
+        pc.run("rollback", "--last", "--yes")
+        pc.reboot()
+        assert _differences(start, pc.tree()) == [], point
+        shutil.rmtree(os.path.dirname(root))
+    assert bound == {tuple(HOST_DRIVERS), ("nouveau", VFIO), (VFIO, VFIO)}
+
+
+@pytest.mark.parametrize("command", ["rollback", "remove-vfio"])
+@pytest.mark.parametrize("arrives", ["before the restart", "later"])
+def test_bluevm_hostflow_kernel_update(path, command, arrives):
+    # dnf brings a kernel after setup-vfio. Its image binds the card as well,
+    # and either way back makes one that does not.
+    pc = PC(path)
+    start = pc.tree()
+    if arrives == "later":
+        pc.configure()
+        pc.build.dnf_kernel(UPDATES[0])
+        pc.reboot()
+    else:
+        pc.run("setup-vfio", "--yes")
+        pc.build.dnf_kernel(UPDATES[0])
+        pc.reboot()
+        pc.run("install-hooks", "--yes")
+    assert UPDATES[0] in pc.read("/proc/cmdline")
+    assert pc.early(UPDATES[0])
+    _assert_bound(pc)
+
+    # The old kernel, chosen in the GRUB menu, starts the same way
+    pc.boot(KERNEL)
+    assert KERNEL in pc.read("/proc/cmdline")
+    _assert_bound(pc)
+    pc.reboot()
+
+    args = [pc.newest("setup-vfio")] if command == "rollback" else []
+    pc.run(command, *args, answer="y")
+    assert pc.check(WARNINGS).advice()[0] == "Restart the computer."
+    pc.reboot()
+    assert [pc.early(), pc.early(UPDATES[0])] == [False, False]
+    assert pc.check(ERRORS).actions() == {BINDING: "setup-vfio"}
+    pc.run("remove-hooks", answer="y")
+    kernel = ["/proc/cmdline", "/proc/sys/kernel/osrelease"]
+    assert _differences(start, pc.tree()) == kernel
+
+
+def test_bluevm_hostflow_updates_at_work(path):
+    # Another update is at work: nothing starts, and nothing is changed
+    pc = PC(path)
+    before = pc.tree()
+    out = pc.run("setup-vfio", wanted=REFUSED, answer="y", rpm_lock=fakes.FakeRpmLock(busy=True))
+    assert "(package-manager)" in out
+    pc.build.process(4711, "dracut", "/usr/bin/bash")
+    out = pc.run("setup-vfio", wanted=REFUSED, answer="y")
+    assert "dracut (pid 4711)" in out
+    pc.build.remove("/proc/4711")
+    assert pc.tree() == before
+
+
+def _uninstall(pc):
+    """Without blueVM's package, or with that of Fedora: its code is gone, what it made is not"""
+    shutil.rmtree(pc.local(fakes.CODE_DIR))
+
+
+def _by_hand_vfio(pc):
+    """Section 11.6: rm of both files, then dracut --regenerate-all --force"""
+    for hostpath in (MODPROBE_CONF, DRACUT_CONF):
+        os.unlink(pc.local(hostpath))
+    for kver in os.listdir(pc.local("/usr/lib/modules")):
+        image, _errors = fakes.FakeDracut(pc.build).build(kver)
+        pc.build.write(_image(kver), image.to_bytes(), mode=0o600)
+
+
+@pytest.mark.parametrize("state", ["remove", "rollback", "removed"])
+def test_bluevm_hostflow_uninstalled(path, state):
+    # The package goes before the changes are undone (section 11.6). The
+    # records may go too; if not, both ways to undo them still work later.
+    pc = PC(path)
+    start = pc.tree()
+    pc.add_vm()
+    pc.configure()
+    _uninstall(pc)
+
+    # VMs and kernel updates go on as before, without the tmpfiles entry too
+    for kver in (None, UPDATES[0]):
+        if kver:
+            pc.build.dnf_kernel(kver)
+        pc.reboot()
+        pc.build.remove("/run/bluevm")
+        assert pc.vms.start(VM) is None
+        assert (pc.drivers(), pc.pool(), len(pc.ledgers())) == ([VFIO, VFIO], 8192, 1)
+        pc.vms.destroy(VM)
+        assert (pc.pool(), pc.ledgers()) == (0, [])
+    pc.boot("rescue")
+    assert (pc.drivers(), len(pc.nodes())) == (["nouveau", VFIO], 4)
+    pc.reboot()
+
+    # The way back by hand
+    os.unlink(pc.local(HOOK))
+    _by_hand_vfio(pc)
+    if state == "removed":
+        pc.build.remove("/var/lib/bluevm")
+        pc.build.remove("/run/bluevm")
+    pc.reboot()
+    assert (pc.drivers(), len(pc.nodes())) == (HOST_DRIVERS, 4)
+    left = [os.path.dirname(os.path.dirname(HOOK)), os.path.dirname(HOOK)]
+    code = [path for path in start if path.startswith(fakes.CODE_DIR)]
+    changed = [path for path in _differences(start, pc.tree()) if not path.startswith("/proc/")]
+    assert sorted(set(changed) - set(code) - {"/usr/share"}) == left
+
+    # blueVM comes back, sees a host without its changes, and works again
+    check = pc.check(ERRORS)
+    assert check.actions() == {BINDING: "setup-vfio", "hook": "install-hooks"}
+    if state == "remove":
+        assert "Nothing to do." in pc.run("remove-vfio", answer="y")
+        pc.run("remove-hooks", answer="y")
+    elif state == "rollback":
+        for _record in range(2):
+            assert "Already undone: " in pc.run("rollback", "--last", answer="y")
+        assert "Nothing to do" in pc.run("rollback", "--last", answer="y")
+    else:
+        assert "bluevm-host has not changed this host yet." in check.text
+        left = []
+    assert not any(os.path.exists(pc.local(path)) for path in left)
+    pc.configure()
+    pc.gate()
+
+
+def test_bluevm_hostflow_new_package(path):
+    # A later build of the package has another hook. The installed one goes on
+    # until install-hooks runs again, which a running VM does not notice.
+    pc = PC(path)
+    pc.add_vm()
+    pc.configure()
+    old = pc.read(HOOK)
+    package = fakes.CODE_DIR + "/virtinst/bluevm/qemuhook.py"
+    pc.build.write(package, pc.read(package) + "# A later build\n")
+    assert pc.check(WARNINGS).actions() == {"hook": "install-hooks"}
+    assert pc.vms.start(VM) is None
+    pc.run("install-hooks", answer="y")
+    assert pc.read(HOOK) == pc.read(package) != old
+    pc.vms.destroy(VM)
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+    pc.gate()
+    # The hook of the package that is gone comes back with its record
+    pc.run("rollback", "--last", answer="y")
+    assert pc.read(HOOK) == old
+
+
+def test_bluevm_hostflow_pages(path):
+    # Pages that somebody reserved after the start of the PC serve every VM
+    # and stay when it stops; those that the hook made go with their VM
+    pc = PC(path)
+    pc.add_vm()
+    pc.configure()
+    for command in (("alloc", "--profile", "balanced"), ("status",)):
+        assert "8192" in pc.run("hugepages", *command, answer="y")
+    assert "(manual-exists)" in pc.run("hugepages", "alloc", "--gib", "2", wanted=REFUSED)
+    # The hook adds none to them
+    pages = []
+    for _start in range(2):
+        assert pc.vms.start(VM) is None
+        pages.append(pc.pool())
+        pc.vms.destroy(VM)
+        pages.append(pc.pool())
+    assert pages == [8192] * 4
+    pc.run("hugepages", "free", answer="y")
+    assert "Nothing to do." in pc.run("hugepages", "free", answer="y")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+
+    # Pages that another program reserved serve the VM too, and stay as well
+    pc.vms.kernel().set_persistent(PAGE_KIB, 1024)
+    assert pc.vms.start(VM) is None
+    pages = [pc.pool()]
+    pc.vms.destroy(VM)
+    pages.append(pc.pool())
+    assert "Nothing to do." in pc.run("hugepages", "free", answer="y")
+    assert (pages, pc.pool(), pc.ledgers()) == ([8192, 1024], 1024, [])
+    pc.vms.kernel().set_persistent(PAGE_KIB, 0)
+
+    # Too little memory: nothing is reserved, by the command or by the hook
+    pc.build.meminfo(pc.build.MEMORY_KIB, 17 * GIB_KIB)
+    out = pc.run("hugepages", "alloc", "--profile", "balanced", wanted=REFUSED, answer="y")
+    assert "(low-memory)" in out
+    assert "needs 16.0 GiB of free memory" in pc.vms.start(VM)
+    assert pc.vms.journal[-2].endswith("(low-memory)")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+
+
+def test_bluevm_hostflow_lost_vm(path):
+    # The computer is reset while a VM runs, or QEMU goes without a word to
+    # the hook: the pages are not lost for ever, and the VM starts again
+    pc = PC(path)
+    pc.add_vm()
+    pc.configure()
+    assert pc.vms.start(VM) is None
+    pc.reboot()
+    assert (pc.drivers(), pc.pool(), pc.ledgers()) == ([VFIO, VFIO], 0, [])
+    pc.gate()
+    assert pc.vms.start(VM) is None
+    pc.later(minutes=1)
+    # It runs, so its pages are not stale
+    assert "Nothing to do." in pc.run("hugepages", "free", "--stale", answer="y")
+    pc.vms.destroy(VM, hook=False)
+    assert pc.pool() == 8192
+    assert pc.vms.start(VM) is None
+    assert pc.pool() == 8192
+    pc.vms.destroy(VM, hook=False)
+    pc.later(minutes=1)
+    pc.run("hugepages", "free", "--stale", answer="y")
+    assert (pc.pool(), pc.ledgers()) == (0, [])
+
+
+def test_bluevm_hostflow_disk_names(path):
+    # The two SSDs swap their names between two starts of the PC. The guard
+    # keeps Fedora's under each name, and not the other one, which section 14
+    # warns about.
+    pc = PC(path, disks=("nvme1n1", "nvme0n1"))
+    pc.add_vm()
+    pc.configure()
+    assert pc.fedora_ssd()[0] == pc.build.NVME
+    _guard(pc)
+    for device in ("/dev/nvme0n1", "/dev/disk/by-id/nvme-OTHER_2"):
+        xml = pc.drill(DRILL, 2, _block_disk(device))
+        assert _by_hand(pc, xml, "prepare", "begin", "-") == (0, "")
+        assert _by_hand(pc, xml, "release", "end", "-") == (0, "")
+    assert "does **not** protect it" in _checklist()
+
+
+@pytest.mark.parametrize("gone", ["/var/lib/bluevm", "/var/lib/bluevm/transactions"])
+def test_bluevm_hostflow_no_records(path, gone):
+    # Somebody removed the records by hand. A TXID from an old terminal is
+    # one that does not exist, not one with a damaged record.
+    pc = PC(path)
+    pc.run("setup-vfio", "--yes")
+    txid = pc.newest("setup-vfio")
+    pc.build.remove(gone)
+    for args in ((), ("--dry-run",), ("--abandon", "--dry-run")):
+        out = pc.run("rollback", txid, *args, wanted=REFUSED, answer="y")
+        assert "(record-missing)" in out
+        assert "Removing blueVM by hand" in out
+        assert "--abandon" not in out
+
+
+@pytest.mark.parametrize("reason", ["CANCELLED", "FAILED", "UNAVAILABLE"])
+def test_bluevm_hostflow_password(path, reason):
+    # Without sudo the desktop asks for a password, because the owner is not
+    # in the libvirt group. Nobody has to install libvirt when it gets none.
+    error = libvirt.libvirtError("no")
+    error.err = (getattr(libvirt, "VIR_ERR_AUTH_" + reason), 0, "no password", 0, "", *[None] * 4)
+    pc = PC(path)
+
+    def refuse():
+        raise error
+
+    check = pc.check(ERRORS, user=True, connect=refuse)
+    assert check.status("libvirt") == ["error"]
+    password, next_step = check.advice()
+    assert "or run 'sudo bluevm-host check'." in password
+    assert "dnf install" not in check.text
+    # The other checks do not need libvirt
+    assert "sudo bluevm-host setup-vfio" in next_step

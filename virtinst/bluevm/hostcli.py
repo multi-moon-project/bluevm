@@ -391,11 +391,27 @@ def _check_arguments(parser):
     )
 
 
+def _not_authorized(error):
+    """True when polkit did not let the user in: libvirt is there and works"""
+    import libvirt
+
+    return isinstance(error, libvirt.libvirtError) and error.get_error_code() in (
+        libvirt.VIR_ERR_AUTH_CANCELLED,
+        libvirt.VIR_ERR_AUTH_FAILED,
+        libvirt.VIR_ERR_AUTH_UNAVAILABLE,
+    )
+
+
 def _libvirt_error(error):
     detail = printable(str(error)) or _("Could not connect to %s.") % hostrun.SYSTEM_URI
     if isinstance(error, hostrun.LibvirtTimeout):
         # libvirt is there: it answers no list while a VM start waits for its hook
         advice = _("libvirt is busy; a VM may be starting. Try again later.")
+    elif _not_authorized(error):
+        advice = _(
+            "This check asks libvirt, which asks for the password of an administrator. Enter it, "
+            "or run 'sudo bluevm-host check'."
+        )
     else:
         advice = _(
             "Install libvirt and start it: sudo dnf install libvirt-daemon-kvm, "
