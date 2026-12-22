@@ -1,0 +1,4753 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+Tests of the blueVM GTK UI (virtManager/bluevm) that need no display: the
+texts, icons and result rows of the Host Check page, Host Check runs and the
+reaction of the page to connection state changes, the blueVM menu of the
+manager window, the blueVM window, its signal handlers, its one instance per
+connection and its cleanup, the blueVM .ui files, and the import of each
+virtManager/bluevm module without a display. The summary line and the
+status names of the page come from the GTK-free virtinst.bluevm.hostcheck
+and are tested in tests/test_bluevm_hostcheck.py.
+
+The UI modules are imported for real, so PyGObject with the GTK 3 typelibs
+(virt-manager's own dependencies) must be installed. Without them
+tests/conftest.py collects no test from this file, without a skip.
+
+No widget is created. The real methods of the page and of the window run on
+the stand-ins of tests/bluevm_gtkstub.py: a stand-in vmmGObjectUI base
+class, whose builder loads the .ui file into stand-in objects. A stand-in
+object refuses what an object of its real GTK class refuses, as far as
+FakeObject lists it, keeps its state in a private record that the code under
+test cannot reach through a public attribute, and does what GTK 3 does for
+the calls that it models, show_all() included. Worker threads and idle
+callbacks run when the test says so, and an idle callback that returns a
+true value runs again, like in GLib.
+
+The stand-ins are tested here too: against the real GTK, GLib, Pango and
+virt-manager classes as far as those work without a display (signatures,
+argument checks, properties, signal flags, Gtk.Adjustment and
+Gtk.EntryBuffer), and against what GTK 3.24 does with a display for the
+rest.
+"""
+
+# pylint: disable=protected-access
+# The fake page and window classes get the methods of the real classes at
+# runtime (on_fake_base()), and the stand-ins those of the real GTK
+# classes: pylint sees neither.
+# pylint: disable=no-member
+# An empty list is compared with [] on purpose: "not x" also passes for None.
+# pylint: disable=use-implicit-booleaness-not-comparison
+
+import ast
+import fnmatch
+import functools
+import glob
+import inspect
+import logging
+import os
+import re
+import subprocess
+import sys
+import textwrap
+import types
+import xml.etree.ElementTree as ET
+from decimal import Decimal
+from fractions import Fraction
+
+import libvirt
+import pytest
+
+from virtinst.bluevm import hostcheck
+from virtinst.bluevm.hostcheck import CheckResult
+
+from tests import bluevm_gtkstub as gtkstub
+from tests import utils
+
+# Gtk and virtManager only through import_ui_modules(), which keeps GTK away
+# from the display of the machine: this file must not rely on another one
+# having imported them first
+(
+    Atk,
+    Gdk,
+    GLib,
+    GObject,
+    Gtk,
+    Pango,
+    baseclass,
+    vmmasyncjob,
+    vmmconfig,
+    vmmconnection,
+    vmmdomain,
+    vmmerror,
+    vmmstoragebrowse,
+    uihostcheck,
+    uimenu,
+    uiwindow,
+) = gtkstub.import_ui_modules(
+    "gi.repository.Atk",
+    "gi.repository.Gdk",
+    "gi.repository.GLib",
+    "gi.repository.GObject",
+    "gi.repository.Gtk",
+    "gi.repository.Pango",
+    "virtManager.baseclass",
+    "virtManager.asyncjob",
+    "virtManager.config",
+    "virtManager.connection",
+    "virtManager.object.domain",
+    "virtManager.error",
+    "virtManager.storagebrowse",
+    "virtManager.bluevm.hostcheck",
+    "virtManager.bluevm.menu",
+    "virtManager.bluevm.window",
+)
+
+# The stand-ins under the names that they had in this file, which the tests
+# of later phases use (T-17)
+_UIDIR = gtkstub.UIDIR
+_bind = gtkstub.bind
+_property_specs = gtkstub.property_specs
+_check_property = gtkstub.check_property
+_check_signal = gtkstub.check_signal
+_ui_class = gtkstub.ui_class
+_UI_BOOLEANS = gtkstub.UI_BOOLEANS
+_ui_boolean = gtkstub.ui_boolean
+_type_name = gtkstub.type_name
+_INT_RANGES = gtkstub.INT_RANGES
+_GFLOAT_MAX = gtkstub.GFLOAT_MAX
+_check_argument = gtkstub.check_argument
+_check_arguments = gtkstub.check_arguments
+_NUMBER_TYPES = gtkstub.NUMBER_TYPES
+_property_value = gtkstub.property_value
+_modelled_properties = gtkstub.modelled_properties
+_Record = gtkstub.Record
+_FakeObject = gtkstub.FakeObject
+_FakeProps = gtkstub.FakeProps
+_FakeIconTheme = gtkstub.FakeIconTheme
+_FakeClass = gtkstub.FakeClass
+_FakeGtk = gtkstub.FakeGtk
+_FakeBuilder = gtkstub.FakeBuilder
+_FakeGObjectUI = gtkstub.FakeGObjectUI
+_on_fake_base = gtkstub.on_fake_base
+_run_thread = gtkstub.run_thread
+_run_idle = gtkstub.run_idle
+_rec = gtkstub.rec
+_state = gtkstub.state
+_visible = gtkstub.visible
+_children = gtkstub.children
+_last = gtkstub.last
+_count = gtkstub.count
+_hidden = gtkstub.hidden
+_emit = gtkstub.emit
+_FakeConn = gtkstub.FakeConn
+_FakeConnManager = gtkstub.FakeConnManager
+_FakeEngine = gtkstub.FakeEngine
+_FakeErr = gtkstub.FakeErr
+_FakeManager = gtkstub.FakeManager
+
+OK = hostcheck.STATUS_OK
+WARNING = hostcheck.STATUS_WARNING
+ERROR = hostcheck.STATUS_ERROR
+INFO = hostcheck.STATUS_INFO
+
+_NOT_ACTIVE = "The connection is not active. Connect it in the main window to run the Host Check."
+_CONNECTING = "Connecting... The Host Check runs when the connection is active."
+_CHECKING = "Checking the host..."
+
+
+def _result(status, title="Title", detail="Detail.", advice=None):
+    return CheckResult("check", status, title, detail, advice)
+
+
+# The real Host Check page and blueVM window on the stand-in vmmGObjectUI
+_FakePage = _on_fake_base(uihostcheck.vmmBlueVMHostCheck)
+_FakeWindow = _on_fake_base(uiwindow.vmmBlueVM)
+
+
+def _fake_ui(monkeypatch):
+    """
+    Put stand-ins where the blueVM UI modules use the vmmGObjectUI base
+    class, Gtk, the window class (show_instance() makes a window with
+    vmmBlueVM(conn)), the vmmEngine and the vmmConnectionManager, a
+    recorder in place of each pure function that reads libvirt or the host,
+    and a FakeConfig. Returns the engine, with one window counted, the
+    connection manager, the recorders and the config.
+    """
+    monkeypatch.setattr(uihostcheck, "vmmGObjectUI", _FakeGObjectUI)
+    monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk())
+    monkeypatch.setattr(uiwindow, "vmmGObjectUI", _FakeGObjectUI)
+    monkeypatch.setattr(uiwindow, "vmmBlueVMHostCheck", _FakePage)
+    monkeypatch.setattr(uiwindow, "vmmBlueVM", _FakeWindow)
+    # show_instance() keeps the windows in the class
+    monkeypatch.setattr(_FakeWindow, "_instances", None)
+    engine = _FakeEngine(windows=1)
+    monkeypatch.setattr(uiwindow.vmmEngine, "_instance", engine)
+    connmanager = _FakeConnManager({})
+    monkeypatch.setattr(uimenu.vmmConnectionManager, "_instance", connmanager)
+    recorders = gtkstub.install_recorders(monkeypatch)
+    config = gtkstub.install_config(monkeypatch)
+    return types.SimpleNamespace(
+        engine=engine, connmanager=connmanager, recorders=recorders, config=config
+    )
+
+
+def _new_page(monkeypatch, conn, visible=True):
+    """
+    The Host Check page of ``conn`` in a shown or hidden blueVM window, set
+    up by the real vmmBlueVMHostCheck.__init__()
+    """
+    _fake_ui(monkeypatch)
+    return _FakePage(conn, _FakeObject(Gtk.Window, visible=visible))
+
+
+def _new_window(monkeypatch, conn):
+    """
+    The blueVM window of ``conn`` and its Host Check page, set up by their
+    real __init__() methods: hidden, like a new window
+    """
+    _fake_ui(monkeypatch)
+    return _FakeWindow(conn)
+
+
+def _status(page):
+    """
+    The status line of the Host Check page: (busy, the status icon name or
+    None while the icon is hidden, the text, whether Run Again can be
+    clicked)
+    """
+    spinner = page.widget("hostcheck-spinner")
+    # The spinner turns while it is shown
+    assert _state(spinner, "active") == _visible(spinner)
+    icon = page.widget("hostcheck-status-icon")
+    icon_name = _rec(icon).last.get("set_from_icon_name", ("",))[0] if _visible(icon) else None
+    (text,) = _rec(page.widget("hostcheck-status")).last.get("set_text", (None,))
+    return _visible(spinner), icon_name, text, _state(page.widget("hostcheck-run"), "sensitive")
+
+
+def _rows(page):
+    """The accessible names of the rows in the result list of the page"""
+    rows = _children(page.widget("hostcheck-list"))
+    return [_last(_rec(row).accessible, "set_name")[0] for row in rows]
+
+
+def _change_state(page, state):
+    """The connection of ``page`` changes to ``state``: the status line then"""
+    _rec(page.conn).state = state
+    page.conn.emit("state-changed")
+    return _status(page)
+
+
+#################
+# The stand-ins #
+#################
+
+# The stand-ins of virt-manager objects and their real classes
+_VIRT_MANAGER_STAND_INS = (
+    (gtkstub.FakeConn, vmmconnection.vmmConnection),
+    (gtkstub.FakeDomain, vmmdomain.vmmDomain),
+    (gtkstub.FakeConnManager, uimenu.vmmConnectionManager),
+    (gtkstub.FakeEngine, uiwindow.vmmEngine),
+    (gtkstub.FakeErr, vmmerror.vmmErrorDialog),
+    (gtkstub.FakeConfig, vmmconfig.vmmConfig),
+    (gtkstub.FakeAsyncJob, vmmasyncjob.vmmAsyncJob),
+    (gtkstub.FakeStorageBrowser, vmmstoragebrowse.vmmStorageBrowser),
+)
+
+# The parameters of a stand-in method that binds its arguments to the
+# signature of the real method when it is called
+_BOUND_AT_CALL = [
+    ("self", "POSITIONAL_OR_KEYWORD", False),
+    ("args", "VAR_POSITIONAL", False),
+    ("kwargs", "VAR_KEYWORD", False),
+]
+
+# The GTK behaviors that the Phase 3 pages need (FASE3-WIZARD 6.6)
+_NEW_BEHAVIOURS = (
+    (Gtk.Entry, "get_text"),
+    (Gtk.Entry, "set_text"),
+    (Gtk.ToggleButton, "get_active"),
+    (Gtk.ToggleButton, "set_active"),
+    (Gtk.CheckButton, "get_active"),
+    (Gtk.CheckButton, "set_active"),
+    (Gtk.RadioButton, "get_active"),
+    (Gtk.RadioButton, "set_active"),
+    (Gtk.ComboBoxText, "append"),
+    (Gtk.ComboBoxText, "remove_all"),
+    (Gtk.ComboBoxText, "get_active_id"),
+    (Gtk.ComboBoxText, "set_active_id"),
+    (Gtk.SpinButton, "set_range"),
+    (Gtk.SpinButton, "get_value_as_int"),
+    (Gtk.SpinButton, "set_value"),
+    (Gtk.Notebook, "set_current_page"),
+    (Gtk.Notebook, "get_current_page"),
+    (Gtk.ListBox, "remove"),
+    (Gtk.ListBox, "select_row"),
+    (Gtk.ListBox, "get_selected_row"),
+    (Gtk.Label, "get_text"),
+    (Gtk.Expander, "set_expanded"),
+)
+
+
+def _stand_in_methods(cls):
+    """
+    The public functions, staticmethods and classmethods of the class
+    ``cls`` and of its bases, by name: what the code under test can call
+    """
+    methods = {}
+    seen = set()
+    for klass in cls.__mro__[:-1]:
+        for name, value in vars(klass).items():
+            if name.startswith("_") or name in seen:
+                continue
+            seen.add(name)
+            if inspect.isfunction(value) or isinstance(value, (staticmethod, classmethod)):
+                methods[name] = value
+    return methods
+
+
+def _parameters(value):
+    """The parameters of a function, staticmethod or classmethod (inspect_parameters())"""
+    if isinstance(value, (staticmethod, classmethod)):
+        value = value.__func__
+    return gtkstub.inspect_parameters(value)
+
+
+def _self_attributes(tree):
+    """The names that the code of the ast ``tree`` assigns as self.<name>"""
+    return {
+        node.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute)
+        and isinstance(node.ctx, ast.Store)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "self"
+    }
+
+
+def _real_names(cls):
+    """
+    The public names of the real class ``cls``: its attributes and those
+    that the methods of its Python classes (the MRO) assign to self
+    """
+    names = set(dir(cls))
+    for klass in cls.__mro__:
+        try:
+            source = inspect.getsource(klass)
+        except (OSError, TypeError):
+            # A class of C, such as GObject.Object
+            continue
+        names |= _self_attributes(ast.parse(textwrap.dedent(source)))
+    return {name for name in names if not name.startswith("_")}
+
+
+def _source_names(path, class_name):
+    """
+    The public names of the class ``class_name`` of the Python file
+    ``path``, for a module that cannot be imported: what its body defines
+    and what its methods assign to self, besides what it inherits
+    """
+    with open(path, encoding="utf-8") as f:
+        tree = ast.parse(f.read(), path)
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == class_name:
+            names = _self_attributes(node)
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    names.add(item.name)
+                elif isinstance(item, ast.Assign):
+                    names |= {target.id for target in item.targets if isinstance(target, ast.Name)}
+            return {name for name in names if not name.startswith("_")}
+    raise LookupError("No class %s in %s" % (class_name, path))
+
+
+def _public(obj):
+    return {name for name in dir(obj) if not name.startswith("_")}
+
+
+class _SignalLog:
+    """
+    Records the emissions of the signals that watch() connects, of
+    stand-ins or of real objects, in their order: (name, signal, what
+    ``probe()`` returns then, if there is a probe, then the arguments of the
+    signal)
+    """
+
+    def __init__(self):
+        self.entries = []
+
+    def watch(self, obj, signal, name, probe=None):
+        obj.connect(signal, self._handler, (name, signal, probe))
+
+    def _handler(self, *args):
+        name, signal, probe = args[-1]
+        values = (probe(),) if probe else ()
+        self.entries.append((name, signal) + values + args[1:-1])
+
+    def take(self):
+        """The entries since the last take()"""
+        entries = list(self.entries)
+        del self.entries[:]
+        return entries
+
+
+def _outcome(func, *args):
+    """What a call of ``func`` does: "ok", or the type and message of its exception"""
+    try:
+        func(*args)
+    except Exception as e:
+        return type(e), str(e)
+    return "ok"
+
+
+def _write_ui(tmp_path, content):
+    """A .ui file with the objects ``content``: its path"""
+    uifile = tmp_path / "bluevm-test.ui"
+    uifile.write_text("<interface>%s</interface>" % content, encoding="utf-8")
+    return str(uifile)
+
+
+def test_bluevm_ui_stand_ins(tmp_path):
+    """
+    The stand-ins refuse what the real objects refuse, so that a test fails
+    where the app would
+    """
+    fake_gtk = _FakeGtk()
+    box = fake_gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    box.set_border_width(6)
+    assert _last(box, "set_border_width") == (6,)
+    # A method that the real class lacks, or arguments that do not fit it
+    with pytest.raises(AttributeError):
+        box.set_bogus(6)
+    with pytest.raises(TypeError):
+        box.set_border_width()
+    with pytest.raises(TypeError):
+        box.pack_start(fake_gtk.Label())
+    # A property that the real class lacks, a value of the wrong type, and
+    # positional arguments
+    with pytest.raises(TypeError):
+        fake_gtk.Box(bogus=12)
+    with pytest.raises(TypeError):
+        fake_gtk.Box(spacing="12")
+    with pytest.raises(TypeError):
+        fake_gtk.Box(spacing=None)
+    with pytest.raises(TypeError):
+        fake_gtk.Box(12)
+    # A signal that the real class lacks, and a handler that is no function
+    with pytest.raises(TypeError):
+        box.connect("bogus-signal", print)
+    with pytest.raises(TypeError):
+        box.connect("destroy", "print")
+    # No made-up return values and no made-up effects: Gtk.Menu.append() is
+    # valid GTK, but without a behavior here it would add nothing
+    with pytest.raises(NotImplementedError):
+        box.get_spacing()
+    with pytest.raises(NotImplementedError):
+        fake_gtk.Menu().append(fake_gtk.MenuItem())
+    with pytest.raises(NotImplementedError):
+        fake_gtk.main_quit()
+    # A widget is in one container at a time
+    label = fake_gtk.Label()
+    box.add(label)
+    with pytest.raises(AssertionError):
+        fake_gtk.Box().add(label)
+    # Constructor functions take the arguments of the real ones
+    image = fake_gtk.Image.new_from_icon_name("dialog-warning", Gtk.IconSize.BUTTON)
+    assert _rec(image).cls is Gtk.Image
+    assert _rec(image).args == ("dialog-warning", Gtk.IconSize.BUTTON)
+    with pytest.raises(TypeError):
+        fake_gtk.Image.new_from_icon_name("dialog-warning")
+
+    # vmmGObjectUI.__init__(self, filename, windowname, builder=None, topwin=None)
+    topwin = _FakeObject(Gtk.Window)
+    page = _FakeGObjectUI("bluevm-hostcheck.ui", None, topwin=topwin)
+    assert page.topwin is topwin
+    # A topwin passed positionally is the builder: widget(None) raises
+    # TypeError, like the real Gtk.Builder.get_object(None)
+    with pytest.raises(TypeError):
+        _FakeGObjectUI("bluevm-hostcheck.ui", None, topwin)
+    with pytest.raises(TypeError):
+        _FakeGObjectUI("bluevm-window.ui", "vmm-bluevm", None, None, None)
+    window = _FakeGObjectUI("bluevm-window.ui", "vmm-bluevm")
+    assert window.topwin is window.widget("vmm-bluevm")
+    assert not window.is_visible()
+
+    # The builder refuses what Gtk.Builder refuses (a property or a signal
+    # that the class lacks, a handler that connect_signals() lacks) and,
+    # stricter than Gtk.Builder, which only warns, a boolean that it cannot
+    # parse
+    uifile = tmp_path / "bluevm-test.ui"
+    template = '<interface><object class="GtkButton" id="button">%s</object></interface>'
+    for error, content in (
+        (TypeError, '<property name="bogus">1</property>'),
+        (TypeError, '<signal name="bogus" handler="on_button"/>'),
+        (ValueError, '<property name="visible">maybe</property>'),
+    ):
+        uifile.write_text(template % content, encoding="utf-8")
+        with pytest.raises(error):
+            _FakeBuilder(str(uifile))
+    uifile.write_text(template % '<signal name="clicked" handler="on_button"/>', encoding="utf-8")
+    builder = _FakeBuilder(str(uifile))
+    with pytest.raises(AttributeError):
+        builder.connect_signals({})
+    builder.connect_signals({"on_button": print})
+    assert _rec(builder.get_object("button")).signals == {"clicked": [(print, ())]}
+    assert builder.get_object("bogus") is None
+    with pytest.raises(TypeError):
+        builder.get_object(None)
+
+    # The stand-ins of virt-manager objects have only methods of the real
+    # classes, with their parameters (inspect.signature()), their own and
+    # the ones that they inherit. A method that takes (*args, **kwargs)
+    # binds them to the real signature when it is called
+    # (test_bluevm_ui_stand_in_err()).
+    for fake, real in _VIRT_MANAGER_STAND_INS:
+        methods = _stand_in_methods(fake)
+        assert methods, fake.__name__
+        for name, value in methods.items():
+            real_value = inspect.getattr_static(real, name, None)
+            assert real_value is not None, (fake.__name__, name)
+            if _parameters(value) != _BOUND_AT_CALL:
+                assert _parameters(value) == _parameters(real_value), (fake.__name__, name)
+    # The code under test makes a storage browser itself
+    assert _parameters(gtkstub.FakeStorageBrowser.__init__) == _parameters(
+        vmmstoragebrowse.vmmStorageBrowser.__init__
+    )
+
+    # The tables of the GTK behaviors agree with the real GTK classes: each
+    # modelled method, constructor, property and signal exists there and
+    # takes the same arguments, and each class handler runs when the real
+    # signal runs it
+    assert gtkstub.check_model() == []
+    # The behaviors that the Phase 3 pages need (FASE3-WIZARD 6.6), each on
+    # a class that has the method; the other tests here check what they do
+    for cls, name in _NEW_BEHAVIOURS:
+        assert callable(getattr(cls, name, None)), (cls.__name__, name)
+        assert callable(gtkstub.FakeObject(cls)._behavior(name)), (cls.__name__, name)
+
+
+def test_bluevm_ui_stand_in_attributes(monkeypatch):
+    """
+    A virt-manager stand-in has no public attribute that its real class
+    lacks, neither a method nor a value: what it records is in its private
+    record (rec()), so that the code under test cannot use it
+    """
+    conn = _FakeConn("active")
+    vm = gtkstub.FakeDomain(conn, "win11", "uuid-1")
+    gtkstub.install_storage_browser(monkeypatch)
+    instances = [
+        (conn, vmmconnection.vmmConnection),
+        (vm, vmmdomain.vmmDomain),
+        (_FakeConnManager({}), uimenu.vmmConnectionManager),
+        (_FakeEngine(windows=1), uiwindow.vmmEngine),
+        (_FakeErr(), vmmerror.vmmErrorDialog),
+        (gtkstub.FakeConfig(), vmmconfig.vmmConfig),
+        (
+            gtkstub.FakeAsyncJob(print, [], print, [], "Title", "Text", None),
+            vmmasyncjob.vmmAsyncJob,
+        ),
+        (gtkstub.FakeStorageBrowser(conn), vmmstoragebrowse.vmmStorageBrowser),
+        (_FakeGObjectUI(None, None), baseclass.vmmGObjectUI),
+    ]
+    assert {type(fake) for fake, _real in instances} >= {
+        fake for fake, _real in _VIRT_MANAGER_STAND_INS
+    }
+    for fake, real in instances:
+        assert _public(fake) - _real_names(real) == set(), type(fake).__name__
+    # vmmVMWindow and vmmManager abort the process on import without a
+    # display: their source and the names of vmmGObjectUI
+    base = _real_names(baseclass.vmmGObjectUI)
+    for fake, filename, class_name in (
+        (gtkstub.install_vmwindow(monkeypatch)(vm), "vmwindow.py", "vmmVMWindow"),
+        (_FakeManager(conn), "manager.py", "vmmManager"),
+    ):
+        path = os.path.join(utils.TOPDIR, "virtManager", filename)
+        assert _public(fake) - _source_names(path, class_name) - base == set(), class_name
+    # What the stand-ins record is in their records
+    assert _public(_rec(conn)) >= {"state", "uri", "vms", "priority_ticks", "signals"}
+    assert _rec(_FakeErr()).calls == []
+    # The check sees a public value that the real class lacks
+    monkeypatch.setattr(conn, "calls", [], raising=False)
+    assert _public(conn) - _real_names(vmmconnection.vmmConnection) == {"calls"}
+
+
+def test_bluevm_ui_stand_in_state():
+    """
+    A stand-in keeps its state out of its namespace: the code under test
+    must use the GTK API, like with a real widget
+    """
+    fake_gtk = _FakeGtk()
+    box = fake_gtk.Box()
+    label = fake_gtk.Label()
+    box.add(label)
+    # A GTK widget has none of these attributes: AttributeError in the app
+    for name in ("children", "visible", "sensitive", "parent", "calls", "signals", "cls"):
+        with pytest.raises(AttributeError):
+            getattr(box, name)
+    # A real widget would keep these as plain Python attributes that change
+    # nothing (the widget stays hidden): the stand-in refuses them
+    for name, value in (
+        ("visible", True),
+        ("sensitive", False),
+        ("set_visible", print),
+        ("props", None),
+    ):
+        with pytest.raises(AttributeError):
+            setattr(box, name, value)
+    assert not box.get_visible()
+    # A field of the C struct of the class has no stand-in
+    with pytest.raises(NotImplementedError):
+        getattr(fake_gtk.Spinner(), "parent")
+    assert box.get_children() == [label]
+    assert label.get_parent() is box
+
+    # props has the properties of the real class, like in PyGObject: the
+    # modelled ones can be read, every writable one can be written
+    assert box.props.visible is False
+    box.props.visible = True
+    assert box.get_visible()
+    box.props.no_show_all = True
+    assert box.get_no_show_all()
+    assert box.get_property("sensitive") is True
+    box.set_property("sensitive", False)
+    assert box.props.sensitive is False
+    box.props.spacing = 3
+    assert _last(box, "set_property") == ("spacing", 3)
+    with pytest.raises(NotImplementedError):
+        getattr(box.props, "spacing")
+    # Names that are no property, values of the wrong type, and properties
+    # that cannot be written
+    with pytest.raises(AttributeError):
+        getattr(box.props, "bogus")
+    with pytest.raises(AttributeError):
+        box.props.bogus = 1
+    with pytest.raises(TypeError):
+        box.get_property("bogus")
+    with pytest.raises(TypeError):
+        box.props.spacing = "3"
+    window = fake_gtk.Window()
+    with pytest.raises(TypeError):
+        window.props.has_toplevel_focus = True
+    with pytest.raises(TypeError):
+        window.props.type = Gtk.WindowType.POPUP
+
+
+def test_bluevm_ui_stand_in_arguments():
+    """
+    The stand-ins refuse the arguments of GI methods that PyGObject refuses
+    (_check_argument()), and take the ones that it takes
+    """
+    fake_gtk = _FakeGtk()
+    box = fake_gtk.Box()
+    label = fake_gtk.Label()
+    row = fake_gtk.ListBoxRow()
+    accessible = row.get_accessible()
+    image = fake_gtk.Image()
+    item = fake_gtk.MenuItem()
+    listbox = fake_gtk.ListBox()
+    for error, method, args in (
+        # None where the argument is not nullable
+        (TypeError, box.set_border_width, (None,)),
+        (TypeError, label.set_text, (None,)),
+        (TypeError, label.set_markup, (None,)),
+        (TypeError, row.set_name, (None,)),
+        (TypeError, accessible.set_name, (None,)),
+        (TypeError, accessible.set_description, (None,)),
+        (TypeError, image.set_valign, (None,)),
+        (TypeError, box.pack_start, (None, False, False, 0)),
+        (TypeError, fake_gtk.Window().set_title, (None,)),
+        (TypeError, fake_gtk.IconTheme.get_default().has_icon, (None,)),
+        (TypeError, fake_gtk.MenuItem.new_with_mnemonic, (None,)),
+        # The wrong basic type
+        (TypeError, box.set_border_width, ("6",)),
+        (TypeError, label.set_xalign, ("0",)),
+        (TypeError, label.set_text, (5,)),
+        (TypeError, label.set_text, (b"text",)),
+        (TypeError, fake_gtk.MenuItem.new_with_mnemonic, (5,)),
+        (TypeError, fake_gtk.Image.new_from_icon_name, ("dialog-warning", "button")),
+        # Numbers out of range
+        (OverflowError, box.set_border_width, (-1,)),
+        (OverflowError, box.set_border_width, (2**32,)),
+        (OverflowError, label.set_xalign, (1e300,)),
+        # Objects of the wrong class, and a callback that is no function
+        (TypeError, box.pack_start, ("label", False, False, 0)),
+        (TypeError, box.pack_start, (_FakeObject(Atk.Object), False, False, 0)),
+        (TypeError, item.set_submenu, (label,)),
+        (TypeError, listbox.set_header_func, (5, None)),
+    ):
+        with pytest.raises(error):
+            method(*args)
+    # The messages of PyGObject, which count self
+    with pytest.raises(TypeError, match="^Argument 1 does not allow None as a value$"):
+        row.set_name(None)
+    with pytest.raises(TypeError, match="^Argument 2 does not allow None as a value$"):
+        image.set_from_icon_name("dialog-warning", None)
+    with pytest.raises(TypeError, match="^Argument 0 does not allow None as a value$"):
+        fake_gtk.MenuItem.new_with_mnemonic(None)
+    # A refused call is not recorded
+    assert [name for name, _args in _rec(row).calls] == ["get_accessible"]
+
+    # Like PyGObject: a gboolean takes any value, a number of another type
+    # is converted, a nullable argument takes None, and an enum is checked
+    # for None only (GTK takes "start" for Gtk.Align.START)
+    label.set_visible(None)
+    label.set_selectable("yes")
+    box.set_border_width(6.7)
+    box.set_border_width(True)
+    label.set_xalign(1)
+    # A gfloat takes infinities and NaN: only a finite number can overflow
+    label.set_xalign(float("inf"))
+    label.set_xalign(float("-inf"))
+    label.set_xalign(float("nan"))
+    label.set_tooltip_text(None)
+    image.set_from_icon_name(None, Gtk.IconSize.BUTTON)
+    image.set_valign("start")
+    item.set_submenu(None)
+    listbox.set_header_func(None, None)
+    fake_gtk.Image.new_from_icon_name(None, Gtk.IconSize.BUTTON)
+    box.pack_start(label, None, "", True)
+    assert not _visible(label)
+    assert _children(box) == [label]
+
+
+def test_bluevm_ui_stand_in_show_all(tmp_path):
+    """
+    show(), show_all() and set_no_show_all() like in GTK 3, and the flags
+    of a .ui file. _hidden() lists what GTK would not draw.
+    """
+    fake_gtk = _FakeGtk()
+    outer = fake_gtk.Box()
+    inner = fake_gtk.Box()
+    leaf = fake_gtk.Label()
+    no_show = fake_gtk.Box()
+    no_show_leaf = fake_gtk.Label()
+    inner.add(leaf)
+    no_show.add(no_show_leaf)
+    no_show.set_no_show_all(True)
+    outer.add(inner)
+    outer.add(no_show)
+    # show() shows the widget only
+    outer.show()
+    assert _hidden(outer) == [inner, no_show]
+    # show_all() shows its children too, but neither a widget with
+    # no-show-all nor what is in it
+    outer.show_all()
+    assert _visible(leaf)
+    assert _hidden(outer) == [no_show]
+    no_show.show_all()
+    assert _hidden(outer) == [no_show]
+    no_show.show()
+    assert _hidden(outer) == [no_show_leaf]
+    # present() shows the window only: what is in it keeps its own flags
+    window = fake_gtk.Window()
+    window.add(fake_gtk.Box())
+    window.present()
+    assert _hidden(window) == _children(window)
+    # destroy() takes a widget out of its container and hides it before the
+    # handlers of "destroy" run, and hides a shown window (GTK 3.24.52,
+    # recorded under Xvfb)
+    log = _SignalLog()
+    log.watch(leaf, "destroy", "leaf", lambda: (leaf.get_visible(), leaf.get_parent()))
+    log.watch(window, "destroy", "window", window.get_visible)
+    leaf.destroy()
+    window.destroy()
+    assert log.take() == [("leaf", "destroy", (False, None)), ("window", "destroy", False)]
+    assert _children(inner) == []
+    assert not _visible(leaf)
+    assert not _visible(window)
+
+    # A menu item shows the items of its submenu too. The menu itself shows
+    # when it pops up.
+    item = fake_gtk.MenuItem.new_with_mnemonic("_Menu")
+    menu = fake_gtk.Menu()
+    menu_item = fake_gtk.MenuItem()
+    menu.add(menu_item)
+    item.set_submenu(menu)
+    item.show_all()
+    assert _visible(item)
+    assert _visible(menu_item)
+    assert not _visible(menu)
+    assert item.get_submenu() is menu
+    # The items of a submenu are drawn when it pops up, whatever the flag
+    # of the menu itself: a hidden one counts
+    assert _hidden(item) == []
+    menu_item.hide()
+    assert _hidden(item) == [menu_item]
+
+    # The flags of a .ui file, booleans as Gtk.Builder reads them, and a
+    # submenu, which is no child of its menu item
+    uifile = tmp_path / "bluevm-test.ui"
+    uifile.write_text(
+        """<interface>
+  <object class="GtkBox" id="box">
+    <property name="visible">yes</property>
+    <child><object class="GtkLabel" id="label"/></child>
+    <child>
+      <object class="GtkButton" id="button">
+        <property name="visible">1</property>
+        <property name="sensitive">False</property>
+      </object>
+    </child>
+    <child>
+      <object class="GtkMenuBar" id="menubar">
+        <property name="visible">TRUE</property>
+        <property name="no_show_all">t</property>
+        <child>
+          <object class="GtkMenuItem" id="item">
+            <child type="submenu"><object class="GtkMenu" id="menu"/></child>
+          </object>
+        </child>
+      </object>
+    </child>
+  </object>
+</interface>
+""",
+        encoding="utf-8",
+    )
+    builder = _FakeBuilder(str(uifile))
+    assert _hidden(builder.get_object("box")) == [
+        builder.get_object("label"),
+        builder.get_object("item"),
+    ]
+    assert not builder.get_object("button").get_sensitive()
+    assert builder.get_object("menubar").get_no_show_all()
+    assert builder.get_object("item").get_submenu() is builder.get_object("menu")
+    assert not _children(builder.get_object("item"))
+
+
+# A window like the blueVM window, for test_bluevm_ui_stand_in_destroy()
+_DESTROY_UI = """
+<object class="GtkWindow" id="window">
+  <child><object class="GtkBox" id="vbox">
+    <child><object class="GtkMenuBar" id="menubar">
+      <child><object class="GtkMenuItem" id="file">
+        <child type="submenu"><object class="GtkMenu" id="menu">
+          <child><object class="GtkMenuItem" id="view"/></child>
+          <child><object class="GtkSeparatorMenuItem" id="sep"/></child>
+          <child><object class="GtkMenuItem" id="close"/></child>
+        </object></child>
+        <child><object class="GtkLabel" id="file-label"/></child>
+      </object></child>
+      <child><object class="GtkMenuItem" id="help"/></child>
+    </object></child>
+    <child><object class="GtkBox" id="content">
+      <child><object class="GtkNotebook" id="notebook">
+        <child><object class="GtkBox" id="page0">
+          <child><object class="GtkLabel" id="leaf"/></child>
+        </object></child>
+        <child type="tab"><object class="GtkLabel" id="tab0"/></child>
+        <child><object class="GtkBox" id="page1">
+          <child><object class="GtkScrolledWindow" id="scroll">
+            <child><object class="GtkViewport" id="viewport">
+              <child><object class="GtkListBox" id="list">
+                <child><object class="GtkListBoxRow" id="row0">
+                  <child><object class="GtkLabel" id="row0-label"/></child>
+                </object></child>
+                <child><object class="GtkListBoxRow" id="row1"/></child>
+                <child><object class="GtkLabel" id="wrapped"/></child>
+              </object></child>
+            </object></child>
+          </object></child>
+        </object></child>
+        <child><object class="GtkBox" id="page2"/></child>
+      </object></child>
+    </object></child>
+    <child><object class="GtkButtonBox" id="bbox">
+      <child><object class="GtkButton" id="button"/></child>
+    </object></child>
+  </object></child>
+</object>
+"""
+
+
+def test_bluevm_ui_stand_in_destroy(tmp_path):
+    """
+    destroy() like GTK 3.24.52 (recorded under Xvfb, FASE3-WIZARD 6.6): the
+    widget leaves its container and is hidden, its "destroy" handlers run,
+    then what is in it is destroyed in the order of GTK (the submenu of a
+    menu item before its child, the menu leaving its item before its items,
+    the pages of a notebook with their tab labels, the rows of a list),
+    without the signals of a removal while the container is in
+    destruction; then the handlers of the widget are disconnected
+    """
+    builder = _FakeBuilder(_write_ui(tmp_path, _DESTROY_UI))
+    get = builder.get_object
+    window, notebook, listbox, file_item = get("window"), get("notebook"), get("list"), get("file")
+    window.show_all()
+    notebook.set_current_page(1)
+    listbox.select_row(get("row0"))
+    wrapper = get("wrapped").get_parent()
+
+    def name(widget):
+        return "wrapper" if widget is wrapper else (_rec(widget).ui_id if widget else None)
+
+    def page_state():
+        return notebook.get_current_page(), notebook.get_n_pages()
+
+    def row_state(row):
+        return lambda: (name(listbox.get_selected_row()), row.is_selected())
+
+    extras = {
+        "file": lambda: name(file_item.get_submenu()),
+        "menu": lambda: name(file_item.get_submenu()),
+        "view": lambda: name(file_item.get_submenu()),
+        "close": lambda: name(file_item.get_submenu()),
+        "notebook": page_state,
+        "tab0": page_state,
+        "page0": page_state,
+        "page1": page_state,
+        "page2": page_state,
+        "list": lambda: name(listbox.get_selected_row()),
+        "row0": row_state(get("row0")),
+        "row1": row_state(get("row1")),
+        "wrapper": row_state(wrapper),
+    }
+    widgets = list(_rec(builder).objects.values()) + [wrapper]
+    log = _SignalLog()
+    for widget in widgets:
+        extra = extras.get(name(widget))
+
+        def probe(widget=widget, extra=extra):
+            gone = _rec(widget).parent is None and not _visible(widget)
+            values = (gone, [name(child) for child in _children(widget)])
+            return values + ((extra(),) if extra else ())
+
+        log.watch(widget, "destroy", name(widget), probe)
+    log.watch(notebook, "page-removed", "notebook", page_state)
+    log.watch(notebook, "switch-page", "notebook")
+    log.watch(listbox, "row-selected", "list")
+    log.watch(listbox, "selected-rows-changed", "list")
+    window.destroy()
+    assert log.take() == [
+        ("window", "destroy", (True, ["vbox"])),
+        ("vbox", "destroy", (True, ["menubar", "content", "bbox"])),
+        ("menubar", "destroy", (True, ["file", "help"])),
+        ("file", "destroy", (True, ["file-label"], "menu")),
+        # The menu is still the submenu while its handlers run, and leaves
+        # its item before its items are destroyed
+        ("menu", "destroy", (True, ["view", "sep", "close"], "menu")),
+        ("view", "destroy", (True, [], None)),
+        ("sep", "destroy", (True, [])),
+        ("close", "destroy", (True, [], None)),
+        ("file-label", "destroy", (True, [])),
+        ("help", "destroy", (True, [])),
+        ("content", "destroy", (True, ["notebook"])),
+        ("notebook", "destroy", (True, ["page0", "page1", "page2"], (1, 3))),
+        # A page leaves, its tab label is destroyed, "page-removed", then
+        # the page is destroyed; no page becomes the current one
+        ("tab0", "destroy", (True, [], (0, 2))),
+        ("notebook", "page-removed", (0, 2), get("page0"), 0),
+        ("page0", "destroy", (True, ["leaf"], (0, 2))),
+        ("leaf", "destroy", (True, [])),
+        ("notebook", "page-removed", (-1, 1), get("page1"), 0),
+        ("page1", "destroy", (True, ["scroll"], (-1, 1))),
+        ("scroll", "destroy", (True, ["viewport"])),
+        ("viewport", "destroy", (True, ["list"])),
+        ("list", "destroy", (True, ["row0", "row1", "wrapper"], "row0")),
+        ("row0", "destroy", (True, ["row0-label"], (None, True))),
+        ("row0-label", "destroy", (True, [])),
+        ("row1", "destroy", (True, [], (None, False))),
+        ("wrapper", "destroy", (True, ["wrapped"], (None, False))),
+        ("wrapped", "destroy", (True, [])),
+        ("notebook", "page-removed", (-1, 0), get("page2"), 0),
+        ("page2", "destroy", (True, [], (-1, 0))),
+        ("bbox", "destroy", (True, ["button"])),
+        ("button", "destroy", (True, [])),
+    ]
+    for widget in widgets:
+        assert _rec(widget).parent is None, name(widget)
+        assert not _visible(widget), name(widget)
+        assert _children(widget) == [], name(widget)
+    assert file_item.get_submenu() is None
+    assert get("menu").get_attach_widget() is None
+    assert (notebook.get_current_page(), notebook.get_n_pages()) == (-1, 0)
+    assert notebook.get_nth_page(0) is None
+    assert listbox.get_selected_row() is None
+    assert get("row0").is_selected()
+    # GObject disconnected every handler: a destroyed widget can be
+    # destroyed again, and only a handler connected since then runs
+    get("button").clicked()
+    window.destroy()
+    assert log.take() == []
+    log.watch(window, "destroy", "again")
+    window.destroy()
+    assert log.take() == [("again", "destroy")]
+
+    fake_gtk = _FakeGtk()
+    # destroy() of a widget in destruction does nothing, also from the
+    # handler of a child; a child that a handler destroyed first is not
+    # destroyed again
+    outer, inner, leaf = fake_gtk.Box(), fake_gtk.Box(), fake_gtk.Label()
+    outer.add(inner)
+    inner.add(leaf)
+    seen = []
+    outer.connect("destroy", lambda widget: (seen.append("outer"), widget.destroy()))
+    inner.connect("destroy", lambda widget: (seen.append("inner"), outer.destroy()))
+    leaf.connect("destroy", lambda widget: seen.append("leaf"))
+    outer.destroy()
+    assert seen == ["outer", "inner", "leaf"]
+    outer, first, second = fake_gtk.Box(), fake_gtk.Label(), fake_gtk.Label()
+    outer.add(first)
+    outer.add(second)
+    seen = []
+    outer.connect("destroy", lambda _widget: (seen.append("outer"), second.destroy()))
+    first.connect("destroy", lambda _widget: seen.append("first"))
+    second.connect("destroy", lambda _widget: seen.append("second"))
+    outer.destroy()
+    assert seen == ["outer", "second", "first"]
+
+    # A submenu destroyed on its own leaves its item before its items are
+    # destroyed; a menu item destroys its submenu
+    item, submenu, subitem = fake_gtk.MenuItem(), fake_gtk.Menu(), fake_gtk.MenuItem()
+    submenu.add(subitem)
+    item.set_submenu(submenu)
+    assert submenu.get_attach_widget() is item
+    seen = []
+    submenu.connect("destroy", lambda _widget: seen.append(("menu", item.get_submenu())))
+    subitem.connect("destroy", lambda _widget: seen.append(("item", item.get_submenu())))
+    submenu.destroy()
+    assert seen == [("menu", submenu), ("item", None)]
+    assert (item.get_submenu(), submenu.get_attach_widget()) == (None, None)
+    item2, submenu2 = fake_gtk.MenuItem(), fake_gtk.Menu()
+    item2.set_submenu(submenu2)
+    seen = []
+    item2.connect("destroy", lambda _widget: seen.append(("item", item2.get_submenu())))
+    submenu2.connect("destroy", lambda _widget: seen.append(("menu", item2.get_submenu())))
+    item2.destroy()
+    assert seen == [("item", submenu2), ("menu", submenu2)]
+    assert item2.get_submenu() is None
+    # set_submenu() moves the attachment; GTK only warns about a menu that
+    # is attached to another item and keeps it there, the stand-in refuses
+    menu3, other_item = fake_gtk.Menu(), fake_gtk.MenuItem()
+    item.set_submenu(menu3)
+    item.set_submenu(None)
+    assert (item.get_submenu(), menu3.get_attach_widget()) == (None, None)
+    item.set_submenu(menu3)
+    with pytest.raises(AssertionError):
+        other_item.set_submenu(menu3)
+    assert (menu3.get_attach_widget(), other_item.get_submenu()) == (item, None)
+    # GTK puts a menu in a popup window of its own, which the stand-in does
+    # not model
+    with pytest.raises(NotImplementedError):
+        menu3.get_parent()
+
+    # A page destroyed on its own: GTK switches to another page first,
+    # which the stand-in does not model
+    pages = fake_gtk.Notebook()
+    page = fake_gtk.Box(visible=True)
+    pages.add(page)
+    with pytest.raises(NotImplementedError):
+        page.destroy()
+
+    # "page-removed" gives the number that the page has when it leaves: a
+    # "destroy" handler of the notebook that destroys the last page first,
+    # or one of the first page that destroys the last one (GTK 3.24.52
+    # under Xvfb)
+    def removed(holder_index):
+        notebook = fake_gtk.Notebook()
+        pages = [fake_gtk.Box(visible=True) for _index in range(3)]
+        for page in pages:
+            notebook.add(page)
+        names = {page: "p%d" % index for index, page in enumerate(pages)}
+        seen = []
+        notebook.connect(
+            "page-removed", lambda _notebook, page, num: seen.append((names[page], num))
+        )
+        holder = notebook if holder_index is None else pages[holder_index]
+        holder.connect("destroy", lambda _widget: pages[2].destroy())
+        notebook.destroy()
+        return seen
+
+    assert removed(None) == [("p2", 2), ("p0", 0), ("p1", 0)]
+    assert removed(0) == [("p0", 0), ("p2", 1), ("p1", 0)]
+
+    # Radio buttons (GTK 3.24.52 under Xvfb): the destroyed button leaves
+    # its group after its handlers, a member left alone gets
+    # "group-changed" first, and nobody turns active
+    radios = {key: fake_gtk.RadioButton() for key in "abc"}
+    radios["b"].join_group(radios["a"])
+    radios["c"].join_group(radios["a"])
+    radios["b"].set_active(True)
+    names = {radio: key for key, radio in radios.items()}
+
+    def group(key):
+        return [names[radio] for radio in radios[key].get_group()]
+
+    log = _SignalLog()
+    for key, radio in radios.items():
+        log.watch(radio, "destroy", key, functools.partial(group, key))
+        log.watch(radio, "group-changed", key, functools.partial(group, key))
+        log.watch(radio, "toggled", key)
+    radios["b"].destroy()
+    assert log.take() == [("b", "destroy", ["c", "b", "a"]), ("b", "group-changed", [])]
+    assert (group("a"), group("b"), group("c")) == (["c", "a"], [], ["c", "a"])
+    assert [radio.get_active() for radio in radios.values()] == [False, True, False]
+    radios["c"].destroy()
+    assert log.take() == [
+        ("c", "destroy", ["c", "a"]),
+        ("a", "group-changed", ["a"]),
+        ("c", "group-changed", []),
+    ]
+    radios["a"].destroy()
+    assert log.take() == [("a", "destroy", ["a"])]
+    assert group("a") == []
+    # A radio button leaves its group before what is in it is destroyed
+    box, first, label = fake_gtk.Box(), fake_gtk.RadioButton(), fake_gtk.Label()
+    second = fake_gtk.RadioButton.new_from_widget(first)
+    first.add(label)
+    box.add(first)
+    box.add(second)
+    for widget, key in ((first, "r1"), (second, "r2"), (label, "r1-label")):
+        log.watch(widget, "destroy", key)
+    for widget, key in ((first, "r1"), (second, "r2")):
+        log.watch(widget, "group-changed", key)
+    box.destroy()
+    assert log.take() == [
+        ("r1", "destroy"),
+        ("r2", "group-changed"),
+        ("r1", "group-changed"),
+        ("r1-label", "destroy"),
+        ("r2", "destroy"),
+    ]
+    # A destroyed button has no group: join_group() gives the source a new
+    # one first, and clicking turns an inactive one active
+    lone, joining = fake_gtk.RadioButton(), fake_gtk.RadioButton()
+    lone.destroy()
+    joining.join_group(lone)
+    assert joining.get_group() == [joining, lone]
+    assert (lone.get_active(), joining.get_active()) == (True, False)
+    third, fourth = fake_gtk.RadioButton(), fake_gtk.RadioButton()
+    fourth.join_group(third)
+    fourth.set_active(True)
+    fourth.destroy()
+    fourth.clicked()
+    assert (fourth.get_active(), fourth.get_group()) == (True, [])
+    third.destroy()
+    assert not third.get_active()
+    third.clicked()
+    assert third.get_active()
+
+    # What the dispose of a class drops before "destroy": a combo box its
+    # model, an entry its buffer; a spin button shows "" until its value
+    # changes, which the stand-in does not model
+    combo = fake_gtk.ComboBoxText()
+    combo.append("a", "A")
+    combo.append("b", "B")
+    combo.set_active(1)
+    entry = fake_gtk.Entry()
+    entry.set_max_length(5)
+    entry.set_text("abc")
+    spin = fake_gtk.SpinButton.new_with_range(0, 10, 0.5)
+    spin.set_value(4)
+    log = _SignalLog()
+    log.watch(combo, "destroy", "combo", lambda: (combo.get_active(), combo.get_active_text()))
+    log.watch(combo, "changed", "combo")
+    log.watch(entry, "destroy", "entry", lambda: (entry.get_text(), entry.get_max_length()))
+    log.watch(entry, "changed", "entry")
+    log.watch(spin, "destroy", "spin", lambda: (spin.get_value(), spin.get_digits()))
+    log.watch(spin, "value-changed", "spin")
+    for widget in (combo, entry, spin):
+        widget.destroy()
+    assert log.take() == [
+        ("combo", "destroy", (-1, None)),
+        ("entry", "destroy", ("", 0)),
+        ("spin", "destroy", (4.0, 1)),
+    ]
+    combo.set_active(-1)
+    for call in (
+        combo.get_active_id,
+        functools.partial(combo.set_active, 0),
+        functools.partial(combo.append_text, "C"),
+        combo.remove_all,
+        spin.get_text,
+    ):
+        with pytest.raises(NotImplementedError):
+            call()
+    # A handler connected after the destroy runs
+    log.watch(entry, "changed", "entry", entry.get_text)
+    entry.set_text("x")
+    assert log.take() == [("entry", "changed", "x")]
+    spin.get_adjustment().set_value(7)
+    assert spin.get_value() == 7.0
+    assert log.take() == []
+
+    # The rest of the modelled state stays; get_accessible() gives a new
+    # Atk.Object, and a row loses its header when it leaves its list
+    label = fake_gtk.Label(label="x")
+    accessible = label.get_accessible()
+    accessible.set_name("named")
+    spinner, expander, toggle = fake_gtk.Spinner(), fake_gtk.Expander(), fake_gtk.ToggleButton()
+    spinner.start()
+    expander.set_expanded(True)
+    toggle.set_active(True)
+    toggle.set_sensitive(False)
+    for widget in (label, spinner, expander, toggle):
+        widget.destroy()
+    assert label.get_accessible() is not accessible
+    assert _last(accessible, "set_name") == ("named",)
+    assert label.get_text() == "x"
+    assert spinner.get_property("active")
+    assert expander.get_expanded()
+    assert toggle.get_active()
+    assert not toggle.get_sensitive()
+    rows_box = fake_gtk.ListBox()
+    rows = [fake_gtk.ListBoxRow() for _index in range(3)]
+    for row in rows:
+        rows_box.add(row)
+        row.set_header(fake_gtk.Label())
+    rows_box.remove(rows[0])
+    rows[1].destroy()
+    rows_box.destroy()
+    assert [row.get_header() for row in rows] == [None, None, None]
+
+
+def test_bluevm_ui_stand_in_idle():
+    """
+    The stand-in main loop runs an idle callback again while it returns a
+    true value, like GLib
+    """
+    ui = _FakeGObjectUI(None, None)
+    returns = [True, True, False]
+    ui.idle_add(returns.pop, 0)
+    _run_idle(ui)
+    assert len(ui._idles) == 1
+    _run_idle(ui)
+    assert len(ui._idles) == 1
+    _run_idle(ui)
+    assert not ui._idles
+    assert not returns
+
+
+def test_bluevm_ui_import_ui_modules(monkeypatch, tmp_path):
+    """
+    import_ui_modules() imports while the environment has no display, and
+    restores the environment afterwards. GTK in this process has no
+    display, whatever DISPLAY and WAYLAND_DISPLAY say.
+    """
+    assert gtkstub.no_display_environ(
+        {"DISPLAY": ":0", "WAYLAND_DISPLAY": "wayland-0", "GDK_BACKEND": "wayland", "HOME": "/h"}
+    ) == {"GDK_BACKEND": "x11", "NO_AT_BRIDGE": "1", "HOME": "/h"}
+
+    (tmp_path / "bluevm_env_probe.py").write_text(
+        "import os\nENVIRON = dict(os.environ)\n", encoding="utf-8"
+    )
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setenv("DISPLAY", ":99")
+    monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-99")
+    monkeypatch.delenv("GDK_BACKEND", raising=False)
+    monkeypatch.setenv("NO_AT_BRIDGE", "0")
+    try:
+        (probe,) = gtkstub.import_ui_modules("bluevm_env_probe")
+    finally:
+        sys.modules.pop("bluevm_env_probe", None)
+    # While the module was imported
+    assert "DISPLAY" not in probe.ENVIRON
+    assert "WAYLAND_DISPLAY" not in probe.ENVIRON
+    assert probe.ENVIRON["GDK_BACKEND"] == "x11"
+    assert probe.ENVIRON["NO_AT_BRIDGE"] == "1"
+    # Afterwards
+    assert os.environ["DISPLAY"] == ":99"
+    assert os.environ["WAYLAND_DISPLAY"] == "wayland-99"
+    assert "GDK_BACKEND" not in os.environ
+    assert os.environ["NO_AT_BRIDGE"] == "0"
+    assert Gdk.Display.get_default() is None
+
+
+class _Floaty:
+    """A number that converts to float only"""
+
+    def __float__(self):
+        return 1.5
+
+
+class _Inty:
+    """A number that converts to int, through __index__ only"""
+
+    def __index__(self):
+        return 3
+
+
+# GI argument values: numbers of each kind and size, characters, strings,
+# bytes and other objects
+_GI_VALUES = (
+    0,
+    1,
+    True,
+    -100,
+    200,
+    2**15,
+    2**31,
+    2**40,
+    2**63,
+    2**64,
+    -(2**63) - 1,
+    2**1024,
+    6.7,
+    -0.5,
+    1e39,
+    1e300,
+    -1e300,
+    float("inf"),
+    float("-inf"),
+    float("nan"),
+    1j,
+    Decimal("1.5"),
+    Fraction(1, 2),
+    _Floaty(),
+    _Inty(),
+    "1",
+    "a",
+    "\u00e9",
+    "\u20ac",
+    "ab",
+    "",
+    b"1",
+    b"ab",
+    b"",
+    b"\xff",
+    b"\x80",
+    bytearray(b"1"),
+    None,
+    object(),
+)
+
+
+def test_bluevm_ui_stand_in_numbers():
+    """
+    _check_argument() raises what PyGObject raises for numbers, characters
+    and strings, with the same messages: compared with real GI calls that
+    need no display, the setters of GObject.Value and the constructors of
+    GLib.Variant, for every integer type, gfloat, gdouble, gboolean and
+    utf8. A gfloat takes infinities and NaN, only a finite number out of
+    its range overflows (UI-TESTS-3).
+    """
+    calls = []
+    for name, gtype in (
+        ("set_schar", GObject.TYPE_CHAR),
+        ("set_uchar", GObject.TYPE_UCHAR),
+        ("set_int", GObject.TYPE_INT),
+        ("set_uint", GObject.TYPE_UINT),
+        ("set_int64", GObject.TYPE_INT64),
+        ("set_uint64", GObject.TYPE_UINT64),
+        ("set_float", GObject.TYPE_FLOAT),
+        ("set_double", GObject.TYPE_DOUBLE),
+        ("set_boolean", GObject.TYPE_BOOLEAN),
+        ("set_string", GObject.TYPE_STRING),
+    ):
+        # The value is argument 1, after the GValue
+        calls.append((getattr(GObject.Value, name), 1, getattr(GObject.Value(gtype), name)))
+    for name in (
+        "new_byte",
+        "new_int16",
+        "new_uint16",
+        "new_int32",
+        "new_uint32",
+        "new_int64",
+        "new_uint64",
+        "new_double",
+        "new_boolean",
+        "new_string",
+    ):
+        function = getattr(GLib.Variant, name)
+        calls.append((function, 0, function))
+    tags = set()
+    for real, index, call in calls:
+        (arg,) = getattr(real, "__func__", real).get_arguments()
+        tags.add(arg.get_type_info().get_tag_as_string())
+        for value in _GI_VALUES:
+            expected = _outcome(call, value)
+            assert _outcome(_check_argument, arg, index, value) == expected, (real, value)
+    assert set(_INT_RANGES) | {"gfloat", "gdouble", "gboolean", "utf8"} <= tags
+
+    # An object argument: the real Gtk.TextBuffer.new(table) takes a
+    # Gtk.TextTagTable or None. The stand-ins take a stand-in of the class
+    # and name a stand-in of another class like a real object of it.
+    (arg,) = Gtk.TextBuffer.new.get_arguments()
+    for value in _GI_VALUES + (Gtk.Adjustment(), _FakeObject):
+        expected = _outcome(Gtk.TextBuffer.new, value)
+        assert _outcome(_check_argument, arg, 0, value) == expected, value
+    _check_argument(arg, 0, _FakeObject(Gtk.TextTagTable))
+    expected = _outcome(Gtk.TextBuffer.new, Gtk.Adjustment())
+    assert _outcome(_check_argument, arg, 0, _FakeObject(Gtk.Adjustment)) == expected
+    assert expected[1].endswith("but got gi.overrides.Gtk.Adjustment")
+
+    # The same on a stand-in: Gtk.Label.set_xalign() takes a gfloat
+    label = _FakeGtk().Label()
+    for value in (float("inf"), float("-inf"), float("nan"), 0.5, 3.4e38):
+        label.set_xalign(value)
+    with pytest.raises(OverflowError, match="^1e[+]39 not in range "):
+        label.set_xalign(1e39)
+    assert _count(label, "set_xalign") == 5
+
+
+def test_bluevm_ui_stand_in_properties():
+    """
+    _property_value() keeps what GObject keeps, compared with real objects
+    that need no display. GObject only warns about a number out of the
+    range of a property or NaN, and keeps the old value: _property_value()
+    raises ValueError for them. What PyGObject refuses, _property_value()
+    refuses with the same exception and message; an enum takes a member, a
+    number that int() turns into a member, or a nick, C name or Python name
+    in any case.
+    """
+    wrap = Gtk.WrapMode
+    for cls, name, value, expected in (
+        (Gtk.EntryBuffer, "max-length", 3, 3),
+        (Gtk.EntryBuffer, "max-length", 65535, 65535),
+        (Gtk.EntryBuffer, "max-length", 2.9, 2),
+        (Gtk.EntryBuffer, "max-length", True, 1),
+        (Gtk.EntryBuffer, "max-length", 70000, ValueError),
+        (Gtk.EntryBuffer, "max-length", -1, ValueError),
+        (Gtk.EntryBuffer, "max-length", "3", TypeError),
+        (Gtk.EntryBuffer, "max-length", None, TypeError),
+        (Gtk.EntryBuffer, "text", "abc", "abc"),
+        (Gtk.EntryBuffer, "text", 3, TypeError),
+        (Gtk.Adjustment, "lower", -5, -5.0),
+        (Gtk.Adjustment, "upper", 1e300, 1e300),
+        (Gtk.Adjustment, "page-size", -5, -5.0),
+        (Gtk.Adjustment, "lower", float("nan"), ValueError),
+        (Gtk.Adjustment, "upper", float("inf"), ValueError),
+        (Gtk.Adjustment, "lower", "1", TypeError),
+        (Gtk.Adjustment, "lower", None, TypeError),
+        (Gtk.TextTag, "wrap-mode", wrap.WORD, wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", 3, wrap.WORD_CHAR),
+        (Gtk.TextTag, "wrap-mode", True, wrap.CHAR),
+        (Gtk.TextTag, "wrap-mode", 1.0, wrap.CHAR),
+        (Gtk.TextTag, "wrap-mode", 3.5, wrap.WORD_CHAR),
+        (Gtk.TextTag, "wrap-mode", -0.0, wrap.NONE),
+        (Gtk.TextTag, "wrap-mode", Decimal("2"), wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", Fraction(4, 2), wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", _Inty(), wrap.WORD_CHAR),
+        (Gtk.TextTag, "wrap-mode", Gtk.Justification.CENTER, wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", "char", wrap.CHAR),
+        (Gtk.TextTag, "wrap-mode", "WORD", wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", "Word-Char", wrap.WORD_CHAR),
+        (Gtk.TextTag, "wrap-mode", "word_char", wrap.WORD_CHAR),
+        (Gtk.TextTag, "wrap-mode", "GTK_WRAP_WORD", wrap.WORD),
+        (Gtk.TextTag, "wrap-mode", "gtk_wrap_none", wrap.NONE),
+        (Gtk.TextTag, "wrap-mode", 9, TypeError),
+        (Gtk.TextTag, "wrap-mode", -1, TypeError),
+        (Gtk.TextTag, "wrap-mode", 9.5, TypeError),
+        (Gtk.TextTag, "wrap-mode", 2**31, OverflowError),
+        (Gtk.TextTag, "wrap-mode", -(2**40), OverflowError),
+        (Gtk.TextTag, "wrap-mode", float("nan"), TypeError),
+        (Gtk.TextTag, "wrap-mode", float("inf"), TypeError),
+        (Gtk.TextTag, "wrap-mode", 1j, TypeError),
+        (Gtk.TextTag, "wrap-mode", _Floaty(), TypeError),
+        (Gtk.TextTag, "wrap-mode", "bogus", TypeError),
+        (Gtk.TextTag, "wrap-mode", "word ", TypeError),
+        (Gtk.TextTag, "wrap-mode", "2", TypeError),
+        (Gtk.TextTag, "wrap-mode", "", TypeError),
+        (Gtk.TextTag, "wrap-mode", b"word", TypeError),
+        (Gtk.TextTag, "wrap-mode", None, TypeError),
+        (Gtk.TextTag, "editable", "yes", True),
+        (Gtk.TextTag, "editable", 0, False),
+        (Gtk.TextTag, "left-margin", 7, 7),
+        (Gtk.TextTag, "left-margin", -1, ValueError),
+        (Gtk.TextTag, "left-margin", b"7", TypeError),
+        (Gtk.TextTag, "family", "Monospace", "Monospace"),
+        (Gtk.TextTag, "family", None, None),
+        (Gtk.TextTag, "family", b"Monospace", TypeError),
+        (Gtk.TextTag, "family", Decimal("1"), TypeError),
+        (Gtk.CellRendererSpin, "adjustment", None, None),
+        (Gtk.CellRendererSpin, "adjustment", Gtk.TextTagTable(), TypeError),
+        (Gtk.CellRendererSpin, "adjustment", 3, TypeError),
+        (Gtk.CellRendererSpin, "adjustment", "x", TypeError),
+        (Gtk.CellRendererCombo, "model", Gtk.Adjustment(), TypeError),
+        (Gtk.CellRendererCombo, "model", object(), TypeError),
+    ):
+        real = cls()
+        spec = _property_specs(cls)[name]
+        old = real.get_property(name)
+        outcome = _outcome(real.set_property, name, value)
+        if expected in (TypeError, OverflowError):
+            assert outcome[0] is expected, (name, value, outcome)
+            assert _outcome(_property_value, spec, value) == outcome, (name, value)
+        elif expected is ValueError:
+            # GObject warns and keeps the old value
+            assert outcome == "ok", (name, value, outcome)
+            assert real.get_property(name) == old, (name, value)
+            with pytest.raises(ValueError, match="invalid or out of range"):
+                _property_value(spec, value)
+        else:
+            assert outcome == "ok", (name, value, outcome)
+            assert real.get_property(name) == expected, (name, value)
+            assert _property_value(spec, value) == expected, (name, value)
+
+    # A stand-in goes where an object of its class goes, and is refused
+    # like one, with the same message, where it does not
+    for cls, name, real_value, fake in (
+        (Gtk.CellRendererSpin, "adjustment", Gtk.Adjustment(), _FakeObject(Gtk.Adjustment)),
+        (Gtk.CellRendererSpin, "adjustment", Gtk.TextTagTable(), _FakeObject(Gtk.TextTagTable)),
+        (Gtk.CellRendererCombo, "model", Gtk.ListStore(str), _FakeObject(Gtk.ListStore)),
+        (Gtk.CellRendererCombo, "model", Gtk.Adjustment(), _FakeObject(Gtk.Adjustment)),
+        (Gtk.EntryBuffer, "max-length", Gtk.Adjustment(), _FakeObject(Gtk.Adjustment)),
+        (Gtk.TextTag, "family", Gtk.Adjustment(), _FakeObject(Gtk.Adjustment)),
+        (Gtk.TextTag, "wrap-mode", Gtk.Adjustment(), _FakeObject(Gtk.Adjustment)),
+    ):
+        spec = _property_specs(cls)[name]
+        expected = _outcome(cls().set_property, name, real_value)
+        assert _outcome(_property_value, spec, fake) == expected, (cls, name, fake)
+        if expected == "ok":
+            assert _property_value(spec, fake) is fake
+    # GObject takes any value as a boolean: a stand-in has no stand-in truth
+    with pytest.raises(NotImplementedError):
+        _property_value(_property_specs(Gtk.TextTag)["editable"], _FakeObject(Gtk.Adjustment))
+
+    # The modelled properties can be read, with the defaults of the real
+    # ones; the others raise NotImplementedError
+    assert set(_modelled_properties(Gtk.Box)) == {"visible", "sensitive", "no-show-all"}
+    assert "active" in _modelled_properties(Gtk.Spinner)
+    assert "max-length" not in _modelled_properties(Gtk.SpinButton)
+    for cls in (Gtk.Entry, Gtk.SpinButton, Gtk.Label, Gtk.ComboBoxText, Gtk.Expander):
+        widget = _FakeObject(cls)
+        for name in _modelled_properties(cls):
+            spec = _property_specs(cls)[name]
+            value = widget.get_property(name)
+            if not isinstance(value, _FakeObject):
+                assert value == spec.get_default_value(), (cls.__name__, name)
+        with pytest.raises(NotImplementedError):
+            widget.get_property("width-request")
+    # A property that GTK changes in a way that the stand-ins do not model
+    with pytest.raises(NotImplementedError):
+        _FakeObject(Gtk.Entry, buffer=_FakeObject(Gtk.EntryBuffer))
+    with pytest.raises(NotImplementedError):
+        _FakeObject(Gtk.SpinButton).set_max_length(3)
+    with pytest.raises(NotImplementedError):
+        _FakeObject(Gtk.ComboBoxText, has_entry=True)
+    assert not _FakeObject(Gtk.ComboBoxText, has_entry=False).get_has_entry()
+    # None: gtk_entry_set_text() refuses it with a critical warning, here a
+    # ValueError; gtk_label_set_label() takes it as ""
+    entry = _FakeObject(Gtk.Entry, text="x")
+    with pytest.raises(ValueError):
+        entry.props.text = None
+    assert entry.get_text() == "x"
+    label = _FakeObject(Gtk.Label, label="x")
+    label.props.label = None
+    assert label.get_label() == ""
+
+
+def test_bluevm_ui_stand_in_builder_values(tmp_path):
+    """
+    FakeBuilder and _ui_value() read the values of a .ui file like
+    Gtk.Builder, compared with the real Gtk.Builder on objects that need no
+    display: booleans, integers, floating point numbers, enums and strings,
+    the properties of an object in the order of the file, and an object
+    reference to an object of a later element
+    """
+    for cls, name, text in (
+        (Gtk.TextTag, "wrap-mode", "word"),
+        (Gtk.TextTag, "wrap-mode", "GTK_WRAP_CHAR"),
+        (Gtk.TextTag, "wrap-mode", "3"),
+        (Gtk.TextTag, "editable", "yes"),
+        (Gtk.TextTag, "editable", "False"),
+        (Gtk.TextTag, "editable", "t"),
+        (Gtk.TextTag, "editable", "0"),
+        (Gtk.TextTag, "left-margin", "12"),
+        (Gtk.TextTag, "left-margin", "+7"),
+        (Gtk.TextTag, "rise", "-3"),
+        (Gtk.TextTag, "rise", "0"),
+        (Gtk.TextTag, "scale", "1.5"),
+        (Gtk.TextTag, "scale", "2"),
+        (Gtk.TextTag, "scale", "1e2"),
+        (Gtk.TextTag, "family", "Monospace"),
+        (Gtk.Adjustment, "lower", "-.5"),
+        (Gtk.Adjustment, "lower", "+3.25"),
+        (Gtk.Adjustment, "lower", "-2E-1"),
+        (Gtk.Adjustment, "lower", "7."),
+    ):
+        real = Gtk.Builder()
+        real.add_from_string(
+            '<interface><object class="Gtk%s" id="obj"><property name="%s">%s</property>'
+            "</object></interface>" % (cls.__name__, name, text)
+        )
+        spec = _property_specs(cls)[name]
+        expected = real.get_object("obj").get_property(name)
+        assert gtkstub.ui_value(spec, text) == expected, (name, text)
+    # Gtk.Builder of GTK 3.24 only warns about a text that it cannot parse
+    # or a value that the property refuses, and keeps the default (None
+    # below): the stand-ins refuse such a text (ValueError). They do not
+    # read the numbers that Gtk.Builder reads in its own way
+    # (NotImplementedError): hexadecimal, octal, trailing text, whitespace,
+    # infinities and NaN.
+    for name, text, real_value, error in (
+        ("wrap-mode", "bogus", None, ValueError),
+        ("wrap-mode", "9", None, ValueError),
+        ("editable", "maybe", None, ValueError),
+        ("editable", "", None, ValueError),
+        ("editable", "Yes ", None, ValueError),
+        ("left-margin", "x", None, NotImplementedError),
+        ("left-margin", "12abc", 12, NotImplementedError),
+        ("left-margin", " 12", 12, NotImplementedError),
+        ("left-margin", "0x10", 16, NotImplementedError),
+        ("left-margin", "010", 8, NotImplementedError),
+        ("scale", "1.5x", 1.5, NotImplementedError),
+        ("scale", " 2", 2.0, NotImplementedError),
+        ("scale", "inf", None, NotImplementedError),
+        ("scale", "nan", None, NotImplementedError),
+    ):
+        real = Gtk.Builder()
+        real.add_from_string(
+            '<interface><object class="GtkTextTag" id="tag"><property name="%s">%s</property>'
+            "</object></interface>" % (name, text)
+        )
+        spec = _property_specs(Gtk.TextTag)[name]
+        if real_value is None:
+            real_value = spec.get_default_value()
+        assert real.get_object("tag").get_property(name) == real_value, (name, text)
+        with pytest.raises(error):
+            gtkstub.ui_value(spec, text)
+    # Gtk.Builder refuses an unknown property or signal, and so does
+    # FakeBuilder (with the TypeError of PyGObject)
+    for element in ('<property name="bogus">1</property>', '<signal name="bogus" handler="h"/>'):
+        content = '<object class="GtkTextTag" id="tag">%s</object>' % element
+        with pytest.raises(GLib.Error):
+            Gtk.Builder().add_from_string("<interface>%s</interface>" % content)
+        with pytest.raises(TypeError):
+            _FakeBuilder(_write_ui(tmp_path, content))
+
+    # The order of the properties, an adjustment that a later element
+    # names, and clamping
+    content = """
+<object class="GtkAdjustment" id="early">
+  <property name="value">24</property><property name="upper">256</property>
+</object>
+<object class="GtkAdjustment" id="late">
+  <property name="upper">256</property><property name="lower">1</property>
+  <property name="value">24</property><property name="step_increment">1</property>
+</object>
+<object class="GtkAdjustment" id="clamped">
+  <property name="upper">100</property><property name="page-size">10</property>
+  <property name="value">500</property>
+</object>
+<object class="GtkAdjustment" id="floats">
+  <property name="upper">1e3</property><property name="value">2.5</property>
+  <property name="page_increment">.5</property>
+</object>"""
+    real = Gtk.Builder()
+    real.add_from_string("<interface>%s</interface>" % content)
+    fake = _FakeBuilder(_write_ui(tmp_path, content))
+    for object_id in ("early", "late", "clamped", "floats"):
+        for name in ("value", "lower", "upper", "step-increment", "page-increment", "page-size"):
+            expected = real.get_object(object_id).get_property(name)
+            assert fake.get_object(object_id).get_property(name) == expected, (object_id, name)
+
+
+def test_bluevm_ui_stand_in_signals():
+    """
+    Signals of the stand-ins: only the signals of the real class, emitted
+    with their arguments; the class handler runs before the handlers of
+    connect() for a RUN_FIRST signal and after them for a RUN_LAST one, and
+    an emission runs the handlers that were connected when it started. A
+    signal that GTK emits in a modelled call but that the stand-ins never
+    emit cannot be connected.
+    """
+    fake_gtk = _FakeGtk()
+    button = fake_gtk.Button()
+    notebook = fake_gtk.Notebook()
+    # connect() checks the signal and the handler, and returns a handle
+    assert isinstance(button.connect("clicked", print), int)
+    with pytest.raises(TypeError):
+        button.connect("bogus", print)
+    with pytest.raises(TypeError):
+        button.connect(5, print)
+    with pytest.raises(TypeError):
+        button.connect("clicked", "print")
+    # emit() takes the arguments of the real signal
+    with pytest.raises(TypeError):
+        _emit(button, "clicked", 1)
+    with pytest.raises(TypeError):
+        _emit(notebook, "switch-page", fake_gtk.Label())
+    with pytest.raises(TypeError):
+        _emit(button, "bogus")
+    for widget, signal in (
+        (button, "notify"),
+        (button, "notify::visible"),
+        (button, "show"),
+        (button, "hide"),
+        (button, "map"),
+        (button, "parent-set"),
+        (fake_gtk.Box(), "add"),
+        (fake_gtk.Box(), "remove"),
+        (fake_gtk.Entry(), "insert-text"),
+        (fake_gtk.Entry(), "delete-text"),
+        (fake_gtk.SpinButton(), "changed"),
+        (fake_gtk.SpinButton(), "output"),
+        (notebook, "page-added"),
+        (fake_gtk.Adjustment(), "value-changed"),
+    ):
+        with pytest.raises(NotImplementedError):
+            widget.connect(signal, print)
+    # The result of emit() is the one of the last handler
+    window = fake_gtk.Window()
+    window.connect("delete-event", _handled)
+    assert _emit(window, "delete-event", None) is True
+
+    # RUN_FIRST: the handlers see the toggled state
+    toggle = fake_gtk.ToggleButton()
+    log = _SignalLog()
+    log.watch(toggle, "clicked", "t", toggle.get_active)
+    toggle.clicked()
+    assert log.take() == [("t", "clicked", True)]
+    # RUN_LAST: the handlers see the old page and the old state
+    first, second = fake_gtk.Label(visible=True), fake_gtk.Label(visible=True)
+    notebook.add(first)
+    notebook.add(second)
+    log.watch(notebook, "switch-page", "nb", notebook.get_current_page)
+    notebook.set_current_page(1)
+    assert log.take() == [("nb", "switch-page", 0, second, 1)]
+    assert notebook.get_current_page() == 1
+    expander = fake_gtk.Expander()
+    log.watch(expander, "activate", "x", expander.get_expanded)
+    _emit(expander, "activate")
+    assert log.take() == [("x", "activate", False)]
+    assert expander.get_expanded()
+
+    # Like GLib, a handler that a handler connects runs from the next
+    # emission on: the same as with a real Gtk.Adjustment, which needs no
+    # display
+    def late_handlers(obj, signal):
+        names = []
+
+        def first(*_args):
+            names.append("first")
+            if names.count("first") == 1:
+                obj.connect(signal, lambda *_args: names.append("late"))
+
+        obj.connect(signal, first)
+        emissions = []
+        for _index in range(2):
+            obj.emit(signal)
+            emissions.append(list(names))
+            del names[:]
+        return emissions
+
+    expected = late_handlers(Gtk.Adjustment(), "value-changed")
+    assert expected == [["first"], ["first", "late"]]
+    assert late_handlers(fake_gtk.Button(), "clicked") == expected
+
+    # The same rules for the virt-manager stand-ins
+    conn = _FakeConn("active")
+    with pytest.raises(TypeError):
+        conn.connect("bogus", print)
+    with pytest.raises(TypeError):
+        conn.connect("vm-added", "print")
+    with pytest.raises(TypeError):
+        conn.emit("vm-added")
+    with pytest.raises(TypeError):
+        conn.emit("state-changed", None)
+    with pytest.raises(ValueError):
+        conn.disconnect(12345)
+    # The connections of the connection manager: a copy on each read, like
+    # the property of vmmConnectionManager
+    connmanager = _FakeConnManager({"test:///a": conn})
+    assert connmanager.conns == {"test:///a": conn}
+    assert connmanager.conns is not _rec(connmanager).conns
+    connmanager.conns.clear()
+    assert connmanager.conns == {"test:///a": conn}
+    # connect_opt_out() of the connection manager: its real signals only
+    connmanager = _FakeConnManager({})
+    with pytest.raises(TypeError):
+        connmanager.connect_opt_out("bogus", print)
+    assert not GObject.signal_lookup("bogus", uimenu.vmmConnectionManager)
+    # It returns a handle, like the real one
+    assert isinstance(connmanager.connect_opt_out("conn-removed", print), int)
+    assert GObject.signal_lookup("conn-removed", uimenu.vmmConnectionManager)
+    assert _rec(connmanager).handlers == [("conn-removed", print, ())]
+    # A handler that returns a true value is disconnected after it ran, like
+    # with vmmGObject.connect_opt_out(); it gets its user data
+    connmanager = _FakeConnManager({})
+    calls = []
+
+    def once(_connmanager, uri, tag):
+        calls.append((uri, tag))
+        return True
+
+    def always(_connmanager, uri, tag):
+        calls.append((uri, tag))
+
+    first = connmanager.connect_opt_out("conn-removed", once, "once")
+    assert connmanager.connect_opt_out("conn-removed", always, "always") != first
+    connmanager.emit("conn-removed", "test:///a")
+    connmanager.emit("conn-removed", "test:///b")
+    assert calls == [("test:///a", "once"), ("test:///a", "always"), ("test:///b", "always")]
+    assert _rec(connmanager).handlers == [("conn-removed", always, ("always",))]
+
+
+def _handled(*_args):
+    return True
+
+
+def test_bluevm_ui_stand_in_destroy_in_emission():
+    """
+    A handler that destroys the emitting widget, or its container, ends the
+    emission like in GLib: destroy() disconnects every handler of the
+    widget, and a handler that is disconnected while an emission runs does
+    not run in it (GTK 3.24.52 under Xvfb, and live against a real
+    Gtk.Adjustment, whose run_dispose() needs no display). Only a handler
+    connected since then runs on the next emission.
+    """
+    fake_gtk = _FakeGtk()
+
+    def disposed(obj, signal, dispose, run):
+        ran = []
+        obj.connect(signal, lambda *_args: (ran.append("first"), dispose()))
+        obj.connect(signal, lambda *_args: ran.append("second"))
+        run()
+        ran.append("|")
+        run()
+        obj.connect(signal, lambda *_args: ran.append("new"))
+        run()
+        return ran
+
+    adjustment = Gtk.Adjustment()
+    expected = disposed(
+        adjustment,
+        "value-changed",
+        adjustment.run_dispose,
+        functools.partial(adjustment.emit, "value-changed"),
+    )
+    assert expected == ["first", "|", "new"]
+    button = fake_gtk.Button()
+    assert disposed(button, "clicked", button.destroy, button.clicked) == expected
+    # The handler destroys the box of its button, or a toggle button
+    # destroys itself in "toggled" (GTK 3.24.52 under Xvfb)
+    box, button = fake_gtk.Box(), fake_gtk.Button()
+    box.add(button)
+    assert disposed(button, "clicked", box.destroy, button.clicked) == expected
+    toggle = fake_gtk.ToggleButton()
+
+    def switch():
+        toggle.set_active(not toggle.get_active())
+
+    assert disposed(toggle, "toggled", toggle.destroy, switch) == expected
+    # The handlers of another widget that the handler destroyed are gone too
+    box, first, second = fake_gtk.Box(), fake_gtk.Button(), fake_gtk.Button()
+    box.add(first)
+    box.add(second)
+    ran = []
+    first.connect("clicked", lambda _button: (ran.append("b1"), box.destroy()))
+    first.connect("clicked", lambda _button: ran.append("b1-second"))
+    second.connect("clicked", lambda _button: ran.append("b2"))
+    first.clicked()
+    second.clicked()
+    assert ran == ["b1"]
+    # destroy() from a "destroy" handler does nothing: the later "destroy"
+    # handlers still run, and the handlers go after the emission
+    ran = []
+    button = fake_gtk.Button()
+    button.connect("destroy", lambda widget: (ran.append("first"), widget.destroy()))
+    button.connect("destroy", lambda _widget: ran.append("second"))
+    button.destroy()
+    assert ran == ["first", "second"]
+    button.destroy()
+    assert ran == ["first", "second"]
+
+
+def test_bluevm_ui_stand_in_toggles(tmp_path):
+    """
+    Toggle and check buttons like GTK 3.24 (recorded under Xvfb):
+    set_active() emits "clicked" only when the state changes, the class
+    handler of "clicked" toggles the state and emits "toggled" before the
+    handlers of "clicked" run, clicked() toggles too and toggled() only
+    emits "toggled"
+    """
+    fake_gtk = _FakeGtk()
+    for name in ("ToggleButton", "CheckButton"):
+        button = getattr(fake_gtk, name)(label="c")
+        log = _SignalLog()
+        log.watch(button, "toggled", "c", button.get_active)
+        log.watch(button, "clicked", "c", button.get_active)
+        assert button.get_active() is False
+        button.set_active(True)
+        assert log.take() == [("c", "toggled", True), ("c", "clicked", True)]
+        button.set_active(True)
+        assert log.take() == []
+        button.set_active(0)
+        assert log.take() == [("c", "toggled", False), ("c", "clicked", False)]
+        button.set_active(5)
+        assert log.take() == [("c", "toggled", True), ("c", "clicked", True)]
+        _emit(button, "clicked")
+        assert log.take() == [("c", "toggled", False), ("c", "clicked", False)]
+        button.clicked()
+        assert log.take() == [("c", "toggled", True), ("c", "clicked", True)]
+        button.toggled()
+        assert log.take() == [("c", "toggled", True)]
+        button.props.active = True
+        assert log.take() == []
+        assert button.get_active() is True
+    assert fake_gtk.ToggleButton(active=True).get_active()
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            '<object class="GtkCheckButton" id="c">'
+            '<property name="active">True</property></object>'
+            '<object class="GtkToggleButton" id="t">'
+            '<property name="active">yes</property></object>',
+        )
+    )
+    assert builder.get_object("c").get_active()
+    assert builder.get_object("t").get_active()
+
+
+def test_bluevm_ui_stand_in_radios(tmp_path):
+    """
+    Radio buttons like GTK 3.24 (recorded under Xvfb): a new button is
+    active in a group of its own; clicking an inactive one activates it and
+    clicks the active one of its group, and the only active button of a
+    group stays active; joining a group emits "group-changed" and
+    deactivates the button; Gtk.Builder sets the properties in the order of
+    the file
+    """
+    fake_gtk = _FakeGtk()
+    log = _SignalLog()
+    r1 = fake_gtk.RadioButton(label="r1")
+    assert r1.get_active() is True
+    r2 = fake_gtk.RadioButton.new_with_label_from_widget(r1, "r2")
+
+    def pair():
+        return r1.get_active(), r2.get_active()
+
+    assert pair() == (True, False)
+    for button, name in ((r1, "r1"), (r2, "r2")):
+        log.watch(button, "toggled", name, pair)
+        log.watch(button, "clicked", name, pair)
+    r2.set_active(True)
+    assert log.take() == [
+        ("r1", "toggled", (False, True)),
+        ("r1", "clicked", (False, True)),
+        ("r2", "toggled", (False, True)),
+        ("r2", "clicked", (False, True)),
+    ]
+    # The only active button of its group stays active
+    r2.set_active(False)
+    assert log.take() == [("r2", "clicked", (False, True))]
+    r2.set_active(True)
+    assert log.take() == []
+    _emit(r1, "clicked")
+    assert log.take() == [
+        ("r2", "toggled", (True, False)),
+        ("r2", "clicked", (True, False)),
+        ("r1", "toggled", (True, False)),
+        ("r1", "clicked", (True, False)),
+    ]
+    _emit(r1, "clicked")
+    assert log.take() == [("r1", "clicked", (True, False))]
+    r3 = fake_gtk.RadioButton(group=r1, label="r3")
+
+    def triple():
+        return r1.get_active(), r2.get_active(), r3.get_active()
+
+    assert triple() == (True, False, False)
+    assert log.take() == []
+    log.watch(r3, "toggled", "r3", triple)
+    log.watch(r1, "group-changed", "r1")
+    log.watch(r3, "group-changed", "r3")
+    r3.set_active(True)
+    assert log.take() == [
+        ("r1", "toggled", (False, False)),
+        ("r1", "clicked", (False, False)),
+        ("r3", "toggled", (False, False, True)),
+    ]
+    r3.join_group(None)
+    assert log.take() == [("r3", "group-changed")]
+    assert triple() == (False, False, True)
+    assert (len(r1.get_group()), len(r3.get_group())) == (2, 1)
+    r3.join_group(r1)
+    assert log.take() == [("r3", "group-changed")]
+    assert triple() == (False, False, True)
+    assert r1.get_group() == [r3, r2, r1]
+    r4 = fake_gtk.RadioButton.new_from_widget(None)
+    r5 = fake_gtk.RadioButton.new_with_mnemonic_from_widget(r4, "_r5")
+    assert (r4.get_active(), r5.get_active()) == (True, False)
+    assert fake_gtk.RadioButton.new(None).get_active()
+    # A list as the group crashes PyGObject: the stand-ins refuse it
+    with pytest.raises(RuntimeError):
+        fake_gtk.RadioButton.new_with_label([r4], "r6")
+    with pytest.raises(RuntimeError):
+        r5.set_group([r4])
+    r5.set_group(None)
+    assert (r4.get_group(), r5.get_group()) == ([r4], [r5])
+
+    # Joining and leaving groups, with every signal watched
+    log = _SignalLog()
+    r1 = fake_gtk.RadioButton(label="r1")
+    r2 = fake_gtk.RadioButton.new_from_widget(r1)
+    assert r1.get_group() == r2.get_group() == [r2, r1]
+    r3 = fake_gtk.RadioButton(label="r3")
+    for button, name in ((r1, "r1"), (r2, "r2"), (r3, "r3")):
+        log.watch(button, "toggled", name, triple)
+        log.watch(button, "clicked", name, triple)
+        log.watch(button, "group-changed", name)
+    r3.join_group(r1)
+    assert log.take() == [
+        ("r3", "group-changed"),
+        ("r3", "toggled", (True, False, False)),
+        ("r3", "clicked", (True, False, False)),
+    ]
+    assert r1.get_group() == [r3, r2, r1]
+    r3.join_group(None)
+    assert log.take() == [
+        ("r3", "group-changed"),
+        ("r3", "toggled", (True, False, True)),
+        ("r3", "clicked", (True, False, True)),
+    ]
+    r1.join_group(None)
+    assert log.take() == [("r1", "group-changed"), ("r2", "group-changed")]
+    assert (len(r1.get_group()), len(r2.get_group())) == (1, 1)
+    assert triple() == (True, False, True)
+    r1.join_group(r2)
+    assert log.take() == [
+        ("r1", "group-changed"),
+        ("r2", "group-changed"),
+        ("r1", "clicked", (True, False, True)),
+    ]
+    assert triple() == (True, False, True)
+
+    # A .ui file: the properties in the order of the file, and a group
+    # that names a later radio button at the end
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            """
+<object class="GtkBox" id="box">
+  <child><object class="GtkRadioButton" id="a"><property name="label">a</property></object></child>
+  <child><object class="GtkRadioButton" id="b"><property name="label">b</property>
+    <property name="group">a</property></object></child>
+  <child><object class="GtkRadioButton" id="c"><property name="label">c</property>
+    <property name="active">True</property><property name="group">a</property></object></child>
+  <child><object class="GtkRadioButton" id="d"><property name="label">d</property>
+    <property name="group">a</property><property name="active">True</property></object></child>
+  <child><object class="GtkRadioButton" id="e"><property name="label">e</property>
+    <property name="group">f</property></object></child>
+  <child><object class="GtkRadioButton" id="f"><property name="label">f</property>
+    <property name="active">False</property></object></child>
+</object>""",
+        )
+    )
+    assert {name: builder.get_object(name).get_active() for name in "abcdef"} == {
+        "a": False,
+        "b": False,
+        "c": False,
+        "d": True,
+        "e": False,
+        "f": True,
+    }
+    assert len(builder.get_object("a").get_group()) == 4
+    assert len(builder.get_object("e").get_group()) == 2
+    # An object id that the file lacks
+    with pytest.raises(ValueError, match="Invalid object ID"):
+        _FakeBuilder(
+            _write_ui(
+                tmp_path,
+                '<object class="GtkRadioButton" id="a"><property name="group">z</property>'
+                "</object>",
+            )
+        )
+
+
+def test_bluevm_ui_stand_in_entry(tmp_path):
+    """
+    Entries like GTK 3.24: set_text() emits "changed" once, and nothing for
+    the same text; the maximum length cuts the text, like the real
+    Gtk.EntryBuffer that keeps the text of an entry
+    """
+    fake_gtk = _FakeGtk()
+    entry = fake_gtk.Entry()
+    log = _SignalLog()
+    log.watch(entry, "changed", "e", entry.get_text)
+    entry.set_text("abc")
+    assert log.take() == [("e", "changed", "abc")]
+    entry.set_text("abc")
+    assert log.take() == []
+    entry.set_text("")
+    assert log.take() == [("e", "changed", "")]
+    entry.props.text = "p"
+    assert log.take() == [("e", "changed", "p")]
+    entry.set_text("abcdef")
+    log.take()
+    entry.set_max_length(2)
+    assert log.take() == [("e", "changed", "ab")]
+    assert fake_gtk.Entry(text="init").get_text() == "init"
+    assert fake_gtk.Entry(text="abcdef", max_length=2).get_text() == "ab"
+
+    buffer = Gtk.EntryBuffer()
+    entry = fake_gtk.Entry()
+    for method, value in (
+        ("set_max_length", 3),
+        ("set_text", "abcdef"),
+        ("set_max_length", 2),
+        ("set_max_length", 0),
+        ("set_text", "abcdef"),
+        ("set_max_length", 70000),
+        ("set_max_length", -3),
+        ("set_text", "\u00e9t\u00e9"),
+        ("set_max_length", 1),
+    ):
+        getattr(entry, method)(value)
+        if method == "set_text":
+            buffer.set_text(value, -1)
+        else:
+            buffer.set_max_length(value)
+        assert entry.get_text() == buffer.get_text(), (method, value)
+        assert entry.get_max_length() == buffer.get_max_length(), (method, value)
+
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            '<object class="GtkEntry" id="e"><property name="text" translatable="yes">hello'
+            "</property></object>",
+        )
+    )
+    assert builder.get_object("e").get_text() == "hello"
+
+
+def test_bluevm_ui_stand_in_combo(tmp_path):
+    """
+    Gtk.ComboBoxText like GTK 3.24 (recorded under Xvfb): appending and
+    inserting emit nothing and keep the active row; set_active() and
+    set_active_id() emit "changed" when the active row changes, also to
+    none; removing emits "changed" while no row is active; the items of a
+    .ui file come before its properties
+    """
+    fake_gtk = _FakeGtk()
+    combo = fake_gtk.ComboBoxText()
+    log = _SignalLog()
+
+    def active():
+        return combo.get_active(), combo.get_active_id()
+
+    log.watch(combo, "changed", "cb", active)
+    assert active() == (-1, None)
+    combo.append("a", "A")
+    combo.append("b", "B")
+    combo.append(None, "C")
+    assert log.take() == []
+    assert active() == (-1, None)
+    assert combo.set_active_id("b") is True
+    assert log.take() == [("cb", "changed", (1, "b"))]
+    assert combo.set_active_id("b") is True
+    assert log.take() == []
+    assert combo.set_active_id("x") is False
+    assert log.take() == []
+    assert active() == (1, "b")
+    assert combo.set_active_id(None) is True
+    assert log.take() == [("cb", "changed", (-1, None))]
+    assert combo.set_active_id(None) is True
+    assert log.take() == []
+    combo.set_active(2)
+    assert log.take() == [("cb", "changed", (2, None))]
+    assert combo.get_active_text() == "C"
+    combo.set_active(5)
+    assert log.take() == [("cb", "changed", (-1, None))]
+    combo.set_active(-1)
+    assert log.take() == []
+    with pytest.raises(ValueError):
+        combo.set_active(-2)
+    combo.remove_all()
+    assert log.take() == [("cb", "changed", (-1, None))] * 3
+    for index, changes in ((0, 3), (1, 2), (2, 1)):
+        for row_id in "abc":
+            combo.append(row_id, row_id.upper())
+        combo.set_active(index)
+        log.take()
+        combo.remove_all()
+        assert log.take() == [("cb", "changed", (-1, None))] * changes
+        assert combo.get_active() == -1
+    combo.remove_all()
+    assert log.take() == []
+    combo.append("a", "A")
+    combo.set_active_id("a")
+    log.take()
+    combo.append("b", "B")
+    assert log.take() == []
+    assert combo.get_active() == 0
+    combo.props.active_id = "b"
+    assert log.take() == [("cb", "changed", (1, "b"))]
+
+    combo = fake_gtk.ComboBoxText()
+    log.watch(combo, "changed", "cb", active)
+    combo.set_active(1)
+    assert log.take() == [("cb", "changed", (-1, None))]
+    for row_id in "abcde":
+        combo.append(row_id, row_id.upper())
+    assert log.take() == []
+    assert combo.get_active() == -1
+    combo.set_active(2)
+    log.take()
+    combo.remove(0)
+    assert log.take() == []
+    assert active() == (1, "c")
+    combo.remove(1)
+    assert log.take() == [("cb", "changed", (-1, None))]
+    combo.remove(10)
+    assert log.take() == []
+    combo.set_active(0)
+    log.take()
+    combo.remove(2)
+    assert log.take() == []
+    assert combo.get_active() == 0
+    combo.insert(0, "z", "Z")
+    assert active() == (1, "b")
+    combo.prepend("y", "Y")
+    combo.append_text("T")
+    combo.insert_text(0, "U")
+    assert log.take() == []
+    assert _rec(combo).rows == [
+        (None, "U"),
+        ("y", "Y"),
+        ("z", "Z"),
+        ("b", "B"),
+        ("d", "D"),
+        (None, "T"),
+    ]
+    assert (combo.get_active(), combo.get_active_text()) == (3, "B")
+    duplicates = fake_gtk.ComboBoxText()
+    duplicates.append("a", "A")
+    duplicates.append("a", "A2")
+    assert duplicates.set_active_id("a") is True
+    assert duplicates.get_active() == 0
+    # An entry or a model of its own is not modelled
+    with pytest.raises(NotImplementedError):
+        fake_gtk.ComboBoxText(has_entry=True)
+    with pytest.raises(NotImplementedError):
+        fake_gtk.ComboBoxText.new_with_entry()
+    with pytest.raises(NotImplementedError):
+        combo.get_model()
+
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            """
+<object class="GtkComboBoxText" id="c0">
+  <property name="active">1</property>
+  <items><item id="x">X</item><item id="y" translatable="yes">Y</item><item>Z</item></items>
+</object>
+<object class="GtkComboBoxText" id="c1">
+  <items><item id="x">X</item><item id="y">Y</item></items>
+  <property name="active">1</property>
+</object>
+<object class="GtkComboBoxText" id="c2">
+  <property name="active">5</property>
+  <items><item id="x">X</item></items>
+</object>
+<object class="GtkComboBoxText" id="c3">
+  <property name="active_id">nope</property>
+  <items><item id="x">X</item></items>
+</object>
+<object class="GtkComboBoxText" id="c4"><property name="active">0</property></object>
+<object class="GtkComboBoxText" id="c5">
+  <property name="active_id">y</property>
+  <items><item id="x">X</item><item id="y">Y</item></items>
+</object>""",
+        )
+    )
+    assert [builder.get_object("c%d" % index).get_active() for index in range(6)] == [
+        1,
+        1,
+        -1,
+        -1,
+        -1,
+        1,
+    ]
+    assert builder.get_object("c0").get_active_id() == "y"
+    assert _rec(builder.get_object("c0")).rows == [("x", "X"), ("y", "Y"), (None, "Z")]
+
+
+def test_bluevm_ui_stand_in_spin(tmp_path):
+    """
+    Spin buttons like GTK 3.24 (recorded under Xvfb), and their adjustments
+    like the real Gtk.Adjustment: the value is clamped to the range, NaN
+    and a change within 1e-10 change nothing, set_range() clamps the value
+    first, get_value_as_int() rounds halves up, and the spin button emits
+    "value-changed" when the value of its adjustment changes
+    """
+    fake_gtk = _FakeGtk()
+    log = _SignalLog()
+    spin = fake_gtk.SpinButton()
+    log.watch(spin, "value-changed", "s", spin.get_value)
+    assert (spin.get_value(), spin.get_value_as_int(), spin.get_range()) == (0.0, 0, (0.0, 0.0))
+    for call, args, value, changes in (
+        (spin.set_value, (5,), 0.0, []),
+        (spin.set_range, (1, 10), 1.0, [1.0]),
+        (spin.set_value, (5,), 5.0, [5.0]),
+        (spin.set_value, (5,), 5.0, []),
+        (spin.set_value, (20,), 10.0, [10.0]),
+        (spin.set_value, (10.4,), 10.0, []),
+        (spin.set_range, (1, 4), 4.0, [4.0]),
+        (spin.set_range, (1, 4), 4.0, []),
+        (spin.set_range, (5, 1), 5.0, [5.0]),
+    ):
+        call(*args)
+        assert spin.get_value() == value, (call, args)
+        assert log.take() == [("s", "value-changed", change) for change in changes], (call, args)
+    assert spin.get_range() == (5.0, 1.0)
+    spin.set_range(1, 4)
+    for value, rounded in ((2.5, 3), (2.4, 2), (2.6, 3), (3.5, 4), (1.5, 2)):
+        spin.set_value(value)
+        assert (spin.get_value(), spin.get_value_as_int()) == (value, rounded)
+    spin.set_range(-5, 5)
+    for value, rounded in ((-2.5, -2), (-2.4, -2), (-2.6, -3)):
+        spin.set_value(value)
+        assert spin.get_value_as_int() == rounded
+    log.take()
+    spin.props.value = 3
+    assert log.take() == [("s", "value-changed", 3.0)]
+    spin.set_range(0, 100)
+    spin.get_adjustment().set_page_size(10)
+    log.take()
+    spin.set_value(95)
+    assert log.take() == [("s", "value-changed", 90.0)]
+    spin.get_adjustment().set_page_size(0)
+    spin.set_value(float("nan"))
+    assert log.take() == []
+    spin.set_value(float("inf"))
+    assert log.take() == [("s", "value-changed", 100.0)]
+    spin.set_value(3)
+    log.take()
+    spin.set_value(3 + 1e-12)
+    assert log.take() == []
+    spin.get_adjustment().set_value(4)
+    assert log.take() == [("s", "value-changed", 4.0)]
+    spin.get_adjustment().set_upper(2)
+    assert log.take() == []
+    assert spin.get_value() == 4.0
+    spin.set_digits(2)
+    assert log.take() == [("s", "value-changed", 4.0)]
+    assert spin.get_text() == "4.00"
+    # The same digits again change nothing (GTK 3.24.52 under Xvfb)
+    spin.set_digits(2)
+    assert log.take() == []
+
+    ranged = fake_gtk.SpinButton.new_with_range(2, 8, 1)
+    assert (ranged.get_value(), ranged.get_range(), ranged.get_digits()) == (2.0, (2.0, 8.0), 0)
+    assert ranged.get_increments() == (1.0, 10.0)
+    assert fake_gtk.SpinButton.new_with_range(0, 1, 0.05).get_digits() == 2
+    with pytest.raises(ValueError):
+        fake_gtk.SpinButton.new_with_range(8, 2, 1)
+    plain = fake_gtk.SpinButton.new(None, 1, 0)
+    assert (plain.get_value(), plain.get_range()) == (0.0, (0.0, 0.0))
+    other = fake_gtk.SpinButton()
+    log.watch(other, "value-changed", "s3", other.get_value)
+    other.set_adjustment(fake_gtk.Adjustment(value=3, lower=0, upper=10, step_increment=1))
+    assert log.take() == [("s3", "value-changed", 3.0)]
+    other.set_adjustment(other.get_adjustment())
+    assert log.take() == [("s3", "value-changed", 3.0)]
+    # GTK drops the sign of a negative zero in a way that the stand-ins do
+    # not model
+    other.set_range(-1, 1)
+    other.set_value(-0.0001)
+    with pytest.raises(NotImplementedError):
+        other.get_text()
+
+    # The adjustment of the stand-ins against the real Gtk.Adjustment: the
+    # value after each call, and how often it changed
+    real = Gtk.Adjustment()
+    real_log = _SignalLog()
+    real_log.watch(real, "value-changed", "a", real.get_value)
+    fake = fake_gtk.Adjustment()
+    watcher = fake_gtk.SpinButton(adjustment=fake)
+    log = _SignalLog()
+    log.watch(watcher, "value-changed", "a", fake.get_value)
+    for method, args in (
+        ("configure", (5, 0, 10, 1, 10, 0)),
+        ("set_value", (50,)),
+        ("set_value", (50,)),
+        ("set_value", (float("nan"),)),
+        ("set_value", (-3,)),
+        ("set_value", (float("nan"),)),
+        ("set_page_size", (4,)),
+        ("set_value", (8,)),
+        ("set_lower", (2,)),
+        ("set_upper", (1,)),
+        ("set_value", (5,)),
+        ("configure", (7, 0, 20, 1, 10, 0)),
+        ("configure", (7, 0, 20, 2, 5, 0)),
+        ("set_value", (float("inf"),)),
+        ("set_value", (float("-inf"),)),
+        ("configure", (3, 5, 1, 1, 1, 0)),
+    ):
+        getattr(real, method)(*args)
+        getattr(fake, method)(*args)
+        for name in ("value", "lower", "upper", "page-size"):
+            assert fake.get_property(name) == real.get_property(name), (method, args, name)
+        assert log.take() == real_log.take(), (method, args)
+    for value, lower, upper in ((50, 0, 10), (-5, 0, 10), (5, 0, 10)):
+        expected = Gtk.Adjustment.new(value, lower, upper, 1, 10, 0).get_value()
+        assert fake_gtk.Adjustment.new(value, lower, upper, 1, 10, 0).get_value() == expected
+        expected = Gtk.Adjustment(value=value, lower=lower, upper=upper).get_value()
+        assert fake_gtk.Adjustment(value=value, lower=lower, upper=upper).get_value() == expected
+
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            """
+<object class="GtkAdjustment" id="adj"><property name="upper">256</property>
+  <property name="lower">1</property><property name="value">24</property>
+  <property name="step_increment">1</property></object>
+<object class="GtkAdjustment" id="adj2"><property name="value">24</property>
+  <property name="upper">256</property></object>
+<object class="GtkAdjustment" id="adj3"><property name="upper">100</property>
+  <property name="value">50</property><property name="page_size">10</property></object>
+<object class="GtkSpinButton" id="spin"><property name="adjustment">adj</property></object>
+<object class="GtkSpinButton" id="spin2"><property name="adjustment">adj2</property></object>
+<object class="GtkSpinButton" id="spin3"><property name="value">300</property>
+  <property name="adjustment">adj</property></object>
+<object class="GtkSpinButton" id="spin4"><property name="adjustment">adj</property>
+  <property name="value">300</property></object>
+<object class="GtkSpinButton" id="spin5"><property name="adjustment">adj9</property>
+  <property name="value">7</property></object>
+<object class="GtkAdjustment" id="adj9"><property name="upper">10</property>
+  <property name="value">2</property></object>
+<object class="GtkSpinButton" id="spin6"><property name="adjustment">adj3</property></object>
+<object class="GtkSpinButton" id="spin7"/>
+<object class="GtkSpinButton" id="spin8"><property name="digits">2</property>
+  <property name="value">0.5</property></object>""",
+        )
+    )
+    assert {
+        name: builder.get_object(name).get_value()
+        for name in ("spin", "spin2", "spin3", "spin4", "spin5", "spin6", "spin7", "spin8")
+    } == {
+        "spin": 256.0,
+        "spin2": 0.0,
+        "spin3": 256.0,
+        "spin4": 256.0,
+        "spin5": 2.0,
+        "spin6": 50.0,
+        "spin7": 0.0,
+        "spin8": 0.0,
+    }
+
+
+def test_bluevm_ui_stand_in_notebook(tmp_path):
+    """
+    Notebooks like GTK 3.24 (recorded under Xvfb): the first visible page
+    becomes the current one, "switch-page" runs its handlers before the
+    switch, which goes only to a visible page; a hidden current page gives
+    way to the next visible one, else to the one before it
+    """
+    fake_gtk = _FakeGtk()
+    log = _SignalLog()
+    notebook = fake_gtk.Notebook()
+    pages = []
+    for index in range(3):
+        page = fake_gtk.Label(label="p%d" % index)
+        page.show()
+        notebook.add(page)
+        pages.append(page)
+    log.watch(notebook, "switch-page", "nb", notebook.get_current_page)
+    assert (notebook.get_current_page(), notebook.get_n_pages()) == (0, 3)
+    for action, current, switches in (
+        (functools.partial(notebook.set_current_page, 2), 2, [(0, 2)]),
+        (functools.partial(notebook.set_current_page, 2), 2, []),
+        # A negative number is the last page
+        (functools.partial(notebook.set_current_page, 0), 0, [(2, 0)]),
+        (functools.partial(notebook.set_current_page, -1), 2, [(0, 2)]),
+        (functools.partial(notebook.set_current_page, 0), 0, [(2, 0)]),
+        (functools.partial(notebook.set_current_page, -7), 2, [(0, 2)]),
+        (functools.partial(notebook.set_current_page, -1), 2, []),
+        (functools.partial(notebook.set_current_page, 5), 2, []),
+        (pages[1].hide, 2, []),
+        (functools.partial(notebook.set_current_page, 1), 2, [(2, 1)]),
+        (pages[2].hide, 0, [(2, 0)]),
+        (pages[0].hide, 0, []),
+        (pages[1].show, 1, [(0, 1)]),
+        (functools.partial(setattr, notebook.props, "page", 0), 1, [(1, 0)]),
+    ):
+        action()
+        assert notebook.get_current_page() == current, action
+        expected = [("nb", "switch-page", seen, pages[num], num) for seen, num in switches]
+        assert log.take() == expected, action
+    assert notebook.get_nth_page(-1) is pages[2]
+    assert notebook.get_nth_page(3) is None
+    assert notebook.page_num(pages[1]) == 1
+    assert notebook.page_num(fake_gtk.Label()) == -1
+    with pytest.raises(NotImplementedError):
+        notebook.remove(pages[0])
+    # A hidden current page with visible pages on both sides gives way to
+    # the next one (GTK 3.24.52 under Xvfb)
+    middle = fake_gtk.Notebook()
+    for page in (fake_gtk.Label(visible=True) for _index in range(3)):
+        middle.add(page)
+    middle.set_current_page(1)
+    log.watch(middle, "switch-page", "nb3", middle.get_current_page)
+    middle.get_nth_page(1).hide()
+    assert log.take() == [("nb3", "switch-page", 1, middle.get_nth_page(2), 2)]
+    assert middle.get_current_page() == 2
+
+    hidden = fake_gtk.Notebook()
+    log.watch(hidden, "switch-page", "nb2", hidden.get_current_page)
+    first = fake_gtk.Label()
+    hidden.add(first)
+    assert log.take() == [("nb2", "switch-page", -1, first, 0)]
+    assert hidden.get_current_page() == -1
+    second = fake_gtk.Label(visible=True)
+    hidden.add(second)
+    assert log.take() == [("nb2", "switch-page", -1, second, 1)]
+    assert (hidden.get_current_page(), hidden.get_n_pages()) == (1, 2)
+    hidden.set_current_page(-5)
+    assert hidden.get_current_page() == 1
+    late = fake_gtk.Notebook()
+    pages = [fake_gtk.Label(), fake_gtk.Label()]
+    for page in pages:
+        late.add(page)
+    assert late.get_current_page() == -1
+    pages[1].show()
+    assert late.get_current_page() == 1
+
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            """
+<object class="GtkNotebook" id="nb">
+  <property name="page">1</property>
+  <child><object class="GtkLabel" id="n0"><property name="label">0</property></object></child>
+  <child type="tab"><object class="GtkLabel" id="t0"><property name="visible">True</property>
+  </object></child>
+  <child><object class="GtkLabel" id="n1"><property name="visible">True</property></object></child>
+  <child><object class="GtkLabel" id="n2"><property name="visible">True</property></object></child>
+</object>
+<object class="GtkNotebook" id="nb2">
+  <property name="page">2</property>
+  <child><object class="GtkLabel" id="m0"><property name="visible">True</property></object></child>
+  <child><object class="GtkLabel" id="m1"><property name="visible">True</property></object></child>
+  <child><object class="GtkLabel" id="m2"><property name="visible">True</property></object></child>
+</object>""",
+        )
+    )
+    notebook = builder.get_object("nb")
+    assert (notebook.get_current_page(), notebook.get_n_pages()) == (1, 3)
+    assert builder.get_object("nb2").get_current_page() == 0
+    # A tab label has the notebook as parent, but is no page (GTK 3.24.52
+    # under Xvfb)
+    tab = builder.get_object("t0")
+    assert tab.get_parent() is notebook
+    assert tab not in notebook.get_children()
+    assert _rec(builder.get_object("n0")).tab_label is tab
+    # GTK shows and hides a tab label with its page while the notebook
+    # shows its tabs, also when show_all() shows the page (GTK 3.24.52 under
+    # Xvfb), which the stand-in does not model: it refuses to tell whether
+    # a tab label is visible, and to set a tab label. A page and a widget
+    # in a tab label are no tab labels.
+    assert builder.get_object("n1").get_visible()
+    for read in (
+        tab.get_visible,
+        tab.is_visible,
+        functools.partial(tab.get_property, "visible"),
+        lambda: tab.props.visible,
+        functools.partial(_visible, tab),
+    ):
+        with pytest.raises(NotImplementedError):
+            read()
+    for call in (
+        functools.partial(notebook.set_tab_label, builder.get_object("n1"), fake_gtk.Label()),
+        functools.partial(notebook.set_tab_label_text, builder.get_object("n1"), "1"),
+        functools.partial(notebook.set_action_widget, fake_gtk.Button(), Gtk.PackType.END),
+    ):
+        with pytest.raises(NotImplementedError):
+            call()
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            """
+<object class="GtkNotebook" id="nb3">
+  <child><object class="GtkLabel" id="q0"/></child>
+  <child type="tab"><object class="GtkBox" id="qt">
+    <child><object class="GtkLabel" id="ql"><property name="visible">True</property></object>
+    </child>
+  </object></child>
+</object>""",
+        )
+    )
+    assert builder.get_object("ql").get_visible()
+    assert builder.get_object("ql").get_parent() is builder.get_object("qt")
+    with pytest.raises(NotImplementedError):
+        builder.get_object("qt").get_visible()
+
+
+def test_bluevm_ui_stand_in_listbox(tmp_path):
+    """
+    List boxes like GTK 3.24 (recorded under Xvfb): selecting emits
+    "row-selected" and "selected-rows-changed" when the selection changes,
+    removing or destroying the selected row leaves the list without a
+    selected row (the row itself stays selected), the mode NONE unselects
+    and selects nothing, and a widget that is no row goes into a new row
+    """
+    fake_gtk = _FakeGtk()
+    log = _SignalLog()
+    listbox = fake_gtk.ListBox()
+    rows = [fake_gtk.ListBoxRow() for _index in range(3)]
+    for row in rows:
+        listbox.add(row)
+    log.watch(listbox, "row-selected", "lb", listbox.get_selected_row)
+    log.watch(listbox, "selected-rows-changed", "lb")
+    assert listbox.get_selection_mode() == Gtk.SelectionMode.SINGLE
+    assert listbox.get_selected_row() is None
+
+    def selected(row):
+        return [("lb", "row-selected", row, row), ("lb", "selected-rows-changed")]
+
+    for action, changes in (
+        (functools.partial(listbox.select_row, rows[0]), selected(rows[0])),
+        (functools.partial(listbox.select_row, rows[0]), []),
+        (functools.partial(listbox.select_row, rows[1]), selected(rows[1])),
+        (functools.partial(listbox.select_row, None), selected(None)),
+        (functools.partial(listbox.select_row, None), []),
+        (functools.partial(rows[2].set_selectable, False), []),
+        (functools.partial(listbox.select_row, rows[2]), []),
+        (functools.partial(listbox.select_row, rows[1]), selected(rows[1])),
+        (functools.partial(listbox.remove, rows[1]), selected(None)),
+        (functools.partial(listbox.remove, rows[2]), []),
+        (functools.partial(listbox.select_row, rows[0]), selected(rows[0])),
+        (rows[0].destroy, selected(None)),
+    ):
+        action()
+        assert log.take() == changes, action
+    assert rows[1].get_parent() is None
+    assert listbox.get_children() == []
+    # The removed row stays selected (GTK 3.24.52 under Xvfb): in a list
+    # again, select_row() does nothing for it until the list unselects it
+    assert rows[1].is_selected()
+    other = fake_gtk.ListBox()
+    spare = fake_gtk.ListBoxRow()
+    other.add(rows[1])
+    other.add(spare)
+    log.watch(other, "row-selected", "other", other.get_selected_row)
+    other.select_row(rows[1])
+    assert log.take() == []
+    assert other.get_selected_row() is None
+    other.select_row(spare)
+    assert log.take() == [("other", "row-selected", spare, spare)]
+    assert not rows[1].is_selected()
+    other.select_row(rows[1])
+    assert log.take() == [("other", "row-selected", rows[1], rows[1])]
+    row = fake_gtk.ListBoxRow()
+    listbox.add(row)
+    listbox.select_row(row)
+    log.take()
+    listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+    assert log.take() == selected(None)
+    listbox.select_row(row)
+    assert log.take() == []
+    assert not row.is_selected()
+    listbox.set_selection_mode(Gtk.SelectionMode.BROWSE)
+    listbox.select_row(row)
+    log.take()
+    listbox.unselect_all()
+    assert log.take() == []
+    listbox.select_row(None)
+    assert log.take() == selected(None)
+    with pytest.raises(NotImplementedError):
+        listbox.set_selection_mode(Gtk.SelectionMode.MULTIPLE)
+    # A row of another list, or no row of this one: GTK only warns
+    with pytest.raises(AssertionError):
+        listbox.select_row(fake_gtk.ListBoxRow())
+    with pytest.raises(AssertionError):
+        listbox.remove(fake_gtk.ListBoxRow())
+
+    listbox = fake_gtk.ListBox()
+    rows = [fake_gtk.ListBoxRow() for _index in range(3)]
+    for row in rows:
+        listbox.add(row)
+    log.watch(listbox, "row-selected", "lb", listbox.get_selected_row)
+    log.watch(listbox, "selected-rows-changed", "lb")
+    listbox.select_row(rows[1])
+    log.take()
+    # GTK keeps an unselectable row as the selected row, silently
+    rows[1].set_selectable(False)
+    assert log.take() == []
+    assert listbox.get_selected_row() is rows[1]
+    assert not rows[1].is_selected()
+    listbox.select_row(rows[0])
+    assert log.take() == selected(rows[0])
+    listbox.set_selection_mode(Gtk.SelectionMode.BROWSE)
+    listbox.set_selection_mode(Gtk.SelectionMode.SINGLE)
+    assert log.take() == []
+    assert listbox.get_selected_row() is rows[0]
+    assert (listbox.get_row_at_index(2), listbox.get_row_at_index(3)) == (rows[2], None)
+    assert rows[2].get_index() == 2
+    label = fake_gtk.Label(label="x")
+    listbox.add(label)
+    wrapper = label.get_parent()
+    assert _rec(wrapper).cls is Gtk.ListBoxRow
+    assert _visible(wrapper)
+    assert listbox.get_children()[-1] is wrapper
+    first = fake_gtk.Label(label="y")
+    listbox.insert(first, 0)
+    assert _children(listbox.get_children()[0]) == [first]
+    # Destroying the list destroys its rows in their order, after the
+    # handlers of the list, and without "row-selected": the list is in
+    # destruction. The selected row stays selected (GTK 3.24.52 under Xvfb).
+    kids = listbox.get_children()
+    selected_row = listbox.get_selected_row()
+    assert selected_row in kids
+    destroyed = _SignalLog()
+    destroyed.watch(listbox, "destroy", "list")
+    for index, kid in enumerate(kids):
+        destroyed.watch(kid, "destroy", index)
+    listbox.destroy()
+    assert log.take() == []
+    assert destroyed.take() == [("list", "destroy")] + [
+        (index, "destroy") for index in range(len(kids))
+    ]
+    assert listbox.get_children() == []
+    assert listbox.get_selected_row() is None
+    assert all(kid.get_parent() is None and not _visible(kid) for kid in kids)
+    assert selected_row.is_selected()
+
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            '<object class="GtkListBox" id="l"><property name="selection_mode">none</property>'
+            '</object><object class="GtkListBox" id="l2"><property name="selection-mode">'
+            "GTK_SELECTION_BROWSE</property></object>",
+        )
+    )
+    assert builder.get_object("l").get_selection_mode() == Gtk.SelectionMode.NONE
+    assert builder.get_object("l2").get_selection_mode() == Gtk.SelectionMode.BROWSE
+
+
+def test_bluevm_ui_stand_in_label(tmp_path):
+    """
+    get_text() of a label like GTK 3.24 (recorded under Xvfb): without
+    markup and mnemonics, through the real Pango for markup. Markup that
+    Pango cannot parse is a ValueError (GTK warns and keeps the old text).
+    """
+    fake_gtk = _FakeGtk()
+    label = fake_gtk.Label()
+    for method, text, expected in (
+        ("set_text", "a_b <c> &amp;", ("a_b <c> &amp;", "a_b <c> &amp;", False, False)),
+        ("set_markup", "<b>x</b> &amp; y_z", ("x & y_z", "<b>x</b> &amp; y_z", True, False)),
+        ("set_text_with_mnemonic", "_File __x", ("File _x", "_File __x", False, True)),
+        ("set_markup_with_mnemonic", "_Bold <b>x</b>", ("Bold x", "_Bold <b>x</b>", True, True)),
+        ("set_label", "<i>z</i>_q", ("zq", "<i>z</i>_q", True, True)),
+        ("set_text_with_mnemonic", "ab_", ("ab", "ab_", False, True)),
+    ):
+        getattr(label, method)(text)
+        shown = (
+            label.get_text(),
+            label.get_label(),
+            label.get_use_markup(),
+            label.get_use_underline(),
+        )
+        assert shown == expected, (method, text)
+    label.set_text("t")
+    label.set_label("<i>z</i>_q")
+    assert label.get_text() == "<i>z</i>_q"
+    label.set_use_underline(True)
+    assert label.get_text() == "<i>z</i>q"
+    label.set_use_markup(True)
+    assert label.get_text() == "zq"
+    label.set_markup("<b>ok</b>")
+    with pytest.raises(ValueError):
+        label.set_markup("<b>bad")
+    assert (label.get_text(), label.get_label()) == ("ok", "<b>ok</b>")
+    label.set_text("a < b")
+    with pytest.raises(ValueError):
+        label.set_use_markup(True)
+    assert (label.get_text(), label.get_use_markup()) == ("a < b", False)
+    with pytest.raises(NotImplementedError):
+        label.set_markup('<a href="https://example.org">link</a>')
+    assert fake_gtk.Label.new("new text").get_text() == "new text"
+    assert fake_gtk.Label.new_with_mnemonic("_Mnem").get_text() == "Mnem"
+    assert fake_gtk.Label(label="<b>p</b>", use_markup=True).get_text() == "p"
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            '<object class="GtkLabel" id="l"><property name="label" translatable="yes">'
+            "_Default: &lt;b&gt;24&lt;/b&gt; GiB</property>"
+            '<property name="use_underline">True</property>'
+            '<property name="use_markup">True</property></object>',
+        )
+    )
+    assert builder.get_object("l").get_text() == "Default: 24 GiB"
+
+
+def test_bluevm_ui_stand_in_expander(tmp_path):
+    """
+    Expanders like GTK 3.24: set_expanded() changes the state, the class
+    handler of "activate" toggles it after the handlers run
+    """
+    fake_gtk = _FakeGtk()
+    expander = fake_gtk.Expander()
+    assert expander.get_expanded() is False
+    expander.set_expanded(True)
+    assert expander.get_expanded()
+    expander.set_expanded(False)
+    assert not expander.get_expanded()
+    log = _SignalLog()
+    log.watch(expander, "activate", "x", expander.get_expanded)
+    _emit(expander, "activate")
+    assert log.take() == [("x", "activate", False)]
+    assert expander.get_expanded()
+    with pytest.raises(NotImplementedError):
+        expander.connect("notify::expanded", print)
+    assert fake_gtk.Expander(expanded=True).get_expanded()
+    builder = _FakeBuilder(
+        _write_ui(
+            tmp_path,
+            '<object class="GtkExpander" id="x"><property name="expanded">True</property></object>',
+        )
+    )
+    assert builder.get_object("x").get_expanded()
+
+
+# A frame or an expander whose label child comes first, with markup, or
+# last, with a mnemonic, for test_bluevm_ui_stand_in_frame()
+_LABEL_FIRST_UI = (
+    '<object class="%s" id="f"><child type="label"><object class="GtkLabel" id="c">'
+    '<property name="label">&lt;b&gt;Head&lt;/b&gt;</property>'
+    '<property name="use_markup">True</property></object></child>'
+    '<child><object class="GtkBox" id="b"/></child></object>'
+)
+_LABEL_LAST_UI = (
+    '<object class="%s" id="f"><child><object class="GtkBox" id="b"/></child>'
+    '<child type="label"><object class="GtkLabel" id="c">'
+    '<property name="label">_Head</property><property name="use_underline">True</property>'
+    "</object></child></object>"
+)
+
+
+def test_bluevm_ui_stand_in_frame(tmp_path):
+    """
+    The label widget of a frame or an expander like GTK 3.24.52 (recorded
+    under Xvfb): a label child of a .ui file, set_label_widget(),
+    set_label() and the label property set it. Its parent is the frame or
+    the expander, get_children() lists it after the child, show_all() shows
+    it, destroy() destroys it after the child, and remove() takes it out
+    without destroying it. get_label() of a frame gives the text of a
+    Gtk.Label label widget, the one of an expander its label with markup and
+    mnemonics.
+    """
+    fake_gtk = _FakeGtk()
+
+    def load(content, *names):
+        builder = _FakeBuilder(_write_ui(tmp_path, content))
+        return [builder.get_object(name) for name in names]
+
+    def destroy_state(widget, container):
+        return widget.get_parent(), container.get_label_widget(), widget.get_visible()
+
+    for cls, content, text in (
+        ("GtkFrame", _LABEL_FIRST_UI, "Head"),
+        ("GtkFrame", _LABEL_LAST_UI, "Head"),
+        ("GtkExpander", _LABEL_FIRST_UI, "<b>Head</b>"),
+        ("GtkExpander", _LABEL_LAST_UI, "_Head"),
+    ):
+        container, label, child = load(content % cls, "f", "c", "b")
+        assert label.get_parent() is container, cls
+        assert container.get_children() == [child, label], cls
+        assert _children(container) == [child, label], cls
+        assert container.get_label_widget() is label, cls
+        assert container.get_property("label-widget") is label, cls
+        assert container.get_label() == text, cls
+        assert not label.get_visible(), cls
+        log = _SignalLog()
+        for widget, key in ((container, "f"), (child, "b"), (label, "c")):
+            log.watch(widget, "destroy", key, functools.partial(destroy_state, widget, container))
+        container.destroy()
+        assert log.take() == [
+            ("f", "destroy", (None, label, False)),
+            ("b", "destroy", (None, label, False)),
+            ("c", "destroy", (None, None, False)),
+        ], cls
+        assert (container.get_label_widget(), container.get_children()) == (None, []), cls
+
+    for cls in ("GtkFrame", "GtkExpander"):
+        # remove() takes the label widget out without destroying it
+        container, label, child = load(_LABEL_LAST_UI % cls, "f", "c", "b")
+        log = _SignalLog()
+        log.watch(label, "destroy", "c")
+        container.remove(label)
+        assert (label.get_parent(), container.get_label_widget()) == (None, None)
+        assert container.get_children() == [child]
+        assert container.get_label() is None
+        container.set_label_widget(label)
+        assert (label.get_parent(), container.get_children()) == (container, [child, label])
+        assert log.take() == []
+        label.destroy()
+        assert log.take() == [("c", "destroy")]
+        assert (container.get_label_widget(), container.get_children()) == (None, [child])
+        container.remove(child)
+        assert container.get_children() == []
+
+        # set_label() makes a new shown Gtk.Label without markup and
+        # mnemonics; the old one leaves, and is not destroyed
+        container, label, child = load(_LABEL_LAST_UI % cls, "f", "c", "b")
+        log.watch(label, "destroy", "c")
+        container.set_label("<i>x</i>_y")
+        made = container.get_label_widget()
+        assert made is not label
+        assert _rec(made).cls is Gtk.Label
+        assert (label.get_parent(), made.get_parent()) == (None, container)
+        assert made.get_visible()
+        assert (made.get_label(), made.get_use_markup(), made.get_use_underline()) == (
+            "<i>x</i>_y",
+            False,
+            False,
+        )
+        assert container.get_label() == "<i>x</i>_y"
+        assert container.get_children() == [child, made]
+        container.set_label(None)
+        assert (container.get_label_widget(), made.get_parent(), container.get_label()) == (
+            None,
+            None,
+            None,
+        )
+        other = fake_gtk.Button()
+        container.set_label_widget(other)
+        assert (container.get_label_widget(), container.get_label()) == (other, None)
+        assert container.get_children() == [child, other]
+        assert log.take() == []
+
+        # The label property of a .ui file, and show_all()
+        (container,) = load(
+            '<object class="%s" id="f"><property name="label">Prop _l</property>'
+            '<child><object class="GtkBox" id="b"/></child></object>' % cls,
+            "f",
+        )
+        made = container.get_label_widget()
+        assert (made.get_visible(), made.get_label(), container.get_label()) == (
+            True,
+            "Prop _l",
+            "Prop _l",
+        )
+        window, container, label = load(
+            '<object class="GtkWindow" id="w"><child>%s</child></object>' % (_LABEL_LAST_UI % cls),
+            "w",
+            "f",
+            "c",
+        )
+        assert not label.get_visible()
+        window.show_all()
+        assert label.get_visible()
+        assert container.get_visible()
+        assert _hidden(window) == []
+        label.hide()
+        assert _hidden(window) == [label]
+
+        # GTK only warns about a second child, and refuses a label widget
+        # that has a parent, also the label widget itself, with a critical
+        # warning: the stand-in raises
+        container = getattr(fake_gtk, cls[3:])()
+        first = fake_gtk.Box()
+        container.add(first)
+        with pytest.raises(AssertionError):
+            container.add(fake_gtk.Box())
+        assert container.get_children() == [first]
+        boxed = fake_gtk.Label()
+        fake_gtk.Box().add(boxed)
+        with pytest.raises(AssertionError):
+            container.set_label_widget(boxed)
+        own = fake_gtk.Label()
+        container.set_label_widget(own)
+        with pytest.raises(AssertionError):
+            container.set_label_widget(own)
+        assert (container.get_label_widget(), own.get_parent()) == (own, container)
+
+    # An expander gives use-markup and use-underline to its label widget
+    # when they change, and to a label of set_label()
+    expander, label = load(_LABEL_LAST_UI % "GtkExpander", "f", "c")
+    assert (expander.get_use_markup(), expander.get_use_underline()) == (False, False)
+    expander.set_use_markup(True)
+    assert (label.get_use_markup(), label.get_label(), expander.get_label()) == (
+        True,
+        "_Head",
+        "_Head",
+    )
+    # No change: the label widget keeps its own use-underline
+    expander.set_use_underline(False)
+    assert (label.get_use_underline(), label.get_text()) == (True, "Head")
+    expander.set_label("<b>new</b>_x")
+    made = expander.get_label_widget()
+    assert (made.get_use_markup(), made.get_use_underline(), made.get_text()) == (
+        True,
+        False,
+        "new_x",
+    )
+    assert expander.get_label() == "<b>new</b>_x"
+    expander.set_use_underline(True)
+    assert (made.get_use_underline(), made.get_text()) == (True, "newx")
+    plain = fake_gtk.Label(label="<i>p</i>")
+    expander.set_label_widget(plain)
+    assert (plain.get_use_markup(), plain.get_use_underline(), expander.get_label()) == (
+        False,
+        False,
+        "<i>p</i>",
+    )
+    expander.set_use_markup(False)
+    assert (plain.get_use_markup(), expander.get_use_markup()) == (False, False)
+
+    # The constructors with a label
+    for make, expected in (
+        (functools.partial(fake_gtk.Frame.new, "F_r"), ("F_r", False, False, "F_r")),
+        (functools.partial(fake_gtk.Frame, label="F_p"), ("F_p", False, False, "F_p")),
+        (functools.partial(fake_gtk.Expander.new, "E_x"), ("E_x", False, False, "E_x")),
+        (
+            functools.partial(fake_gtk.Expander.new_with_mnemonic, "_Ex"),
+            ("_Ex", False, True, "_Ex"),
+        ),
+        (
+            functools.partial(fake_gtk.Expander, label="<b>m</b>", use_markup=True),
+            ("<b>m</b>", True, False, "<b>m</b>"),
+        ),
+        (
+            functools.partial(fake_gtk.Expander, use_markup=True, label="<b>m</b>"),
+            ("<b>m</b>", True, False, "<b>m</b>"),
+        ),
+    ):
+        widget = make()
+        made = widget.get_label_widget()
+        assert (made.get_parent(), made.get_visible()) == (widget, True), make
+        shown = (made.get_label(), made.get_use_markup(), made.get_use_underline())
+        assert shown + (widget.get_label(),) == expected, make
+    assert fake_gtk.Frame.new(None).get_label_widget() is None
+
+    # Gtk.Builder only warns about a child type that the class does not
+    # take, and puts the object nowhere: the stand-in raises, as for every
+    # other child type and internal child that it does not model
+    for content in (
+        '<object class="GtkBox" id="f"><child type="tab"><object class="GtkLabel" id="c"/>'
+        "</child></object>",
+        '<object class="GtkBox" id="f"><child type="label"><object class="GtkLabel" id="c"/>'
+        "</child></object>",
+        '<object class="GtkBox" id="f"><child type="submenu"><object class="GtkMenu" id="c"/>'
+        "</child></object>",
+        '<object class="GtkDialog" id="f"><child internal-child="vbox">'
+        '<object class="GtkBox" id="c"/></child></object>',
+        '<object class="GtkComboBox" id="f"><child internal-child="entry">'
+        '<object class="GtkEntry" id="c"/></child></object>',
+    ):
+        with pytest.raises(NotImplementedError):
+            _FakeBuilder(_write_ui(tmp_path, content))
+    # The selection of a tree view (ui/manager.ui) is no widget: get_object()
+    # gives it, and the stand-in models no tree view method that reads it
+    tree, selection = load(
+        '<object class="GtkTreeView" id="f"><child internal-child="selection">'
+        '<object class="GtkTreeSelection" id="c"/></child></object>',
+        "f",
+        "c",
+    )
+    assert _rec(selection).cls is Gtk.TreeSelection
+    with pytest.raises(NotImplementedError):
+        tree.get_selection()
+    # GTK puts a widget that is no Gtk.Scrollable in a viewport of its own,
+    # and makes a label child for the label of a button or a menu item
+    # (GTK 3.24.52 under Xvfb), which the stand-in does not model
+    scrolled = fake_gtk.ScrolledWindow()
+    with pytest.raises(NotImplementedError):
+        scrolled.add(fake_gtk.Box())
+    viewport = fake_gtk.Viewport()
+    scrolled.add(viewport)
+    assert scrolled.get_children() == [viewport]
+    for widget in (
+        fake_gtk.Button(label="_OK"),
+        fake_gtk.CheckButton(label="_On"),
+        fake_gtk.MenuItem(label="_File"),
+        fake_gtk.Button.new_with_mnemonic("_OK"),
+    ):
+        with pytest.raises(NotImplementedError):
+            widget.get_children()
+
+
+# What GTK 3.24.52 does with a new widget of a property or a method (all of
+# them that take a widget, recorded under Xvfb), for
+# test_bluevm_ui_stand_in_widget_tree(). These put it into the widget tree,
+# or attach the menu: (class, property, class of the widget)
+_TREE_PROPERTIES = (
+    ("Label", "parent", "Box"),
+    ("Box", "child", "Label"),
+    ("Button", "image", "Image"),
+    ("HeaderBar", "custom-title", "Label"),
+    ("ImageMenuItem", "image", "Image"),
+    ("Menu", "attach-widget", "Button"),
+    ("MenuButton", "popover", "Popover"),
+    ("MenuButton", "popup", "Menu"),
+    ("MenuToolButton", "menu", "Menu"),
+    ("MessageDialog", "image", "Image"),
+    ("Popover", "relative-to", "Button"),
+    ("StackSwitcher", "stack", "Stack"),
+    ("ToolButton", "icon-widget", "Image"),
+    ("ToolButton", "label-widget", "Label"),
+    ("ToolItemGroup", "label-widget", "Label"),
+    ("TreeViewColumn", "widget", "Label"),
+)
+# The classes that GTK makes with children of their own (get_children() of
+# a new one), and the containers that do not take the widget of add() as
+# their own child (the others take it, such as a Gtk.MenuButton, which
+# drops its arrow for it)
+_OWN_CHILDREN_CLASSES = (
+    "AboutDialog AppChooserDialog AppChooserWidget Assistant ColorButton ColorChooserDialog "
+    "ColorChooserWidget ColorSelection ColorSelectionDialog Dialog FileChooserButton "
+    "FileChooserDialog FileChooserWidget FontButton FontChooserDialog FontChooserWidget "
+    "FontSelection FontSelectionDialog InfoBar LockButton MenuButton MenuToolButton "
+    "MessageDialog ModelButton PlacesSidebar RadioToolButton RecentChooserDialog "
+    "RecentChooserMenu RecentChooserWidget ScaleButton SearchBar ShortcutsShortcut "
+    "StackSidebar Statusbar ToggleToolButton ToolButton VolumeButton"
+).split()
+_ADD_ELSEWHERE_CLASSES = (
+    "AboutDialog ActionBar AppChooserButton AppChooserDialog Assistant ColorButton "
+    "ColorChooserDialog ColorSelectionDialog ComboBox ComboBoxText Dialog FileChooserDialog "
+    "FlowBox FontButton FontChooserDialog FontSelectionDialog IconView LockButton "
+    "MenuToolButton MessageDialog ModelButton PlacesSidebar PopoverMenu RadioToolButton "
+    "RecentChooserDialog ScaleButton SearchBar SeparatorToolItem ShortcutsGroup "
+    "ShortcutsSection ShortcutsShortcut ShortcutsWindow StackSidebar ToggleToolButton "
+    "ToolButton TreeView VolumeButton"
+).split()
+
+
+def test_bluevm_ui_stand_in_widget_tree(tmp_path):
+    """
+    What GTK 3.24.52 puts into its widget tree, or into a widget of its own
+    (recorded under Xvfb), raises NotImplementedError where the stand-ins do
+    not model it: the properties of _TREE_PROPERTIES by every route, the
+    methods that do the same, get_children() of a widget that GTK makes
+    with children of its own and add() to a container that does not take
+    the widget as its own child. The property "submenu" attaches the menu
+    like set_submenu(); setters that only link two widgets stay recorded.
+    Where GTK only warns and adds nothing, for a child of another class of
+    a menu, a tool bar or a tool palette and a third child of a Gtk.Paned,
+    the stand-in raises AssertionError.
+    """
+    fake_gtk = _FakeGtk()
+
+    def load(content, *names):
+        builder = _FakeBuilder(_write_ui(tmp_path, content))
+        return [builder.get_object(name) for name in names]
+
+    def untouched(*widgets):
+        return all(_rec(w).parent is None and _rec(w).attach_widget is None for w in widgets)
+
+    for cls_name, name, value_name in _TREE_PROPERTIES:
+        cls, attr = getattr(fake_gtk, cls_name), name.replace("-", "_")
+        value = getattr(fake_gtk, value_name)()
+        with pytest.raises(NotImplementedError):
+            cls(**{attr: value})
+        obj = cls()
+        with pytest.raises(NotImplementedError):
+            obj.set_property(name, value)
+        with pytest.raises(NotImplementedError):
+            setattr(obj.props, attr, value)
+        if hasattr(getattr(Gtk, cls_name), "set_" + attr):
+            with pytest.raises(NotImplementedError):
+                getattr(obj, "set_" + attr)(value)
+        assert untouched(value), (cls_name, name)
+    for content in (
+        '<object class="GtkButton" id="f"><property name="image">c</property></object>'
+        '<object class="GtkImage" id="c"/>',
+        '<object class="GtkImage" id="c"/>'
+        '<object class="GtkButton" id="f"><property name="image">c</property></object>',
+        '<object class="GtkLabel" id="c"/><object class="GtkHeaderBar" id="f">'
+        '<property name="custom_title">c</property></object>',
+    ):
+        with pytest.raises(NotImplementedError):
+            _FakeBuilder(_write_ui(tmp_path, content))
+
+    # The methods with no property that put a widget into the widget tree;
+    # a notebook does it with a menu label once it has a popup
+    for cls_name, name, args in (
+        ("Window", "set_titlebar", (fake_gtk.HeaderBar(),)),
+        ("ApplicationWindow", "set_help_overlay", (fake_gtk.ShortcutsWindow(),)),
+        ("Box", "set_center_widget", (fake_gtk.Label(),)),
+        ("ActionBar", "set_center_widget", (fake_gtk.Label(),)),
+        ("ListBox", "set_placeholder", (fake_gtk.Label(),)),
+        ("Notebook", "set_menu_label", (fake_gtk.Label(), fake_gtk.Label())),
+        ("Notebook", "set_menu_label_text", (fake_gtk.Label(), "menu")),
+        ("Toolbar", "set_drop_highlight_item", (fake_gtk.ToolButton(), 0)),
+        ("Tooltip", "set_custom", (fake_gtk.Label(),)),
+    ):
+        with pytest.raises(NotImplementedError):
+            getattr(getattr(fake_gtk, cls_name)(), name)(*args)
+        assert untouched(args[0]), name
+
+    # The property "submenu" is the submenu of set_submenu()
+    item, menu = fake_gtk.MenuItem(), fake_gtk.Menu()
+    item.set_property("submenu", menu)
+    assert (item.get_submenu(), item.get_property("submenu")) == (menu, menu)
+    assert menu.get_attach_widget() is item
+    item.props.submenu = None
+    assert (item.get_submenu(), menu.get_attach_widget()) == (None, None)
+    made = fake_gtk.MenuItem(submenu=menu)
+    assert (made.get_submenu(), menu.get_attach_widget()) == (menu, made)
+    item, menu = load(
+        '<object class="GtkMenuItem" id="f"><property name="submenu">c</property></object>'
+        '<object class="GtkMenu" id="c"/>',
+        "f",
+        "c",
+    )
+    assert (item.get_submenu(), menu.get_attach_widget()) == (menu, item)
+
+    # Setters that link two widgets without changing the tree are recorded
+    label, entry, window, other = (
+        fake_gtk.Label(),
+        fake_gtk.Entry(),
+        fake_gtk.Window(),
+        fake_gtk.Window(),
+    )
+    label.set_mnemonic_widget(entry)
+    window.set_transient_for(other)
+    window.set_attached_to(entry)
+    tool_item, proxy = fake_gtk.ToolItem(), fake_gtk.MenuItem()
+    tool_item.set_proxy_menu_item("probe", proxy)
+    fake_gtk.Window(transient_for=other)
+    assert untouched(entry, other, proxy)
+    assert gtkstub.last(label, "set_mnemonic_widget") == (entry,)
+
+    # Widgets that GTK makes with children of their own, and containers
+    # that do not take the widget of add() as their own child; the others
+    # do, as before
+    for cls_name in _OWN_CHILDREN_CLASSES:
+        with pytest.raises(NotImplementedError):
+            getattr(fake_gtk, cls_name)().get_children()
+    for cls_name in _ADD_ELSEWHERE_CLASSES:
+        child = fake_gtk.Label()
+        with pytest.raises(NotImplementedError):
+            getattr(fake_gtk, cls_name)().add(child)
+        assert untouched(child), cls_name
+    for container, args in (
+        (fake_gtk.ActionBar(), (fake_gtk.Label(),)),
+        (fake_gtk.FlowBox(), (fake_gtk.Label(), -1)),
+    ):
+        with pytest.raises(NotImplementedError):
+            (container.pack_start if len(args) == 1 else container.insert)(*args)
+        assert untouched(args[0])
+    for cls_name in ("Box", "Window", "MenuButton", "Revealer", "Stack", "Grid", "HeaderBar"):
+        container, child = getattr(fake_gtk, cls_name)(), fake_gtk.Label()
+        container.add(child)
+        assert child.get_parent() is container, cls_name
+        if cls_name != "MenuButton":
+            assert container.get_children() == [child], cls_name
+    menu, toolbar = fake_gtk.Menu(), fake_gtk.Toolbar()
+    menu.add(fake_gtk.MenuItem())
+    toolbar.add(fake_gtk.ToolButton())
+    palette, group = fake_gtk.ToolPalette(), fake_gtk.ToolItemGroup()
+    palette.add(group)
+    group.add(fake_gtk.ToolButton())
+    assert [len(w.get_children()) for w in (menu, toolbar, palette, group)] == [1, 1, 1, 1]
+
+    # GTK refuses a child of another class with a critical warning, and a
+    # third child of a Gtk.Paned with a warning, and adds nothing: the
+    # stand-in raises
+    for container, child in (
+        (fake_gtk.MenuBar(), fake_gtk.Label()),
+        (menu, fake_gtk.Label()),
+        (toolbar, fake_gtk.Label()),
+        (group, fake_gtk.Label()),
+        (palette, fake_gtk.Label()),
+        (palette, fake_gtk.ToolButton()),
+    ):
+        with pytest.raises(AssertionError):
+            container.add(child)
+        assert untouched(child)
+    with pytest.raises(AssertionError):
+        menu.insert(fake_gtk.Label(), 0)
+    paned, first, second = fake_gtk.Paned(), fake_gtk.Label(), fake_gtk.Label()
+    paned.add(first)
+    paned.add(second)
+    with pytest.raises(AssertionError):
+        paned.add(fake_gtk.Label())
+    assert paned.get_children() == [first, second]
+
+
+###########################################
+# The stand-ins of virt-manager objects   #
+###########################################
+
+
+class _Listener:
+    """An object whose methods handle signals"""
+
+    def __init__(self):
+        self.seen = []
+
+    def changed(self, *args):
+        self.seen.append(args)
+
+
+def test_bluevm_ui_stand_in_conn():
+    """
+    FakeConn and FakeDomain: the real status methods of vmmDomain on the
+    stand-in, the VMs of a connection with "vm-added" and "vm-removed",
+    and disconnect_by_obj() like vmmGObject, which disconnects only the
+    methods of the object
+    """
+    conn = _FakeConn("active")
+    vm = gtkstub.FakeDomain(conn, "win11", "uuid-1")
+    assert vm.conn is conn
+    assert (vm.get_name(), vm.get_uuid()) == ("win11", "uuid-1")
+    assert vm.status() == libvirt.VIR_DOMAIN_SHUTOFF
+    assert vm.is_shutoff()
+    assert not vm.is_active()
+    gtkstub.set_domain_state(vm, libvirt.VIR_DOMAIN_RUNNING)
+    assert vm.is_active()
+    # vmmDomain counts NOSTATE as running
+    gtkstub.set_domain_state(vm, libvirt.VIR_DOMAIN_NOSTATE)
+    assert vm.status() == libvirt.VIR_DOMAIN_RUNNING
+    with pytest.raises(NotImplementedError):
+        vm.get_xmlobj()
+    with pytest.raises(AttributeError):
+        getattr(vm, "bogus")
+
+    log = _SignalLog()
+    log.watch(conn, "vm-added", "conn")
+    log.watch(conn, "vm-removed", "conn")
+    other = gtkstub.FakeDomain(conn, "other", "uuid-2", libvirt.VIR_DOMAIN_RUNNING)
+    gtkstub.add_vm(conn, vm)
+    gtkstub.add_vm(conn, other)
+    assert log.take() == [("conn", "vm-added", vm), ("conn", "vm-added", other)]
+    assert conn.list_vms() == [vm, other]
+    # A new list on each call, like the one of vmmConnection
+    conn.list_vms().clear()
+    assert conn.list_vms() == [vm, other]
+    assert conn.get_vm_by_name("other") is other
+    assert conn.get_vm_by_name("bogus") is None
+    gtkstub.remove_vm(conn, vm)
+    assert log.take() == [("conn", "vm-removed", vm)]
+    assert conn.list_vms() == [other]
+    conn.schedule_priority_tick(pollvm=True)
+    assert _rec(conn).priority_ticks == [{"pollvm": True}]
+    with pytest.raises(TypeError):
+        conn.schedule_priority_tick(True)  # pylint: disable=too-many-function-args
+    # A method of vmmConnection that the stand-in lacks, and one that
+    # vmmConnection lacks too
+    with pytest.raises(NotImplementedError):
+        conn.get_net_by_name("default")
+    with pytest.raises(AttributeError):
+        getattr(conn, "get_vm")
+
+    # disconnect_by_obj(): the methods of the object only
+    owner = _Listener()
+    stranger = _Listener()
+    handle = vm.connect("state-changed", owner.changed)
+    vm.connect("state-changed", stranger.changed)
+    log.watch(vm, "state-changed", "vm")
+    vm.disconnect_by_obj(owner)
+    gtkstub.set_domain_state(vm, libvirt.VIR_DOMAIN_SHUTOFF)
+    assert (owner.seen, stranger.seen) == ([], [(vm,)])
+    assert log.take() == [("vm", "state-changed")]
+    with pytest.raises(ValueError):
+        vm.disconnect(handle)
+    vm.disconnect_by_obj(log)
+    gtkstub.set_domain_state(vm, libvirt.VIR_DOMAIN_RUNNING)
+    assert log.take() == []
+    assert len(stranger.seen) == 2
+    # A handler that an earlier one disconnects does not run
+    late = _Listener()
+
+    def drop_late(src):
+        src.disconnect_by_obj(late)
+
+    vm.connect("state-changed", drop_late)
+    vm.connect("state-changed", late.changed)
+    gtkstub.set_domain_state(vm, libvirt.VIR_DOMAIN_SHUTOFF)
+    assert late.seen == []
+    assert len(stranger.seen) == 3
+
+
+def test_bluevm_ui_stand_in_err(monkeypatch):
+    """
+    FakeErr: each method binds the arguments of the real vmmErrorDialog
+    method and records what the dialog shows, compared with the real
+    show_err(), warn_chkbox() and err_chkbox() on a stand-in dialog; a
+    question returns its scripted answer and fails the test without one
+    """
+    shown = []
+
+    class _Dialog:
+        """Stand-in for the dialog of the real vmmErrorDialog"""
+
+        def __init__(self, parent, flags, message_type, buttons):
+            self.kind = (parent, flags, message_type, buttons)
+
+        def show_dialog(
+            self, primary_text, secondary_text="", title="", details="", chktext="", modal=True
+        ):
+            # FakeErr records no modality
+            del modal
+            shown.append((self.kind, primary_text, secondary_text, title, details, chktext))
+            return [True, False] if chktext else False
+
+    monkeypatch.setattr(vmmerror, "_errorDialog", _Dialog)
+
+    for args, kwargs in (
+        (("Summary",), {}),
+        (("Failed",), {"details": "Leftover: /tmp/x"}),
+        (("Failed",), {"details": "Failed: /tmp/x"}),
+        (("Failed",), {"details": RuntimeError("boom")}),
+        (("Failed", "Details"), {"title": "Title"}),
+        (("Note",), {"details": "x", "dialog_type": Gtk.MessageType.WARNING}),
+    ):
+        fake = _FakeErr()
+        assert fake.show_err(*args, **kwargs) is False
+        vmmerror.vmmErrorDialog.show_err(fake, *args, **kwargs)
+        _kind, summary, _text2, title, details, _chktext = shown.pop()
+        assert _rec(fake).calls == [("show_err", summary, details, title)], (args, kwargs)
+    # The traceback of the exception being handled
+    fake = _FakeErr()
+    try:
+        raise RuntimeError("boom")
+    except RuntimeError:
+        fake.show_err("Failed")
+        vmmerror.vmmErrorDialog.show_err(fake, "Failed")
+    details = shown.pop()[4]
+    assert _rec(fake).calls == [("show_err", "Failed", details, "")]
+    assert "RuntimeError: boom" in details
+    # What the stand-in does not record
+    with pytest.raises(NotImplementedError):
+        fake.show_err("x", text2="y")
+    with pytest.raises(NotImplementedError):
+        fake.show_err("x", buttons=Gtk.ButtonsType.OK)
+    with pytest.raises(NotImplementedError):
+        fake.show_info("x", widget=_FakeObject(Gtk.Label))
+    with pytest.raises(NotImplementedError):
+        fake.show_info("x", buttons=Gtk.ButtonsType.CLOSE)
+
+    # Checkbox dialogs: the buttons that the dialog shows, and [response,
+    # checked] with a checkbox text
+    for method, kwargs, answer in (
+        ("warn_chkbox", {"chktext": "Do not ask"}, (True, False)),
+        ("warn_chkbox", {}, False),
+        ("err_chkbox", {"chktext": "x", "buttons": Gtk.ButtonsType.YES_NO}, (True, False)),
+        ("err_chkbox", {"text2": "Why"}, False),
+    ):
+        fake = _FakeErr(answers=[(method, answer)])
+        result = getattr(fake, method)("Text", **kwargs)
+        real = getattr(vmmerror.vmmErrorDialog, method)(fake, "Text", **kwargs)
+        assert result == real, (method, kwargs)
+        (_parent, _flags, _type, buttons), text1, text2, _title, _details, chktext = shown.pop()
+        assert _rec(fake).calls == [(method, text1, text2, chktext, buttons)], (method, kwargs)
+    with pytest.raises(TypeError):
+        _FakeErr().warn_chkbox("Text", title="Title")
+
+    # Every method binds the arguments of the real one, and a refused call
+    # is not recorded
+    fake = _FakeErr()
+    for method in ("val_err", "show_err", "show_info", "yes_no", "ok_cancel"):
+        with pytest.raises(TypeError):
+            getattr(fake, method)()
+        with pytest.raises(TypeError):
+            getattr(fake, method)("Text", bogus=1)
+    assert _rec(fake).calls == []
+    # The scripted answers, the defaults of the real signatures, and the
+    # real chkbox_helper()
+    fake = _FakeErr(
+        answers=[
+            ("yes_no", True),
+            ("ok_cancel", False),
+            ("warn_chkbox", (True, True)),
+        ]
+    )
+    assert fake.val_err("Bad", "Fix it") is False
+    assert fake.yes_no("Really?") is True
+    assert fake.ok_cancel("Sure?", "Details") is False
+    prompts = []
+    assert fake.chkbox_helper(lambda: True, prompts.append, "Go on?") is True
+    assert prompts == [False]
+    assert fake.show_info("Done") is False
+    assert _rec(fake).calls == [
+        ("val_err", "Bad", "Fix it", "Input Error"),
+        ("yes_no", "Really?", None, None),
+        ("ok_cancel", "Sure?", "Details", None),
+        ("warn_chkbox", "Go on?", None, "Don't ask me again", Gtk.ButtonsType.YES_NO),
+        ("show_info", "Done", None, ""),
+    ]
+    assert _rec(fake).answers == []
+    title = inspect.signature(vmmerror.vmmErrorDialog.val_err).parameters["title"].default
+    assert title == "Input Error"
+    # A question without its answer fails the test, whatever the code under
+    # test catches
+    assert not issubclass(pytest.fail.Exception, Exception)
+    for answers, method, kwargs in (
+        ([], "yes_no", {}),
+        ([("ok_cancel", True)], "yes_no", {}),
+        ([("yes_no", "yes")], "yes_no", {}),
+        ([("warn_chkbox", True)], "warn_chkbox", {"chktext": "x"}),
+        ([("warn_chkbox", (True, True, True))], "warn_chkbox", {"chktext": "x"}),
+        ([("err_chkbox", (True, "yes"))], "err_chkbox", {"chktext": "x"}),
+        ([("warn_chkbox", (True, True))], "warn_chkbox", {}),
+    ):
+        with pytest.raises(pytest.fail.Exception):
+            getattr(_FakeErr(answers=answers), method)("Q", **kwargs)
+    # Names of the real class that the stand-in lacks
+    with pytest.raises(NotImplementedError):
+        _FakeErr().browse_local("Title")
+    with pytest.raises(AttributeError):
+        getattr(_FakeErr(), "bogus")
+
+
+def test_bluevm_ui_stand_in_config(monkeypatch):
+    """
+    FakeConfig: the real get_perms_fix_ignore() and add_perms_fix_ignore()
+    of vmmConfig on stand-in settings, which give copies like GSettings;
+    install_config() gives it to every stand-in window
+    """
+    config = gtkstub.FakeConfig()
+    assert config.get_perms_fix_ignore() == []
+    config.add_perms_fix_ignore(["/a", "/b"])
+    config.add_perms_fix_ignore(["/b", "/c"])
+    assert config.get_perms_fix_ignore() == ["/a", "/b", "/c"]
+    config.get_perms_fix_ignore().append("/x")
+    assert config.get_perms_fix_ignore() == ["/a", "/b", "/c"]
+    with pytest.raises(TypeError):
+        config.add_perms_fix_ignore()
+    with pytest.raises(NotImplementedError):
+        config.get_confirm_forcepoweroff()
+    assert gtkstub.FakeConfig({"/paths/perms-fix-ignore": ["/y"]}).get_perms_fix_ignore() == ["/y"]
+
+    ui = _FakeGObjectUI(None, None)
+    with pytest.raises(AssertionError, match="install_config"):
+        getattr(ui, "config")
+    installed = gtkstub.install_config(monkeypatch)
+    assert ui.config is installed
+    assert _FakeGObjectUI(None, None).config is installed
+
+
+def test_bluevm_ui_stand_in_async_jobs(monkeypatch):
+    """
+    FakeAsyncJob: the arguments of the real vmmAsyncJob, the callback runs
+    through the real cb_wrapper() when the test says so, and
+    simple_async_noshow() finishes through the real _simple_async_done_cb(),
+    which calls finish_cb() after an error too (T-02)
+    """
+    real_class = vmmasyncjob.vmmAsyncJob
+    module = types.ModuleType("bluevm_page")
+    module.vmmAsyncJob = real_class
+    jobs = gtkstub.install_async_jobs(monkeypatch, module)
+    assert vmmasyncjob.vmmAsyncJob is gtkstub.FakeAsyncJob
+    assert module.vmmAsyncJob is gtkstub.FakeAsyncJob
+    finished = []
+
+    def finish(error, details, *args):
+        finished.append((error, details, args))
+
+    def work(asyncjob, *values):
+        assert isinstance(asyncjob, gtkstub.FakeAsyncJob)
+        finished.append(("work",) + values)
+
+    def failing(*_ignore):
+        raise RuntimeError("boom")
+
+    def own_error(asyncjob):
+        asyncjob.set_error("Could not create", "Left over: /tmp/x")
+
+    with pytest.raises(TypeError):
+        gtkstub.FakeAsyncJob(work, [1], finish, [])
+    # The real one adds the arguments to a list
+    with pytest.raises(TypeError):
+        gtkstub.FakeAsyncJob(work, (1,), finish, [], "Title", "Text", None)
+    job = gtkstub.FakeAsyncJob(work, [1, 2], finish, ["x"], "Title", "Text", None)
+    assert not job.can_cancel()
+    assert job.show_progress
+    assert job.get_meter() is job.get_meter()
+    job.run()
+    assert jobs == [job]
+    # A job runs only after install_recorders(), like a worker
+    with pytest.raises(AssertionError, match="install_recorders"):
+        gtkstub.run_job(jobs)
+    assert jobs == [job]
+    gtkstub.install_recorders(monkeypatch)
+    assert not finished
+    gtkstub.run_job(jobs)
+    assert finished == [("work", 1, 2), (None, None, ("x",))]
+    assert jobs == []
+    cancel = gtkstub.FakeAsyncJob(
+        work, [], finish, [], "Title", "Text", None, show_progress=False, cancel_cb=(print, 1)
+    )
+    assert cancel.can_cancel()
+    assert not cancel.show_progress
+    assert (cancel.cancel_cb, cancel.cancel_args) == (print, [cancel, 1])
+
+    del finished[:]
+    for callback, error in ((failing, "boom"), (own_error, "Could not create")):
+        gtkstub.FakeAsyncJob(callback, [], finish, [], "Title", "Text", None).run()
+        gtkstub.run_job(jobs)
+        assert len(finished) == 1, finished
+        got, details, args = finished[0]
+        del finished[:]
+        assert (got, args) == (error, ())
+        if callback is failing:
+            assert details.startswith("Traceback (most recent call last):")
+            assert "RuntimeError: boom" in details
+        else:
+            assert details == "Left over: /tmp/x"
+
+    # simple_async_noshow(): errorcb gets the error, then finish_cb() runs
+    parent = types.SimpleNamespace(topwin=None, err=_FakeErr())
+    done = []
+
+    def errorcb(error, details):
+        done.append(("errorcb", error, "RuntimeError: boom" in details))
+
+    def finish_cb():
+        done.append(("finish",))
+
+    gtkstub.FakeAsyncJob.simple_async_noshow(
+        failing, [], parent, "Could not do it", errorcb=errorcb, finish_cb=finish_cb
+    )
+    assert len(jobs) == 1, jobs
+    assert not jobs[0].show_progress
+    gtkstub.run_job(jobs)
+    assert done == [("errorcb", "boom", True), ("finish",)]
+    # Without errorcb the parent shows the error with its details
+    del done[:]
+    gtkstub.FakeAsyncJob.simple_async_noshow(
+        failing, [], parent, "Could not do it", finish_cb=finish_cb
+    )
+    gtkstub.run_job(jobs)
+    assert done == [("finish",)]
+    ((method, summary, details, title),) = _rec(parent.err).calls
+    assert (method, summary, title) == ("show_err", "Could not do it: boom", "")
+    assert "RuntimeError: boom" in details
+    # simplecb=False: the callback gets the job too; simple_async() shows
+    # the progress
+    del finished[:]
+    gtkstub.FakeAsyncJob.simple_async_noshow(work, [7], parent, "Intro", simplecb=False)
+    gtkstub.FakeAsyncJob.simple_async(work, [8], parent, "Title", "Text", "Intro", simplecb=False)
+    assert [job.show_progress for job in jobs] == [False, True]
+    gtkstub.run_job(jobs)
+    gtkstub.run_job(jobs)
+    assert finished == [("work", 7), ("work", 8)]
+    assert len(_rec(parent.err).calls) == 1
+
+
+def test_bluevm_ui_stand_in_storage_browser(monkeypatch):
+    """
+    FakeStorageBrowser: the signatures of the real vmmStorageBrowser, its
+    calls recorded, and the real _finish() when the user chooses a path
+    """
+    with pytest.raises(AssertionError, match="install_storage_browser"):
+        gtkstub.FakeStorageBrowser(_FakeConn("active"))
+    real_class = vmmstoragebrowse.vmmStorageBrowser
+    module = types.ModuleType("bluevm_page")
+    module.vmmStorageBrowser = real_class
+    made = gtkstub.install_storage_browser(monkeypatch, module)
+    assert vmmstoragebrowse.vmmStorageBrowser is gtkstub.FakeStorageBrowser
+    assert module.vmmStorageBrowser is gtkstub.FakeStorageBrowser
+    conn = _FakeConn("active")
+    browser = module.vmmStorageBrowser(conn)
+    assert made == [browser]
+    chosen = []
+
+    def finish(src, path):
+        chosen.append((src, path))
+
+    parent = _FakeObject(Gtk.Window)
+    browser.set_browse_reason(browser.REASON_ISO_MEDIA)
+    browser.set_vm_name("win11")
+    browser.set_finish_cb(finish)
+    browser.show(parent)
+    gtkstub.choose_path(browser, "/var/lib/libvirt/images/win11.iso")
+    assert chosen == [(browser, "/var/lib/libvirt/images/win11.iso")]
+    assert _rec(browser).calls == [
+        ("set_browse_reason", real_class.REASON_ISO_MEDIA),
+        ("set_vm_name", "win11"),
+        ("set_finish_cb", finish),
+        ("show", parent),
+        ("close",),
+    ]
+    for name in ("REASON_IMAGE", "REASON_ISO_MEDIA", "REASON_FLOPPY_MEDIA", "REASON_FS"):
+        assert getattr(browser, name) == getattr(real_class, name)
+    # Without a finish callback the browser only closes
+    other = module.vmmStorageBrowser(conn)
+    gtkstub.choose_path(other, "/x.iso")
+    assert _rec(other).calls == [("close",)]
+    assert len(chosen) == 1
+    with pytest.raises(TypeError):
+        browser.show()
+    with pytest.raises(NotImplementedError):
+        browser.widget("pool-list")
+
+
+def test_bluevm_ui_stand_in_vmwindow(monkeypatch):
+    """
+    FakeVMWindow: virtManager.vmwindow aborts the process on import
+    without a display, so the signatures of vmmVMWindow are read from its
+    source with ast (T-01), and the stand-in goes into sys.modules for the
+    import in a handler
+    """
+    path = os.path.join(utils.TOPDIR, "virtManager", "vmwindow.py")
+    for name in ("get_instance", "__init__", "show"):
+        params, decorators = gtkstub.ast_parameters(path, "vmmVMWindow", name)
+        fake = inspect.getattr_static(gtkstub.FakeVMWindow, name)
+        assert _parameters(fake) == params, name
+        assert isinstance(fake, classmethod) == ("classmethod" in decorators), name
+    with pytest.raises(LookupError):
+        gtkstub.ast_parameters(path, "vmmVMWindow", "bogus")
+
+    window_class = gtkstub.install_vmwindow(monkeypatch)
+    from virtManager.vmwindow import vmmVMWindow
+
+    assert vmmVMWindow is window_class
+    conn = _FakeConn("active")
+    vm = gtkstub.FakeDomain(conn, "win11", "uuid-1")
+    other = gtkstub.FakeDomain(conn, "other", "uuid-2")
+    win = vmmVMWindow.get_instance(None, vm)
+    assert vmmVMWindow.get_instance(None, vm) is win
+    assert vmmVMWindow.get_instance(None, other) is not win
+    win.show()
+    assert _rec(window_class).calls == [
+        ("get_instance", None, vm),
+        ("get_instance", None, vm),
+        ("get_instance", None, other),
+        ("show", vm),
+    ]
+    with pytest.raises(TypeError):
+        vmmVMWindow.get_instance(vm)  # pylint: disable=no-value-for-parameter
+    # Each install starts afresh
+    assert _rec(gtkstub.install_vmwindow(monkeypatch)).calls == []
+
+
+def test_bluevm_ui_stand_in_workers(monkeypatch):
+    """
+    The worker guard (T-16): the registry lists every pure function that a
+    GTK module calls and that reads libvirt or the host, each exists in its
+    module, and no worker, job or recorder without a result reaches one
+    """
+    # The registry of FASE3-WIZARD 6.6 (worker guard)
+    assert {module: set(names) for module, names in gtkstub.WORKER_FUNCTIONS.items()} == {
+        "virtinst.bluevm.hostcheck": {"run_host_checks"},
+        "virtinst.bluevm.provisioning": {
+            "list_setup_vms",
+            "evaluate_start_gate",
+            "readiness_items",
+            "start_vm",
+            "force_off",
+            "apply_finalization",
+            "restore_setup_display",
+            "discard_vm",
+            "update_record",
+            "reset_record",
+            "read_record",
+        },
+        "virtinst.bluevm.wizard": {
+            "gather_host_facts",
+            "check_page",
+            "build_preview",
+            "create_vm",
+            "find_access_problems",
+            "fix_access",
+            "suggest_vm_name",
+            "suggest_volume_name",
+        },
+    }
+    # test_bluevm_gtkguard.py reads the registry with ast, from the literal:
+    # nothing changes it after that
+    from tests import test_bluevm_gtkguard
+
+    assert test_bluevm_gtkguard._worker_functions() == gtkstub.WORKER_FUNCTIONS
+    # Each function of a module that exists is in it; a module of a later
+    # slice joins when it exists
+    assert gtkstub.MISSING_WORKERS == []
+    names = sorted("%s.%s" % (module.__name__, name) for module, name in gtkstub.REAL_WORKERS)
+    assert "virtinst.bluevm.hostcheck.run_host_checks" in names
+    for module, name in gtkstub.REAL_WORKERS:
+        assert name in gtkstub.WORKER_FUNCTIONS[module.__name__]
+
+    ui = _FakeGObjectUI(None, None)
+    ran = []
+    ui._start_thread(target=ran.append, args=["x"])
+    with pytest.raises(AssertionError, match="install_recorders"):
+        _run_thread(ui)
+    assert ran == []
+    with pytest.raises(AssertionError, match="install_recorders"):
+        gtkstub.run_job([])
+    recorders = gtkstub.install_recorders(
+        monkeypatch, {"hostcheck.run_host_checks": lambda conn, hostfs=None: ["result", conn]}
+    )
+    assert sorted(recorders) == sorted(
+        "%s.%s" % (module.__name__.rsplit(".", 1)[-1], name)
+        for module, name in gtkstub.REAL_WORKERS
+    )
+    _run_thread(ui)
+    assert ran == ["x"]
+    assert hostcheck.run_host_checks is recorders["hostcheck.run_host_checks"]
+    assert hostcheck.run_host_checks("backend") == ["result", "backend"]
+    # The arguments as the real signature binds them, with the defaults
+    assert recorders["hostcheck.run_host_checks"].calls == [{"conn": "backend", "hostfs": None}]
+    with pytest.raises(TypeError):
+        hostcheck.run_host_checks()  # pylint: disable=no-value-for-parameter
+    with pytest.raises(TypeError):
+        hostcheck.run_host_checks("backend", bogus=1)  # pylint: disable=unexpected-keyword-arg
+    assert len(recorders["hostcheck.run_host_checks"].calls) == 1
+    with pytest.raises(AssertionError, match="No registry functions"):
+        gtkstub.install_recorders(monkeypatch, {"bogus.function": print})
+
+    # A recorder without a result fails the test, whatever the code under
+    # test catches
+    def sample(conn, name=None):
+        return conn, name
+
+    recorder = gtkstub.Recorder(sample)
+    with pytest.raises(pytest.fail.Exception, match="sample"):
+        recorder("c")
+    assert recorder.calls == [{"conn": "c", "name": None}]
+    with pytest.raises(TypeError):
+        recorder()
+
+
+def test_bluevm_ui_stand_in_worker_guard(monkeypatch):
+    """
+    The worker guard fails while any single registry function is the real
+    one, not only while all are: each one on its own fails run_thread()
+    and run_job() until its recorder is back
+    """
+    ui = _FakeGObjectUI(None, None)
+    ran = []
+    recorders = gtkstub.install_recorders(monkeypatch)
+    gtkstub.check_workers()
+    modules = {module.__name__ for module, _name in gtkstub.REAL_WORKERS}
+    assert {"virtinst.bluevm.hostcheck", "virtinst.bluevm.provisioning"} <= modules
+    for (module, name), real in gtkstub.REAL_WORKERS.items():
+        key = "%s.%s" % (module.__name__.rsplit(".", 1)[-1], name)
+        message = re.escape("call the real %s.%s: install_recorders()" % (module.__name__, name))
+        monkeypatch.setattr(module, name, real)
+        ui._start_thread(target=ran.append, args=[key])
+        with pytest.raises(AssertionError, match=message):
+            _run_thread(ui)
+        with pytest.raises(AssertionError, match=message):
+            gtkstub.run_job([])
+        assert ran == []
+        monkeypatch.setattr(module, name, recorders[key])
+        _run_thread(ui)
+        assert ran == [key]
+        del ran[:]
+
+
+def test_bluevm_ui_stand_in_worker_registry(monkeypatch, tmp_path):
+    """
+    The registry leaves out a module that does not exist yet (a later
+    slice) and lists the names that a module lacks, but reports a module
+    that fails on an import of its own instead of leaving it out
+    """
+    package = tmp_path / "bluevm_w3_registry"
+    package.mkdir()
+    (package / "__init__.py").write_text("", encoding="utf-8")
+    (package / "ready.py").write_text("def work(conn):\n    return conn\n\n\nVALUE = 1\n", "utf-8")
+    (package / "broken.py").write_text("import bluevm_w3_registry_dependency\n", "utf-8")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    try:
+        monkeypatch.setattr(
+            gtkstub,
+            "WORKER_FUNCTIONS",
+            {
+                "bluevm_w3_registry.ready": ("work", "VALUE", "absent"),
+                "bluevm_w3_registry.later": ("work",),
+            },
+        )
+        workers, missing = gtkstub._real_workers()
+        ready = sys.modules["bluevm_w3_registry.ready"]
+        assert workers == {(ready, "work"): ready.work}
+        assert missing == ["bluevm_w3_registry.ready.VALUE", "bluevm_w3_registry.ready.absent"]
+        assert "bluevm_w3_registry.later" not in sys.modules
+        monkeypatch.setattr(gtkstub, "WORKER_FUNCTIONS", {"bluevm_w3_registry.broken": ("work",)})
+        with pytest.raises(ModuleNotFoundError) as caught:
+            gtkstub._real_workers()
+        assert caught.value.name == "bluevm_w3_registry_dependency"
+    finally:
+        for name in list(sys.modules):
+            if name == "bluevm_w3_registry" or name.startswith("bluevm_w3_registry."):
+                del sys.modules[name]
+
+
+def test_bluevm_ui_stand_in_worker_by_name(monkeypatch):
+    """
+    A GTK module that got a registry function by name keeps the real one,
+    which no recorder replaces: the worker guard fails for it, wherever the
+    module keeps it (FASE3-WIZARD 5.2 rule 2). The GTK modules of blueVM
+    call them as module attributes.
+    """
+    ui = _FakeGObjectUI(None, None)
+    ui._start_thread(target=list)
+    gtkstub.install_recorders(monkeypatch)
+    loaded = [name for name in sys.modules if name.startswith(gtkstub.GTK_PACKAGE + ".")]
+    assert {"virtManager.bluevm.hostcheck", "virtManager.bluevm.menu"} <= set(loaded)
+    assert "virtManager.bluevm.window" in loaded
+    assert gtkstub.kept_workers() == []
+    gtkstub.check_workers()
+    real = gtkstub.REAL_WORKERS[(hostcheck, "run_host_checks")]
+    worker = "virtinst.bluevm.hostcheck.run_host_checks"
+    module = types.ModuleType("virtManager.bluevm.zz_by_name")
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+
+    def default(run=real):
+        return run
+
+    def kwdefault(*, run=real):
+        return run
+
+    class Page:
+        worker_method = staticmethod(real)
+
+        def handler(self, run=real):
+            return self, run
+
+        @staticmethod
+        def build(run=real):
+            return run
+
+    class Holder:
+        build = classmethod(real)
+        value = property(real)
+
+    class Outer:
+        class Inner:
+            run = staticmethod(real)
+
+    @functools.wraps(real)
+    def wrapped(*args, **kwargs):
+        return real(*args, **kwargs)
+
+    for cls in (Page, Holder, Outer, Outer.Inner):
+        cls.__module__ = module.__name__
+    for attr, value, where in (
+        ("run_host_checks", real, "zz_by_name.run_host_checks"),
+        ("run", real, "zz_by_name.run"),
+        ("RUN", functools.partial(real, None), "zz_by_name.RUN"),
+        ("ACTIONS", {"run": real}, "zz_by_name.ACTIONS"),
+        ("STEPS", [print, real], "zz_by_name.STEPS"),
+        ("default", default, "zz_by_name.default() (a default argument)"),
+        ("kwdefault", kwdefault, "zz_by_name.kwdefault() (a default argument)"),
+        ("Page", Page, "zz_by_name.Page.handler() (a default argument)"),
+        ("PAIR", (print, real), "zz_by_name.PAIR"),
+        ("KINDS", frozenset([real]), "zz_by_name.KINDS"),
+        ("NAMES", {real: "Run"}, "zz_by_name.NAMES"),
+        ("BOUND", types.MethodType(real, object()), "zz_by_name.BOUND"),
+        ("Holder", Holder, "zz_by_name.Holder.build"),
+        ("Outer", Outer, "zz_by_name.Outer.Inner.run"),
+        ("WRAPPED", wrapped, "zz_by_name.WRAPPED"),
+    ):
+        monkeypatch.setattr(module, attr, value, raising=False)
+        expected = ["virtManager.bluevm.%s keeps the real %s" % (where, worker)]
+        if attr == "Page":
+            expected += [
+                "virtManager.bluevm.zz_by_name.Page.worker_method keeps the real %s" % worker,
+                "virtManager.bluevm.zz_by_name.Page.build() (a default argument) keeps the real "
+                "%s" % worker,
+            ]
+        if attr == "Holder":
+            expected += ["virtManager.bluevm.zz_by_name.Holder.value keeps the real %s" % worker]
+        assert sorted(gtkstub.kept_workers()) == sorted(expected), attr
+        with pytest.raises(AssertionError, match=re.escape("5.2 rule 2")):
+            _run_thread(ui)
+        with pytest.raises(AssertionError, match=re.escape(expected[0])):
+            gtkstub.run_job([])
+        monkeypatch.delattr(module, attr)
+    assert gtkstub.kept_workers() == []
+    # The package module itself
+    package = sys.modules[gtkstub.GTK_PACKAGE]
+    monkeypatch.setattr(package, "RUN", real, raising=False)
+    assert gtkstub.kept_workers() == ["virtManager.bluevm.RUN keeps the real %s" % worker]
+    with pytest.raises(AssertionError, match=re.escape("5.2 rule 2")):
+        _run_thread(ui)
+    monkeypatch.delattr(package, "RUN")
+    assert gtkstub.kept_workers() == []
+    # A registry function that a decorator of functools.wraps() wrapped is
+    # found as it is
+    with monkeypatch.context() as patch:
+        patch.setitem(gtkstub.REAL_WORKERS, (hostcheck, "decorated"), wrapped)
+        patch.setattr(module, "KEPT", wrapped, raising=False)
+        assert gtkstub.kept_workers() == [
+            "virtManager.bluevm.zz_by_name.KEPT keeps the real "
+            "virtinst.bluevm.hostcheck.decorated"
+        ]
+    assert gtkstub.kept_workers() == []
+    # The recorder itself, a module outside the package and a class of
+    # another module are no by-name copies
+    monkeypatch.setattr(module, "run", hostcheck.run_host_checks, raising=False)
+    other = types.ModuleType("virtManager.bluevmx")
+    other.run = real
+    monkeypatch.setitem(sys.modules, other.__name__, other)
+    imported = type("Imported", (), {"run": staticmethod(real), "__module__": "virtinst.bluevm.x"})
+    monkeypatch.setattr(module, "Imported", imported, raising=False)
+    assert gtkstub.kept_workers() == []
+    _run_thread(ui)
+
+
+###########################
+# Host Check page: texts  #
+###########################
+
+
+def test_bluevm_ui_shared_texts():
+    # The status line and the status names come from the GTK-free
+    # virtinst.bluevm.hostcheck, where tests/test_bluevm_hostcheck.py tests
+    # them (HC-UI-1): the page must not keep copies of its own
+    assert uihostcheck.summarize is hostcheck.summarize
+    assert uihostcheck.status_text is hostcheck.status_text
+
+
+def test_bluevm_ui_status_icons():
+    def theme_with(*names):
+        return lambda name: name in names
+
+    choose = uihostcheck.choose_icon_name
+    assert choose(OK, theme_with("emblem-default", "object-select-symbolic")) == "emblem-default"
+    # Adwaita 45 and later has no emblem-default
+    assert choose(OK, theme_with("object-select-symbolic")) == "object-select-symbolic"
+    assert choose(WARNING, theme_with("dialog-warning")) == "dialog-warning"
+    assert choose(ERROR, theme_with("dialog-error-symbolic")) == "dialog-error-symbolic"
+    # No icon of the status in the theme: the preferred name
+    assert choose(INFO, theme_with()) == "dialog-information"
+    # Unknown statuses get the information icons
+    assert choose("bogus", theme_with("dialog-information")) == "dialog-information"
+
+
+def test_bluevm_ui_row_texts():
+    detail = "d < e & 'f' \"g\"\nsecond line"
+    result = _result(WARNING, title="A & B <c>", detail=detail, advice="h > i & <j>")
+    markup = uihostcheck.result_markup(result)
+    assert markup == (
+        "d &lt; e &amp; &apos;f&apos; &quot;g&quot;\nsecond line\n"
+        "<i>How to fix: h &gt; i &amp; &lt;j&gt;</i>"
+    )
+    # Valid Pango markup that shows the text as it is. The text is the
+    # second to last item: some PyGObject versions also return the boolean.
+    shown = Pango.parse_markup(markup, -1, "\0")[-2]
+    assert shown == detail + "\nHow to fix: h > i & <j>"
+
+    # Screen readers get the status and title as the row name, and the
+    # detail and advice as its description (HC-UI-6)
+    assert uihostcheck.accessible_name(result) == "Warning: A & B <c>"
+    assert uihostcheck.accessible_description(result) == shown
+
+    plain = _result(OK, detail="KVM works.")
+    assert uihostcheck.result_markup(plain) == "KVM works."
+    assert uihostcheck.accessible_description(plain) == "KVM works."
+    empty = _result(INFO, detail=None)
+    assert uihostcheck.result_markup(empty) == ""
+    assert uihostcheck.accessible_description(empty) == ""
+
+
+def test_bluevm_ui_inactive_text():
+    assert uihostcheck.inactive_text(False) == _NOT_ACTIVE
+    # The connection is being opened: no need to connect it (HC-UI-5)
+    assert uihostcheck.inactive_text(True) == _CONNECTING
+
+
+##########################
+# Host Check page: rows  #
+##########################
+
+
+def test_bluevm_ui_result_row(monkeypatch):
+    """The real _build_row() on stand-in widgets"""
+    monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk(icons=("dialog-warning-symbolic",)))
+    result = CheckResult("vfio", WARNING, "A & B", "vfio-pci is not loaded.", "Load it.")
+    row = uihostcheck._build_row(result)
+
+    # Screen readers announce the status and title of a focused row and read
+    # the detail and advice as its description (HC-UI-6)
+    assert _rec(row).cls is Gtk.ListBoxRow
+    accessible = _rec(row).accessible
+    assert _last(accessible, "set_name") == (uihostcheck.accessible_name(result),)
+    description = uihostcheck.accessible_description(result)
+    assert description == "vfio-pci is not loaded.\nHow to fix: Load it."
+    assert _last(accessible, "set_description") == (description,)
+    assert _last(row, "set_name") == ("vfio",)
+    # Shown with everything in it: the list shows its rows, but not what
+    # is in them. Neither activatable nor selectable: the list has no
+    # selection.
+    assert _visible(row)
+    assert _hidden(row) == []
+    assert _last(row, "set_activatable") == (False,)
+    assert _last(row, "set_selectable") == (False,)
+
+    (box,) = _children(row)
+    icon, textbox = _children(box)
+    title, text = _children(textbox)
+    # The status icon that the icon theme has, named for screen readers
+    assert _rec(icon).args == ("dialog-warning-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+    assert _last(_rec(icon).accessible, "set_name") == ("Warning",)
+    # The status name is the tooltip of the icon as well
+    assert _last(icon, "set_tooltip_text") == ("Warning",)
+    assert _last(title, "set_markup") == ("<b>A &amp; B</b>",)
+    # The detail and advice can be selected, to copy a command
+    assert _last(text, "set_markup") == (uihostcheck.result_markup(result),)
+    assert _last(text, "set_selectable") == (True,)
+    # The title and the text start at the left and wrap long lines, between
+    # words or inside a long word such as a path
+    for label in (title, text):
+        assert _last(label, "set_xalign") == (0,)
+        assert _last(label, "set_line_wrap") == (True,)
+        assert _last(label, "set_line_wrap_mode") == (Pango.WrapMode.WORD_CHAR,)
+
+
+def test_bluevm_ui_list_header(monkeypatch):
+    """The real header function of the result list: a line between two rows"""
+    monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk())
+    first = _FakeObject(Gtk.ListBoxRow)
+    second = _FakeObject(Gtk.ListBoxRow)
+    uihostcheck._list_header_cb(first, None)
+    assert _last(first, "set_header") == (None,)
+
+    uihostcheck._list_header_cb(second, first)
+    (separator,) = _last(second, "set_header")
+    assert _rec(separator).cls is Gtk.Separator
+    # show_all() of the list does not show the headers of its rows
+    assert _visible(separator)
+    # GTK calls the function again when rows change: the row keeps its line
+    uihostcheck._list_header_cb(second, first)
+    assert _count(second, "set_header") == 1
+
+
+#################################################
+# Host Check page: connection state and results #
+#################################################
+
+
+def test_bluevm_ui_conn_states(monkeypatch):
+    """The real state handling of the page and the real helpers it calls"""
+    inactive = (False, "dialog-information", _NOT_ACTIVE, False)
+    connecting = (False, "dialog-information", _CONNECTING, False)
+    checking = (True, None, _CHECKING, False)
+    page = _new_page(monkeypatch, _FakeConn("active"))
+    page._show_results([_result(WARNING)])
+
+    # Disconnected: the status line says so and the results go
+    assert _change_state(page, "disconnected") == inactive
+    assert _rows(page) == []
+    # Connecting again: the text changes too (HC-UI-5)
+    assert _change_state(page, "connecting") == connecting
+    # state-changed without a new state (a new connection name, for example)
+    assert _change_state(page, "connecting") == connecting
+    # Active again: the checks of the shown window run
+    assert _change_state(page, "active") == checking
+    assert len(page._threads) == 1
+    # state-changed while active: no second run
+    assert _change_state(page, "active") == checking
+    assert len(page._threads) == 1
+    assert not page._run_pending
+    # A failed connection attempt
+    assert _change_state(page, "connecting") == connecting
+    assert _change_state(page, "disconnected") == inactive
+
+    # The checks of a hidden window run when it is shown, not before
+    hidden = _new_page(monkeypatch, _FakeConn("connecting"), visible=False)
+    before = _status(hidden)
+    assert _change_state(hidden, "active") == before
+    assert not hidden._threads
+    assert _change_state(hidden, "disconnected") == inactive
+
+
+def test_bluevm_ui_page_init(monkeypatch):
+    """The real vmmBlueVMHostCheck.__init__() on a stand-in builder"""
+    # Opened while the connection is not active: the status line says so,
+    # and whether it is being connected (HC-UI-5)
+    disconnected = _new_page(monkeypatch, _FakeConn("disconnected"))
+    assert _status(disconnected) == (False, "dialog-information", _NOT_ACTIVE, False)
+    connecting = _new_page(monkeypatch, _FakeConn("connecting"))
+    assert _status(connecting) == (False, "dialog-information", _CONNECTING, False)
+
+    # Active: nothing to show yet, the window runs the checks when it is
+    # shown
+    conn = _FakeConn("active")
+    page = _new_page(monkeypatch, conn)
+    assert _status(page) == (False, None, None, True)
+    # The .ui file shows everything but the spinner and the status icon
+    assert _hidden(page.top_box) == [
+        page.widget("hostcheck-spinner"),
+        page.widget("hostcheck-status-icon"),
+    ]
+    assert not page._threads
+    assert page.top_box is page.widget("hostcheck-top-box")
+    resultlist = page.widget("hostcheck-list")
+    assert _last(resultlist, "set_header_func") == (uihostcheck._list_header_cb, None)
+    # The page follows the state of the connection
+    assert _rec(conn).signals == {"state-changed": [page._conn_state_changed_cb]}
+    # Run Again fetches the host capabilities again: the host may have
+    # changed since the connection was opened
+    _emit(page.widget("hostcheck-run"), "clicked")
+    assert _rec(conn).caps_invalidated == 1
+    assert len(page._threads) == 1
+
+
+def test_bluevm_ui_show_results(monkeypatch):
+    """The real _show_results() and _build_row() on stand-in widgets"""
+    page = _new_page(monkeypatch, _FakeConn("active"))
+    page._show_results([CheckResult("kvm", ERROR, "KVM", "No KVM.")])
+    old_rows = _children(page.widget("hostcheck-list"))
+    results = [
+        CheckResult("kvm", OK, "KVM", "KVM works."),
+        CheckResult("nested", INFO, "Nested", "Not checked."),
+    ]
+    page._show_results(results)
+
+    assert page._results is results
+    # The rows of the results replace the old ones
+    assert _rows(page) == ["OK: KVM", "Information: Nested"]
+    assert [_rec(row).parent for row in old_rows] == [None]
+    # The status line is the one of summarize(): a check that was not run
+    # is no pass (HC-UI-1)
+    status, text = hostcheck.summarize(results)
+    assert status == INFO
+    assert _status(page) == (False, "dialog-information", text, True)
+
+
+def test_bluevm_ui_page_run(monkeypatch):
+    """
+    Host Check runs on the real methods of the page: run_checks(), the
+    worker, _checks_done_cb() and the helpers that show the results and the
+    status line (HC-UI-1, HC-UI-8). run_host_checks() is a stand-in, and the
+    worker thread and the idle callback run when the test says so. GLib
+    calls an idle callback again while it returns a true value: after each
+    run of _checks_done_cb() no callback may be left.
+    """
+    conn = _FakeConn("active")
+    page = _new_page(monkeypatch, conn)
+    results = [
+        CheckResult("kvm", OK, "KVM", "KVM works."),
+        CheckResult("iommu", WARNING, "IOMMU", "The IOMMU is off.", "Turn it on."),
+    ]
+    backends = []
+    failures = []
+
+    def run_host_checks(backend):
+        backends.append(backend)
+        if failures:
+            raise failures.pop()
+        return results
+
+    monkeypatch.setattr(hostcheck, "run_host_checks", run_host_checks)
+    checking = (True, None, _CHECKING, False)
+    done = (False, "dialog-warning", hostcheck.summarize(results)[1], True)
+
+    page.run_checks()
+    # Busy: no status icon, the spinner turns and Run Again waits
+    assert _status(page) == checking
+    _run_thread(page)
+    assert backends == [_rec(conn).backend]
+    # The results show in the main loop, not in the worker thread
+    assert _status(page) == checking
+    assert _rows(page) == []
+    _run_idle(page)
+    assert not page._idles
+    # Every result, and the status line of summarize() (HC-UI-1)
+    assert _rows(page) == ["OK: KVM", "Warning: IOMMU"]
+    assert _status(page) == done
+    assert page._results is results
+    # The rows show with everything in them, the spinner does not
+    assert _hidden(page.top_box) == [page.widget("hostcheck-spinner")]
+
+    # Run Again: the old results go while the checks run
+    _emit(page.widget("hostcheck-run"), "clicked")
+    assert _status(page) == checking
+    assert _rows(page) == []
+    assert page._results is None
+    # A run asked for while the worker runs starts when the worker returns,
+    # instead of the results of the worker (HC-UI-8)
+    page.run_checks()
+    assert len(page._threads) == 1
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert len(page._threads) == 1
+    assert _status(page) == checking
+    assert _rows(page) == []
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert _status(page) == done
+    assert len(_rows(page)) == 2
+
+    # Disconnected while the worker runs: its results are dropped (HC-UI-8)
+    page.run_checks()
+    inactive = _change_state(page, "disconnected")
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert _status(page) == inactive == (False, "dialog-information", _NOT_ACTIVE, False)
+    assert _rows(page) == []
+
+    # A failed run: the status line says why
+    failures.append(RuntimeError("no libvirt"))
+    _change_state(page, "active")
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert _status(page) == (False, "dialog-error", "The Host Check failed: no libvirt", True)
+    assert _rows(page) == []
+
+    # Disconnected and active again while the worker runs: the new
+    # connection asks for a run, which starts when the worker returns, and
+    # the results of the worker are dropped. The page must not stay busy
+    # without a worker (HC-UI-8).
+    page.run_checks()
+    _change_state(page, "disconnected")
+    assert _change_state(page, "active") == checking
+    assert len(page._threads) == 1
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert len(page._threads) == 1
+    assert _status(page) == checking
+    assert _rows(page) == []
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert _status(page) == done
+    assert len(_rows(page)) == 2
+
+    # A run asked for while the worker runs goes with a disconnect. Active
+    # again while the window is hidden: the returning worker starts no run,
+    # the window runs the checks when it is shown (HC-UI-8)
+    page.run_checks()
+    page.run_checks()
+    assert _change_state(page, "disconnected") == inactive
+    page.topwin.hide()
+    assert _change_state(page, "active") == inactive
+    _run_thread(page)
+    _run_idle(page)
+    assert not page._idles
+    assert not page._threads
+    assert _status(page) == inactive
+    assert _rows(page) == []
+    page.topwin.show()
+
+    # Cleaned up (the real cleanup()) while the worker runs: nothing is
+    # shown any more
+    page.run_checks()
+    _run_thread(page)
+    status = page.widget("hostcheck-status")
+    page.cleanup()
+    calls = len(_rec(status).calls)
+    _run_idle(page)
+    assert not page._idles
+    assert len(_rec(status).calls) == calls
+    assert not page._threads
+    assert not _rec(conn).signals["state-changed"]
+
+
+def test_bluevm_ui_run_inactive(monkeypatch):
+    """
+    run_checks() while the connection is not active, as when the blueVM
+    window of a disconnected connection is shown: the status line says so
+    and no worker starts (HC-UI-5)
+    """
+    for state, text in (("disconnected", _NOT_ACTIVE), ("connecting", _CONNECTING)):
+        inactive = (False, "dialog-information", text, False)
+        win = _new_window(monkeypatch, _FakeConn(state))
+        page = win._hostcheck
+        win.show()
+        assert _status(page) == inactive
+        assert not page._threads
+        # A later run, Run Again for example, starts nothing either
+        page.run_checks()
+        assert _status(page) == inactive
+        assert not page._threads
+        assert _rows(page) == []
+
+
+###################
+# The blueVM menu #
+###################
+
+
+def test_bluevm_ui_menu(monkeypatch):
+    """The real setup_menu() on the menubar of the real ui/manager.ui"""
+    monkeypatch.setattr(uimenu, "Gtk", _FakeGtk())
+    manager = _FakeGObjectUI("manager.ui", "vmm-manager")
+    menubar = manager.widget("menubar1")
+    menus = _children(menubar)
+    assert [_rec(menu).ui_properties["label"] for menu in menus] == [
+        "_File",
+        "_Edit",
+        "_View",
+        "_Help",
+    ]
+
+    uimenu.setup_menu(manager)
+    (item,) = [menu for menu in _children(menubar) if menu not in menus]
+    # The blueVM menu goes before Help, which stays the last menu
+    assert _children(menubar) == menus[:-1] + [item, menus[-1]]
+    assert _rec(item).args == ("_blueVM",)
+    # Shown, and so is the Host Check item of its submenu: show_all() of a
+    # menu item shows its submenu, show() would not
+    assert _hidden(menubar) == []
+    (submenu,) = _last(item, "set_submenu")
+    (host_check,) = _children(submenu)
+    assert _visible(host_check)
+    assert _rec(host_check).args == ("_Host Check...",)
+    # The Host Check item gets the manager window
+    assert _rec(host_check).signals == {"activate": [(uimenu._host_check_cb, (manager,))]}
+
+
+def test_bluevm_ui_menu_host_check(monkeypatch):
+    """The real _host_check_cb() of the Host Check item, with the real show_instance()"""
+    env = _fake_ui(monkeypatch)
+
+    # No connection at all: nothing to select, add one first (HC-UI-3)
+    manager = _FakeManager(None)
+    uimenu._host_check_cb(None, manager)
+    assert _rec(manager.err).calls == [
+        (
+            "val_err",
+            "No connection is selected.",
+            "Add a connection with File > Add Connection, then try again.",
+            "Host Check",
+        )
+    ]
+
+    # Connections, but none selected
+    _rec(env.connmanager).conns = {"test:///x": None}
+    manager = _FakeManager(None)
+    uimenu._host_check_cb(None, manager)
+    assert _rec(manager.err).calls == [
+        (
+            "val_err",
+            "No connection is selected.",
+            "Select a connection in the main window, then try again.",
+            "Host Check",
+        )
+    ]
+    assert not _FakeWindow._instances
+
+    # The window of the selected connection opens
+    conn = _FakeConn("active")
+    manager = _FakeManager(conn)
+    uimenu._host_check_cb(None, manager)
+    assert not _rec(manager.err).calls
+    (win,) = _FakeWindow._instances.values()
+    assert win.conn is conn
+    assert win.is_visible()
+
+
+#####################
+# The blueVM window #
+#####################
+
+
+def test_bluevm_ui_window_init(monkeypatch):
+    """The real vmmBlueVM.__init__() on a stand-in builder"""
+    env = _fake_ui(monkeypatch)
+    conn = _FakeConn("active")
+    win = _FakeWindow(conn)
+    assert _rec(win.builder).filename == "bluevm-window.ui"
+    # The window of the .ui file, hidden until show()
+    assert win.topwin is win.widget("vmm-bluevm")
+    assert not win.is_visible()
+    # The Host Check page of the connection, in the notebook of the window
+    page = win._hostcheck
+    assert page.conn is conn
+    assert page.topwin is win.topwin
+    assert _children(win.widget("hostcheck-align")) == [page.top_box]
+    # The title names the connection and follows its state
+    assert _last(win.topwin, "set_title") == ("QEMU/KVM - blueVM",)
+    assert _rec(conn).signals == {
+        "state-changed": [page._conn_state_changed_cb, win._conn_state_changed_cb]
+    }
+    _rec(conn).pretty_desc = "QEMU/KVM: example.org"
+    conn.emit("state-changed")
+    assert _last(win.topwin, "set_title") == ("QEMU/KVM: example.org - blueVM",)
+    # The window goes away with its connection, through the real
+    # _cleanup_on_conn_removed(), and only with its own
+    env.connmanager.emit("conn-removed", "test:///other")
+    assert win.conn is conn
+    env.connmanager.emit("conn-removed", conn.get_uri())
+    assert win.conn is None
+    assert _rec(conn).signals == {"state-changed": []}
+
+
+def test_bluevm_ui_window_show(monkeypatch):
+    """The real show() and close() of the window"""
+    env = _fake_ui(monkeypatch)
+    win = _FakeWindow(_FakeConn("active"))
+    page = win._hostcheck
+
+    win.show()
+    assert win.is_visible()
+    # The .ui files show everything but the status icon while the checks
+    # run: the window, its menu and the items of the File menu, its
+    # notebook, the page and its buttons
+    assert _hidden(win.topwin) == [page.widget("hostcheck-status-icon")]
+    # A shown blueVM window keeps virt-manager running when the manager
+    # window closes, and it checks the host
+    assert _rec(env.engine).windows == 2
+    assert len(page._threads) == 1
+    assert _status(page)[2] == _CHECKING
+    # Shown again while it is shown: only brought to the front
+    win.show()
+    assert _count(win.topwin, "present") == 2
+    assert _rec(env.engine).windows == 2
+    assert len(page._threads) == 1
+    assert not page._run_pending
+
+    win.close()
+    assert _rec(env.engine).windows == 1
+
+
+def test_bluevm_ui_window_close(monkeypatch):
+    env = _fake_ui(monkeypatch)
+    win = _FakeWindow(_FakeConn("active"))
+    win.show()
+    hidden = _count(win.topwin, "hide")
+
+    # The delete-event handler: a true value means "handled", so GTK
+    # hides the window instead of destroying it
+    assert win.close(win.topwin, None) == 1
+    assert not win.is_visible()
+    assert _count(win.topwin, "hide") == hidden + 1
+    assert _rec(env.engine).windows == 1
+
+    # A second close request for the hidden window: still handled, the
+    # window counter drops only once (HC-UI-2)
+    assert win.close(win.topwin, None) == 1
+    assert win.close() == 1
+    assert _count(win.topwin, "hide") == hidden + 1
+    assert _rec(env.engine).windows == 1
+
+
+def test_bluevm_ui_window_instances(monkeypatch, caplog):
+    """
+    The real show_instance() and cleanup() of the window: one window per
+    connection, shown by every call, and cleaned up with its Host Check
+    page when its connection goes away
+    """
+    env = _fake_ui(monkeypatch)
+    conn = _FakeConn("active")
+    other = _FakeConn("active", uri="test:///bluevm-other")
+    manager = _FakeManager(conn)
+
+    _FakeWindow.show_instance(manager, conn)
+    (win,) = _FakeWindow._instances.values()
+    assert _FakeWindow._instances == {"test:///bluevm": win}
+    assert win.conn is conn
+    assert win.is_visible()
+    assert _rec(env.engine).windows == 2
+    # The window of the connection again: the same one, brought to the front
+    _FakeWindow.show_instance(manager, conn)
+    assert _FakeWindow._instances == {"test:///bluevm": win}
+    assert _count(win.topwin, "present") == 2
+    assert _rec(env.engine).windows == 2
+    # Another connection gets a window of its own
+    _FakeWindow.show_instance(manager, other)
+    (other_win,) = [window for window in _FakeWindow._instances.values() if window is not win]
+    assert _FakeWindow._instances == {"test:///bluevm": win, "test:///bluevm-other": other_win}
+    assert other_win.conn is other
+    assert _rec(env.engine).windows == 3
+    assert not _rec(manager.err).calls
+
+    # The connection goes away: its window closes, and the window and its
+    # page let go of the connection and of their widgets
+    page = win._hostcheck
+    topwin = win.topwin
+    env.connmanager.emit("conn-removed", "test:///bluevm")
+    assert _FakeWindow._instances == {"test:///bluevm-other": other_win}
+    assert win.conn is None
+    assert win._hostcheck is None
+    assert page.conn is None
+    assert page.top_box is None
+    assert _rec(conn).signals == {"state-changed": []}
+    assert not _visible(topwin)
+    assert _count(topwin, "destroy") == 1
+    assert _rec(env.engine).windows == 2
+    # The window of the other connection stays
+    assert other_win.conn is other
+    assert other_win.is_visible()
+    assert len(_rec(env.connmanager).handlers) == 1
+    # cleanup() logs an error instead of raising it
+    assert not [record for record in caplog.records if record.levelno >= logging.ERROR]
+
+
+def test_bluevm_ui_window_menu_handlers(monkeypatch):
+    """
+    The handlers that the real vmmBlueVM.__init__() connects to the menu
+    items, the Close button and the window of the .ui file, emitted like
+    GTK emits them
+    """
+    # virtManager.manager cannot be imported without a display (graphwidgets
+    # builds a Gtk.StyleContext on import): put a stand-in in its place
+    parents = []
+    shown = []
+
+    class _Manager:
+        @classmethod
+        def get_instance(cls, parentobj):
+            parents.append(parentobj)
+            return cls()
+
+        def show(self):
+            shown.append(self)
+
+    fake_module = types.ModuleType("virtManager.manager")
+    fake_module.vmmManager = _Manager
+    monkeypatch.setitem(sys.modules, "virtManager.manager", fake_module)
+    win = _new_window(monkeypatch, _FakeConn("active"))
+
+    def run(widget_id, signal, *args):
+        """
+        Emit ``signal`` of a widget while the window is shown: the result of
+        the handler and what it did
+        """
+        engine = _FakeEngine(windows=2)
+        monkeypatch.setattr(uiwindow.vmmEngine, "_instance", engine)
+        win.topwin.show()
+        hidden = _count(win.topwin, "hide")
+        shown.clear()
+        ret = _emit(win.widget(widget_id), signal, *args)
+        done = []
+        if _count(win.topwin, "hide") > hidden:
+            done.append("close")
+        if shown:
+            done.append("view manager")
+        if _rec(engine).exited:
+            done.append("quit")
+        return ret, done
+
+    # File > View Manager brings the manager back (HC-UI-4); errors go to
+    # the blueVM window
+    assert run("bluevm-menu-view-manager", "activate") == (None, ["view manager"])
+    assert parents == [win]
+    # File > Quit quits virt-manager, it does not only close this window
+    # (HC-UI-4)
+    assert run("bluevm-menu-quit", "activate") == (None, ["quit"])
+    # File > Close, the Close button and Escape close the window
+    assert run("bluevm-menu-close", "activate")[1] == ["close"]
+    assert run("bluevm-close", "clicked")[1] == ["close"]
+    escape = types.SimpleNamespace(keyval=Gdk.KEY_Escape)
+    assert run("vmm-bluevm", "key-press-event", escape)[1] == ["close"]
+    # The delete-event handler says "handled", so GTK hides the window
+    # instead of destroying it (HC-UI-2)
+    assert run("vmm-bluevm", "delete-event", None) == (1, ["close"])
+
+
+###################
+# The .ui files   #
+###################
+
+
+def _ui_objects(filename, cls):
+    root = ET.parse(os.path.join(_UIDIR, filename)).getroot()
+    return [obj for obj in root.iter("object") if obj.get("class") == cls]
+
+
+def _ui_handlers(filename):
+    """The handler names of the signals in a .ui file"""
+    root = ET.parse(os.path.join(_UIDIR, filename)).getroot()
+    return {signal.get("handler") for signal in root.iter("signal")}
+
+
+def test_bluevm_ui_window_menu():
+    """
+    The File menu of the blueVM window, like the one of Connection Details.
+    A menu item without visible=True stays hidden in GTK 3, and so does its
+    accelerator: File > Quit and Ctrl+Q would not work.
+    """
+    items = []
+    for obj in _ui_objects("bluevm-window.ui", "GtkMenuItem"):
+        label = obj.find("./property[@name='label']")
+        assert label.get("translatable") == "yes"
+        signal = obj.find("./signal[@name='activate']")
+        accel = obj.find("./accelerator")
+        shown = obj.find("./property[@name='visible']")
+        items.append(
+            (
+                label.text,
+                signal.get("handler") if signal is not None else None,
+                (accel.get("key"), accel.get("modifiers")) if accel is not None else None,
+                gtkstub.ui_boolean(shown.text) if shown is not None else False,
+            )
+        )
+    assert items == [
+        ("_File", None, None, True),
+        ("_View Manager", "on_bluevm_menu_view_manager_activate", None, True),
+        ("_Close", "on_bluevm_menu_close_activate", ("w", "GDK_CONTROL_MASK"), True),
+        ("_Quit", "on_bluevm_menu_quit_activate", ("q", "GDK_CONTROL_MASK"), True),
+    ]
+
+
+def test_bluevm_ui_signal_handlers(monkeypatch):
+    """
+    The real __init__() of the window and of the page connects every handler
+    that its .ui file names, and no other
+    """
+    win = _new_window(monkeypatch, _FakeConn("active"))
+    for builder in (win.builder, win._hostcheck.builder):
+        record = _rec(builder)
+        handlers = _ui_handlers(record.filename)
+        assert handlers
+        assert set(record.handlers) == handlers, record.filename
+        assert all(callable(handler) for handler in record.handlers.values())
+
+
+def test_bluevm_ui_files_registered():
+    """
+    blueVM .ui files are named ui/bluevm-*.ui (ARSITEKTUR rule 1, HC-UI-7),
+    installed by ui/meson.build and translated through po/POTFILES.
+    """
+    names = [os.path.basename(path) for path in glob.glob(os.path.join(_UIDIR, "bluevm*.ui"))]
+    assert "bluevm-window.ui" in names
+    assert "bluevm-hostcheck.ui" in names
+
+    with open(os.path.join(_UIDIR, "meson.build"), encoding="utf-8") as f:
+        meson = f.read()
+    with open(os.path.join(utils.TOPDIR, "po", "POTFILES"), encoding="utf-8") as f:
+        potfiles = f.read().splitlines()
+    for name in names:
+        assert fnmatch.fnmatch(name, "bluevm-*.ui"), name
+        assert "'%s'" % name in meson, name
+        assert "ui/%s" % name in potfiles, name
+
+
+##########################
+# Import without display #
+##########################
+
+# Imports the module sys.argv[1] like the app does, after virtManager.config,
+# in the test environment of tests/__init__.py, then checks that GTK opened
+# no display
+_NO_DISPLAY_IMPORT = """
+import importlib
+import sys
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+import tests
+import virtManager.config
+
+importlib.import_module(sys.argv[1])
+from gi.repository import Gdk
+
+assert Gdk.Display.get_default() is None, "GTK opened a display"
+"""
+
+
+def test_bluevm_ui_no_display_imports():
+    """
+    Each module of virtManager/bluevm imports without a display, in a
+    process of its own (T-01, FASE3-WIZARD 6.6): a module that imports
+    virtManager.vmwindow or virtManager.createvm at module level aborts the
+    process (SIGABRT), which would end a whole pytest run. The test globs
+    the directory, so a new module joins it when it exists.
+    """
+    paths = sorted(glob.glob(os.path.join(utils.TOPDIR, "virtManager", "bluevm", "*.py")))
+    names = []
+    for path in paths:
+        module = os.path.splitext(os.path.basename(path))[0]
+        names.append(
+            "virtManager.bluevm" if module == "__init__" else "virtManager.bluevm." + module
+        )
+    assert "virtManager.bluevm.window" in names
+    assert "virtManager.bluevm" in names
+    env = gtkstub.no_display_environ(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    assert "DISPLAY" not in env
+    assert "WAYLAND_DISPLAY" not in env
+    for name in names:
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", _NO_DISPLAY_IMPORT, name],
+            cwd=utils.TOPDIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert proc.returncode == 0, (name, proc.returncode, proc.stderr[-3000:])
+    # And none in this process
+    assert Gdk.Display.get_default() is None

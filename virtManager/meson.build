@@ -40,3 +40,5 @@ subdir('details')
 subdir('device')
 subdir('lib')
 subdir('object')
+# blueVM: blueVM user interface
+subdir('bluevm')

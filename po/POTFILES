@@ -172,3 +172,18 @@ virtManager/virtmanager.py
 virtManager/vmmenu.py
 virtManager/vmwindow.py
 virtManager/xmleditor.py
+# blueVM: translatable blueVM sources
+ui/bluevm-hostcheck.ui
+ui/bluevm-window.ui
+virtinst/bluevm/cpulist.py
+virtinst/bluevm/detect.py
+virtinst/bluevm/hostcheck.py
+virtinst/bluevm/hostcli.py
+virtinst/bluevm/hostrun.py
+virtinst/bluevm/plan.py
+virtinst/bluevm/profile.py
+virtinst/bluevm/provisioning.py
+virtinst/bluevm/topology.py
+virtManager/bluevm/hostcheck.py
+virtManager/bluevm/menu.py
+virtManager/bluevm/window.py

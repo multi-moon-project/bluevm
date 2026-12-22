@@ -1,0 +1,19 @@
+virtinst_bluevm_sources = files(
+  '__init__.py',
+  'artifacts.py',
+  'cpulist.py',
+  'detect.py',
+  'hostcheck.py',
+  'hostcli.py',
+  'hostfs.py',
+  'hostrun.py',
+  'plan.py',
+  'profile.py',
+  'provisioning.py',
+  'topology.py',
+)
+
+install_data(
+  virtinst_bluevm_sources,
+  install_dir: pkgdir / 'virtinst' / 'bluevm',
+)

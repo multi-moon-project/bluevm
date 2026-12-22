@@ -18,6 +18,7 @@ from .baseclass import vmmGObjectUI
 from .connmanager import vmmConnectionManager
 from .engine import vmmEngine
 from .lib.graphwidgets import CellRendererSparkline
+from .bluevm import menu as bluevm_menu  # blueVM: the blueVM menu
 
 # Number of data points for performance graphs
 GRAPH_LEN = 40
@@ -126,6 +127,7 @@ class vmmManager(vmmGObjectUI):
                 "on_menu_help_about_activate": self.show_about,
             }
         )
+        bluevm_menu.setup_menu(self)  # blueVM: add the blueVM menu before Help
 
         # There seem to be ref counting issues with calling
         # list.get_column, so avoid it

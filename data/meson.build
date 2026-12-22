@@ -23,3 +23,6 @@ foreach script: ['virt-install', 'virt-clone', 'virt-xml']
 endforeach
 
 subdir('icons')
+
+# blueVM: bluevm-host entry point, polkit policy and tmpfiles entry
+subdir('bluevm')

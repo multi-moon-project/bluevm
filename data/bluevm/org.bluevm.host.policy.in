@@ -1,0 +1,107 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD polkit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/software/polkit/policyconfig-1.dtd">
+<!-- blueVM: actions for running bluevm-host through pkexec. English only. -->
+<policyconfig>
+  <vendor>blueVM</vendor>
+  <action id="org.bluevm.host.check">
+    <description>Check the host for blueVM virtual machines</description>
+    <message>Authentication is required to check the host configuration for blueVM virtual machines, including the files that only the administrator can read</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">check</annotate>
+  </action>
+  <action id="org.bluevm.host.history">
+    <description>Show the host changes made by blueVM</description>
+    <message>Authentication is required to show the details of the host changes made by blueVM</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">history</annotate>
+  </action>
+  <action id="org.bluevm.host.setup-iommu">
+    <description>Turn on the IOMMU for virtual machines</description>
+    <message>Authentication is required to change the kernel parameters so the IOMMU is on</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup-iommu</annotate>
+  </action>
+  <action id="org.bluevm.host.setup-vfio">
+    <description>Bind a GPU to vfio-pci for virtual machines</description>
+    <message>Authentication is required to change the boot configuration so a GPU can be passed to a virtual machine</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup-vfio</annotate>
+  </action>
+  <action id="org.bluevm.host.remove-vfio">
+    <description>Give a GPU back to its host driver</description>
+    <message>Authentication is required to change the boot configuration so the GPU goes back to its host driver</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-vfio</annotate>
+  </action>
+  <action id="org.bluevm.host.install-hooks">
+    <description>Install the blueVM libvirt hook</description>
+    <message>Authentication is required to install the libvirt hook of blueVM</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">install-hooks</annotate>
+  </action>
+  <action id="org.bluevm.host.remove-hooks">
+    <description>Remove the blueVM libvirt hook</description>
+    <message>Authentication is required to remove the libvirt hook of blueVM</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">remove-hooks</annotate>
+  </action>
+  <action id="org.bluevm.host.hugepages">
+    <description>Reserve or free huge pages for virtual machines</description>
+    <message>Authentication is required to reserve or free huge pages for virtual machines</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">hugepages</annotate>
+  </action>
+  <action id="org.bluevm.host.rollback">
+    <description>Undo a host change made by blueVM</description>
+    <message>Authentication is required to undo a host change made by blueVM</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">rollback</annotate>
+  </action>
+</policyconfig>

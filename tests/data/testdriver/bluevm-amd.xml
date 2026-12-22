@@ -1,0 +1,197 @@
+<node>
+<!--
+  blueVM test-driver fixture: an AMD desktop host with an AMD iGPU and an
+  NVIDIA GPU, with the IOMMU on. Synthetic data: made-up product ids and
+  generic names.
+
+  IOMMU groups (every member lists the whole group, bridges included):
+    0  00:00.0 root complex (host bridge)
+    1  00:01.0 dummy host bridge (host bridge, no driver), 00:01.1 GPP
+       bridge, 01:00.0 NVIDIA VGA, 01:00.1 NVIDIA audio
+       => ready: a host bridge without a driver and a PCI bridge stay with
+          the host, as the kernel's VFIO group rules allow
+    2  00:08.1 internal GPP bridge
+    3  0a:00.0 AMD iGPU
+
+  libvirt's test driver drops <driver> when it loads this file. It keeps
+  <path>, <parent>, <class>, the pci-bridge header and <iommuGroup>.
+-->
+
+  <cpu>
+    <nodes>1</nodes>
+    <sockets>1</sockets>
+    <cores>8</cores>
+    <threads>2</threads>
+    <active>16</active>
+    <mhz>3600</mhz>
+    <model>x86_64</model>
+  </cpu>
+  <memory>33554432</memory>
+
+  <device>
+    <name>computer</name>
+    <capability type='system'>
+      <hardware>
+        <vendor>Synthetic</vendor>
+        <version>Desktop Board</version>
+        <uuid>00000000-b1e0-4000-8000-000000000002</uuid>
+      </hardware>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:00.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1f00'>Root Complex</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>0</function>
+      <product id='0x1f01'>PCIe Dummy Host Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>1</function>
+      <product id='0x1f02'>PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_08_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>8</slot>
+      <function>1</function>
+      <product id='0x1f03'>Internal PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>nvidia</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2b30'>GeForce RTX Graphics</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x2b31'>High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_0a_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:0a:00.0</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>amdgpu</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>10</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1f10'>Radeon Graphics</product>
+      <vendor id='0x1002'>Advanced Micro Devices, Inc. [AMD/ATI]</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x0a' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+</node>

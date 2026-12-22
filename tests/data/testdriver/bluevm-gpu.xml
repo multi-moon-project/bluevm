@@ -1,0 +1,280 @@
+<node>
+<!--
+  blueVM test-driver fixture: a desktop host with an Intel iGPU and two
+  NVIDIA GPUs, with the IOMMU on. Synthetic data: the product ids are not
+  assigned in pci.ids and the names are generic.
+
+  IOMMU groups (every member lists the whole group, bridges included):
+    0  00:00.0 host bridge
+    1  00:01.0 CPU root port, 01:00.0 NVIDIA VGA, 01:00.1 NVIDIA audio
+       => ready: the root port is a bridge and stays with the host
+    2  00:02.0 Intel iGPU
+    5  00:1c.0 and 00:1c.4 chipset root ports, 04:00.0 NVIDIA VGA,
+       04:00.1 NVIDIA audio, 05:00.0 USB controller
+       => problem: the USB controller 05:00.0 is a foreign device
+
+  libvirt's test driver drops <driver> when it loads this file. It keeps
+  <path>, <parent>, <class>, the pci-bridge header and <iommuGroup>.
+  tests/data/testdriver/bluevm-noiommu.xml is the same machine with the
+  IOMMU off.
+-->
+
+  <cpu>
+    <nodes>1</nodes>
+    <sockets>1</sockets>
+    <cores>8</cores>
+    <threads>2</threads>
+    <active>16</active>
+    <mhz>3600</mhz>
+    <model>x86_64</model>
+  </cpu>
+  <memory>33554432</memory>
+
+  <device>
+    <name>computer</name>
+    <capability type='system'>
+      <hardware>
+        <vendor>Synthetic</vendor>
+        <version>Desktop Board</version>
+        <uuid>00000000-b1e0-4000-8000-000000000001</uuid>
+      </hardware>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:00.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x0b10'>Host Bridge/DRAM Registers</product>
+      <vendor id='0x8086'>Intel Corporation</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>0</function>
+      <product id='0x0b11'>PCI Express x16 Root Port</product>
+      <vendor id='0x8086'>Intel Corporation</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.0</path>
+    <parent>computer</parent>
+    <driver>
+      <name>i915</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>0</function>
+      <product id='0x0b12'>UHD Graphics</product>
+      <vendor id='0x8086'>Intel Corporation</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_1c_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:1c.0</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>28</slot>
+      <function>0</function>
+      <product id='0x0b1c'>PCH PCI Express Root Port #1</product>
+      <vendor id='0x8086'>Intel Corporation</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x4'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_1c_4</name>
+    <path>/sys/devices/pci0000:00/0000:00:1c.4</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>28</slot>
+      <function>4</function>
+      <product id='0x0b1d'>PCH PCI Express Root Port #5</product>
+      <vendor id='0x8086'>Intel Corporation</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x4'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0</path>
+    <parent>pci_0000_00_01_0</parent>
+    <driver>
+      <name>nvidia</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2b10'>GeForce RTX Graphics</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.1</path>
+    <parent>pci_0000_00_01_0</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x2b11'>High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_04_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:1c.0/0000:04:00.0</path>
+    <parent>pci_0000_00_1c_0</parent>
+    <driver>
+      <name>nvidia</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>4</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2b20'>GeForce GTX Graphics</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x4'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_04_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:1c.0/0000:04:00.1</path>
+    <parent>pci_0000_00_1c_0</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>4</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x2b21'>High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x4'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_05_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:1c.4/0000:05:00.0</path>
+    <parent>pci_0000_00_1c_4</parent>
+    <driver>
+      <name>xhci_hcd</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0330</class>
+      <domain>0</domain>
+      <bus>5</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x3b10'>USB 3.2 Host Controller</product>
+      <vendor id='0x1b21'>ASMedia Technology Inc.</vendor>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x1c' function='0x4'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+</node>

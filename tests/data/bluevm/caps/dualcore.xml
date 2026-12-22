@@ -1,0 +1,42 @@
+<capabilities>
+  <!-- Synthetic host for blueVM tests, not taken from a real machine.
+       2 cores / 4 threads: SMT siblings numbered next to each other (0-1, 2-3),
+       one 4 MiB L3. The smallest host blueVM accepts.
+  -->
+
+  <host>
+    <cpu>
+      <arch>x86_64</arch>
+      <model>Skylake-Client-IBRS</model>
+      <vendor>Intel</vendor>
+      <topology sockets='1' dies='1' clusters='1' cores='2' threads='2'/>
+      <pages unit='KiB' size='4'/>
+      <pages unit='KiB' size='2048'/>
+      <pages unit='KiB' size='1048576'/>
+    </cpu>
+    <iommu support='yes'/>
+    <topology>
+      <cells num='1'>
+        <cell id='0'>
+          <memory unit='KiB'>16273408</memory>
+          <pages unit='KiB' size='4'>4068352</pages>
+          <pages unit='KiB' size='2048'>0</pages>
+          <pages unit='KiB' size='1048576'>0</pages>
+          <distances>
+            <sibling id='0' value='10'/>
+          </distances>
+          <cpus num='4'>
+            <cpu id='0' socket_id='0' die_id='0' cluster_id='0' core_id='0' siblings='0-1'/>
+            <cpu id='1' socket_id='0' die_id='0' cluster_id='0' core_id='0' siblings='0-1'/>
+            <cpu id='2' socket_id='0' die_id='0' cluster_id='1' core_id='1' siblings='2-3'/>
+            <cpu id='3' socket_id='0' die_id='0' cluster_id='1' core_id='1' siblings='2-3'/>
+          </cpus>
+        </cell>
+      </cells>
+    </topology>
+    <cache>
+      <bank id='0' level='3' type='both' size='4' unit='MiB' cpus='0-3'/>
+    </cache>
+  </host>
+
+</capabilities>

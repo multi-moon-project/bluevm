@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# Convenience wrapper for running bluevm-host from the git tree
+import os
+import sys
+
+if os.geteuid() == 0 and not (sys.flags.isolated and sys.flags.dont_write_bytecode):
+    # As root, run again isolated: no PYTHONPATH, no user site, no bytecode in the checkout
+    os.execv(sys.executable, [sys.executable, "-IB", os.path.abspath(__file__), *sys.argv[1:]])
+
+# --- blueVM privileged prologue: keep identical in data/bluevm/bluevm-host.in ---
+os.umask(0o022)
+
+
+def _bluevm_prologue():
+    import resource
+    import signal
+
+    for fd in (0, 1, 2):
+        try:
+            os.fstat(fd)
+        except OSError:
+            null = os.open("/dev/null", os.O_RDWR)
+            if null != fd:
+                os.dup2(null, fd)
+                os.close(null)
+    # Ignored signals and the blocked mask survive execve and pkexec: an ignored SIGCHLD
+    # would make every child's exit status read as 0
+    for sig in signal.valid_signals():
+        if sig not in (signal.SIGKILL, signal.SIGSTOP):
+            try:
+                signal.signal(sig, signal.SIG_DFL)
+            except (OSError, ValueError):
+                pass
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    signal.pthread_sigmask(signal.SIG_SETMASK, ())
+    root = os.geteuid() == 0
+    for name in (
+        "RLIMIT_FSIZE",
+        "RLIMIT_NOFILE",
+        "RLIMIT_NPROC",
+        "RLIMIT_CPU",
+        "RLIMIT_AS",
+        "RLIMIT_DATA",
+    ):
+        res = getattr(resource, name)
+        hard = resource.getrlimit(res)[1]
+        limits = [hard]
+        if root:
+            # Raising a hard limit needs CAP_SYS_RESOURCE; without it keep the hard limit
+            limits.insert(0, max(hard, 1024) if name == "RLIMIT_NOFILE" else resource.RLIM_INFINITY)
+        for limit in limits:
+            try:
+                resource.setrlimit(res, (limit, limit))
+                break
+            except (ValueError, OSError):
+                pass
+    if root:
+        keep = ("LANG", "LANGUAGE", "TERM", "PKEXEC_UID", "SUDO_UID")
+        env = {k: v for k, v in os.environ.items() if k in keep or k.startswith("LC_")}
+        env.update(PATH="/usr/sbin:/usr/bin", HOME="/root")
+        os.environ.clear()
+        os.environ.update(env)
+    sys.dont_write_bytecode = True
+
+
+_bluevm_prologue()
+# --- end of blueVM privileged prologue ---
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from virtinst.bluevm import hostcli  # noqa: E402
+
+hostcli.runcli()

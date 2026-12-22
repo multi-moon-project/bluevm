@@ -1,0 +1,481 @@
+# Progress blueVM
+
+Checkpoint terakhir: **21 Desember 2026**. Dokumen ini adalah **queue kerja yang wajib dijalankan**, bukan hanya riwayat. Gunakan [Jadwal aktif T0–T5](#jadwal-aktif-t0t5) sebagai urutan kerja harian; proyek tidak berhenti setelah penulisan rancangan. Rencana lengkapnya ada di [ROADMAP.md](ROADMAP.md), spesifikasi teknisnya di [TEKNIK-DESKTOP.md](TEKNIK-DESKTOP.md), dan alasannya di [ARSITEKTUR.md](ARSITEKTUR.md).
+
+**Eksekusi dimulai 20 Desember 2026:** T0 ditandai `[~]` dan langsung dikerjakan: audit domain read-only, normalisasi artifak, serta redaction dan laporan terukur memakai test driver. Lihat hasil verifikasi per item; jangan mengganti statusnya dari rencana ke selesai tanpa bukti. *Koreksi status (21 Desember 2026): T0 tidak dikerjakan di jalur ini dan T0-A berstatus `[-]` (lihat catatan di [Jadwal aktif T0–T5](#jadwal-aktif-t0t5)). File `virtinst/bluevm/artifacts.py` yang sudah ada belum punya tes dan tidak dirawat di sini.*
+
+**Titik beku Windows (21 Desember 2026):** semua yang bisa dikerjakan di Windows/WSL selesai sampai gelombang 2a dan Fase 4 S1, dan lolos verifikasi penuh koordinator. Setelah laporan akhir koordinator hari ini, folder blueVM di Windows tidak diubah lagi, termasuk dokumen ini. Pengembangan berlanjut di Fedora: lihat [PINDAH-KE-FEDORA 2.3](PINDAH-KE-FEDORA.md#23-titik-beku-folder-bluevm-di-windows-tidak-diubah-lagi) dan [urutan pekerjaan di Fedora](PINDAH-KE-FEDORA.md#5-urutan-pekerjaan-di-fedora).
+
+Legenda: `[x]` selesai dan sudah diverifikasi · `[~]` sedang dikerjakan atau baru sebagian · `[ ]` belum dikerjakan
+
+## Ringkasan
+
+| Fase | Status | Keterangan |
+|---|---|---|
+| 0. Persiapan | Sebagian | Fork dan lingkungan uji siap; repo `origin` sudah dibuat pemilik, belum di-push (menunggu identitas git) |
+| 1. Kerangka kode | Selesai | Paket, menu, jendela, dan tes sudah jalan. Hasil seluruh tes upstream sama dengan baseline |
+| 2. Deteksi + Host Check | Selesai di test driver | Logika dan halaman UI Host Check selesai; verifikasi akhir butuh hardware baru |
+| 3. Wizard dan profil terpadu | Sebagian | Perencana RAM/CPU, XML profil (GPU `managed='no'`), inti provisioning (W1), dan infrastruktur tes GTK (W3) lulus tes sintetis; W2 dan W4–W6 dikerjakan di Fedora; Desktop Hardware belum |
+| 4. `bluevm-host` + hook | Sebagian | Rancangan final; S1 (`bluevm-host check`, wrapper root, polkit, tmpfiles) lulus tes sintetis; S2–S13 dikerjakan di Fedora |
+| 5. Looking Glass | Belum | Rumus ukuran shared memory sudah dipakai pembuat XML profil |
+| 6. Switch GPU dinamis | Belum | |
+| 6.1 | Tergabung ke Fase 3 | [Rancangan profil Desktop Hardware](ROADMAP.md#fase-3-wizard-instalasi-dan-profil-desktop-hardware); implementasi belum |
+| 7. Profil, rebranding, rilis | Belum | Profil memori "Seimbang" (16 GB) sudah ada di perencana |
+
+## Jadwal aktif T0–T5
+
+> **Status jujur (20 Desember 2026): track T0–T5 ini tidak sedang dikerjakan.** Inti teknisnya di [TEKNIK-DESKTOP.md](TEKNIK-DESKTOP.md) adalah mengaudit lalu "menormalkan" artifak yang menandai VM (CPUID/hypervisor/firmware/timing, opsi `kvm_hidden`/`vendor_id`/SMBIOS, sampai patch QEMU/KVM/OVMF) dan mengukurnya sampai **Valorant/Vanguard** tidak lagi menolak VM. Itu sama dengan upaya melewati deteksi VM milik anti-cheat, yaitu bagian yang sejak awal proyek ini disepakati **tidak dibuat**. Pagar metode di dokumen itu (tidak mematikan VBS/HVCI, tidak menyentuh biner Vanguard, pelaporan jujur) membatasi caranya, bukan tujuannya. Pekerjaan yang dilanjutkan adalah jalur sah: VM passthrough yang benar, panduan dual boot, dan uji kompatibilitas yang jujur — termasuk mencatat bahwa anti-cheat kernel seperti Vanguard bisa tetap menolak VM dan blueVM tidak berusaha mengalahkannya.
+
+Urutan ini mulai dijalankan **20 Desember 2026** dan dilanjutkan setiap sesi pengembangan. Tanggal mulai/verifikasi dicatat saat item bergerak, tanpa tenggat kalender palsu untuk pekerjaan riset/hardware. Item hanya berstatus selesai jika bukti pada kolom gerbang berhasil **dan** tes `tests/test_bluevm_*.py` tidak bertambah gagal.
+
+| Urutan | Status | Pekerjaan dan pemilik file | Mulai/verifikasi | Gerbang untuk melanjutkan |
+|---|---|---|---|---|
+| **T0-A** | `[-]` | `virtinst/bluevm/artifacts.py`: audit domain read-only; normalisasi artifak CPU/hypervisor/firmware/perangkat; redaction; laporan JSON/human-readable; `tests/test_bluevm_artifacts.py`. **Tidak dikerjakan** (lihat catatan status di atas) karena "normalisasi artifak … agar diterima Vanguard" adalah inti anti-deteksi. File `artifacts.py` sudah ada di repo sejak 20 Desember 2026, ditambahkan di luar jalur ini dan tidak dirawat di sini (lihat [Butuh keputusan pemilik](#butuh-keputusan-pemilik)) | — | — |
+| **T0-B** | `[ ]` | Provider guest baseline/inventory dengan kontrol jelas; inventory yang tidak dieksekusi diberi `not-tested`. Fingerprint hardware dan redaction identitas pengguna | Setelah T0-A | Snapshot fixture host/native/guest tanpa kredensial; tidak ada pemindaian aplikasi/host diam-diam |
+| **T1-A** | `[ ]` | `compatibility.py`: HardwareRecipe v2, fingerprint mismatch, opsi perubahan yang beralasan; audit install/final XML | Setelah T0-A | Golden install/final dan migration v1→v2; set_defaults tidak mengembalikan device sementara |
+| **T1-B** | `[ ]` | Profiler CPU/firmware/PCIe/USB/storage/network; opsi `hidden KVM`/vendor/SMBIOS/timing berbasis before/after measurement | Setelah T0-B pada hardware | Tes driver OEM+SB/TPM/VBS/HVCI dan laporan gap. Tidak ada tuning acak |
+| **T2-A** | `[ ]` | `provisioning.py`: state machine install→drivers→security→finalize→validate, checkpoint/resume, failure injection | Setelah T1-A | Resume/restore test setiap stage; Create tidak menandai VM ready |
+| **T2-B** | `[ ]` | `bluevm-host` plan/apply/rollback, polkit, transaksi GPU/USB/storage/hugepages | Setelah T2-A dengan fake executor; root/hardware terpisah | Test partial cleanup, rebind failure, storage/ESP/host-device guards, host recovery |
+| **T3-A** | `[ ]` | Wizard ISO→pilih perangkat→wizard driver→finalisasi; output direct dan opsi Looking Glass/USB/NIC/audio berdasarkan gap | Setelah T1-A/T2-A | Windows terinstal+diperbarui+driver OEM+input/display/audio/disk/network lulus hardware |
+| **T3-B** | `[ ]` | Dedicated device hanya jika diperlukan: secondary GPU/NVMe/USB/NIC; audit model disk virtual dan pilihan integrasi | Setelah T3-A | IOMMU topology+data-loss/recovery review. SSD/ESP Fedora dan device kritis host tidak dipassthrough |
+| **T4-A** | `[ ]` | Baseline native-vs-VM, cold boot 3x, update Windows/NVIDIA, CPU/GPU/frame-time/input/display benchmark | Setelah T3-A/hardware | Metode dan raw results disimpan; tidak ada mitigasi/VBS dimatikan demi skor |
+| **T4-B** | `[ ]` | **Valorant/Vanguard test dengan akun/izin pengguna**: boot→launch→login→training→match→exit→reboot→repeat; `docs/COMPATIBILITY.md` | Setelah T4-A dan persetujuan pengguna | Status per build `tested-supported`/`tested-blocked`/`regressed`; kesuksesan boot saja tidak cukup |
+| **T5** | `[ ]` | Gap report dan desain minimal upstream patch KVM/QEMU/OVMF jika ada permukaan yang tak dapat diubah via opsi stock | Hanya jika T1-B/T4-B membuktikan gap | Patch source/reproducer/tests/security/upgrade/review terpisah. Tidak menjadi backend default tanpa persetujuan |
+
+### Aturan eksekusi queue
+
+- Pada setiap permintaan pengembangan, mulai dari baris aktif pertama, bukan merancang ulang proyek dari awal. Jalankan T0-A→T0-B bersamaan dengan bagian T1-A y
+
+ang independen hanya jika file owner berbeda dan kontrak datanya stabil.
+- Jika hardware/akun belum tersedia, jangan menghentikan semua pekerjaan: tetap implementasikan model, fixture, tes sintetis, dry-run/fake executor, rollback, dan report yang dapat dibuktikan. Tandai fungsi runtime sebagai belum diverifikasi.
+- Jika pekerjaan selesai sebagian pada akhir sesi, catat jalur file, perintah tes, hasil tes, keputusan, dan next slice pada barisnya. Jangan memakai `[x]` berdasarkan XML valid, desain lengkap, atau rencana pengujian.
+- Item `[ ]` hardware memiliki prerecord `"waiting for approved hardware test"` hanya setelah implementasi dan tes sintetisnya selesai; itu bukan status siap-pakai.
+- Setiap penyimpangan API dan keputusan hardware ditulis bersama link rancangan di ARSITEKTUR/TEKNIK-DESKTOP. Tidak ada commit/push atau perubahan host tanpa izin eksplisit.
+
+## Hardware acuan
+
+Pekerjaan awal difokuskan ke satu mesin: PC pemilik setelah CPU dan GPU-nya diganti pada 21 Desember 2026. Data di tabel ini diperiksa langsung di PC tersebut secara read-only pada 20 Desember 2026, atas izin pemilik.
+
+| Komponen | Sekarang | Mulai 21 Desember 2026 (target blueVM) |
+|---|---|---|
+| Motherboard | ASRock B550 Pro4, BIOS P4.00 | Sama |
+| CPU | Ryzen 7 5700X (8 core/16 thread, tanpa iGPU) | **Ryzen 5 5500GT** (6 core/12 thread, iGPU Radeon untuk host) |
+| GPU | Radeon RX 7800 XT | **GeForce RTX 3070 Ti**, diserahkan ke VM |
+| RAM | 2×16 GB DDR4-3200, tapi berjalan di 2400 MT/s | Sama; profil XMP sebaiknya diaktifkan |
+| Penyimpanan | NVMe 512 GB berisi Windows 10 Pro, dalam mode AMD RAID. Partisi GPT: EFI 100 MB, MSR 16 MB, C: ±476 GB (±209 GB kosong), Recovery 546 MB di ujung disk. Tidak ada ruang kosong di luar partisi | Mode AMD RAID dimatikan di kedua jalur (SATA Mode `AHCI`, NVMe RAID mode `Disabled`). Jalur A: Windows 10 tetap, C: dikecilkan sekitar 150 GB. Jalur B: SSD dikosongkan, Windows 11 dipasang di partisi sekitar 325 GB. Sisa sekitar 150 GB untuk Fedora dan disk VM, lihat [panduan dual boot](PANDUAN-DUALBOOT.md) |
+| Windows | Windows 10 Pro 22H2 (build 19045). BitLocker mati, Fast Startup mati, hibernasi masih aktif (`hiberfil.sys` ada) | Jalur A: Windows 10 Pro yang sama, hibernasi dimatikan. Jalur B: Windows 11 Pro 26H2 baru, Fast Startup dan hibernasi dimatikan |
+| Firmware | UEFI, Secure Boot aktif, TPM 2.0 firmware, virtualisasi (SVM) aktif | UEFI dan Secure Boot tetap aktif; fTPM di-reset saat ganti CPU. Ditambah IOMMU `Enabled`, iGPU `UMA_AUTO` sebagai adaptor utama (`Int Graphics (IGD)`), XMP aktif, Fast Boot dan Re-Size BAR mati |
+| Monitor | 1920×1080, 144 Hz | Sama, dicolok ke port video motherboard (iGPU) |
+
+Dampak langsung untuk blueVM:
+
+- GPU passthrough butuh Linux yang terpasang langsung di PC ini. WSL di Windows hanya bisa dipakai untuk tes unit dengan test driver.
+- Installer Linux tidak boleh menulis ke SSD selama mode AMD RAID aktif. Linux melewati driver RAID AMD dan melihat disk mentahnya, dan installer Fedora hanya mengenal format RAID Intel IMSM dan DDF.
+- Ada petunjuk bahwa Windows berada di dalam *array* RAIDXpert2, bukan di disk *legacy*. Ukuran disk yang dilaporkan Windows (511.493.275.648 byte) sekitar 588 MiB lebih kecil dari SSD 512 GB standar (512.110.190.592 byte), dan selisih seperti itu cocok dengan ruang metadata array. Data anggota array dimulai di posisi yang bergeser, jadi Windows tidak bisa dipindah ke mode NVMe biasa dengan trik Safe Mode dan harus dipasang ulang. Ini perlu dipastikan dengan pengecekan read-only dari Fedora Live.
+- BIOS P4.00 sudah mendukung Ryzen 5 5500GT (minimal P3.20), jadi tidak perlu update BIOS.
+- RTX 3070 Ti dipasang di slot PCIE1 (x16 paling atas, tersambung ke CPU). Dengan 5500GT slot ini berjalan PCIe 3.0 x16. Pengukuran pada RTX 3080 menunjukkan selisih performa game sekitar 0–2%.
+- Port video motherboard hanya HDMI 2.1 dan D-Sub, tanpa DisplayPort. Monitor untuk host dicolok ke HDMI.
+- Laporan pengguna board serupa menunjukkan GPU di slot CPU biasanya berbagi IOMMU group dengan "PCIe Dummy Host Bridge" dan GPP bridge. Host Check sekarang menganggap susunan itu aman (temuan review HC-4, sudah diperbaiki dan diuji dengan data sintetis).
+- CPU 6 core/12 thread dengan satu cache L3 membuat perencana CPU memakai strategi default: VM mendapat 5 core/10 thread, dan host menyimpan core 0.
+- Monitor 1080p berarti shared memory Looking Glass 32 MB.
+
+## Rencana kerja sampai pindah ke Fedora
+
+Keputusan pemilik (21 Desember 2026, pagi): semua yang bisa dikerjakan di PC ini (Windows + WSL) diselesaikan dulu, lalu pekerjaan berlanjut di Fedora.
+
+**Diubah pemilik di hari yang sama:** pindah ke Fedora segera setelah gelombang yang sedang berjalan selesai dan lolos verifikasi penuh. Alasannya: sisa Fase 4 (S2–S13) memakai alat Fedora asli (grubby, dracut, lsinitrd, hook libvirt, SELinux) yang di WSL hanya bisa ditiru; di Fedora tes berjalan langsung tanpa WSL; jendela wizard GTK bisa dicoba di layar sungguhan; dan uji GPU passthrough pertama bisa mulai lebih cepat. Cara kerja juga dipercepat: uji mutasi dibatasi pada logika yang paling berisiko, dan pemeriksa kedua hanya dipanggil untuk temuan besar.
+
+Diselesaikan di Windows/WSL sebelum pindah:
+
+- [x] Gelombang 2a: W0 (`managed='no'` dan sisa temuan profil), perbaikan W1, perbaikan W3. Selesai 21 Desember 2026: verifier ulang menyatakan 30 dari 30 butir terpenuhi, dengan 5 nit (RV-1 sampai RV-5, lihat [Bug dan temuan review](#bug-dan-temuan-review)). Gerbang koordinator untuk bagian ini lolos (lihat tabel hasil verifikasi).
+- [x] Fase 4 S1: kerangka `bluevm-host`, perintah `check`, wrapper root, polkit, tmpfiles, tes registrasi. Selesai 21 Desember 2026: verifier keamanan dan verifier tes tidak menemukan blocker atau major, semua temuan minor dan nit ditangani, dan gerbang koordinator lolos setelah perbaikan HERM-1-LOG (lihat tabel hasil verifikasi). Status: lulus tes sintetis; `pkexec` dan `check` di Fedora asli belum dijalankan.
+- [x] Putaran rancangan Fase 4 untuk 6 temuan minor terakhir: selesai tanpa blocker atau major tersisa. Sisa 5 minor dan 19 nit dibawa ke bagian implementasinya di Fedora ([bagian 19.6 rancangan](rancangan/FASE4-BLUEVM-HOST.md#196-open-after-the-seventh-verification)).
+- [x] Verifikasi penuh koordinator setelah semuanya digabung, lalu PROGRESS dan ARSITEKTUR diperbarui (`managed='no'`, kontrak HostFS, lokasi file `bluevm-host`). Selesai 21 Desember 2026. Gerbang pertama menemukan HERM-1-LOG (lihat [Bug dan temuan review](#bug-dan-temuan-review)); setelah perbaikannya, gerbang ulang lolos (lihat tabel hasil verifikasi).
+- [x] Dokumen serah-terima [PINDAH-KE-FEDORA.md](PINDAH-KE-FEDORA.md): cara memindahkan repo, paket yang perlu dipasang, perintah tes, catatan untuk sesi Claude berikutnya, dan urutan uji hardware pertama. Ditulis dari dua riset bersumber (100 fakta), lalu direview untuk akurasi (5 major, 8 minor, 11 nit) dan kejelasan (3 major, 16 minor, 15 nit). Semua temuan diterapkan lewat penulisan ulang. Yang paling penting: push pertama butuh login GitHub pemilik dan izin `workflow`, perintah `sudo` dijalankan pemilik sendiri di terminal, ada titik beku setelah laporan akhir di Windows, dan butir checklist §19.6 diperbaiki sebelum uji hardware. Verifikasi ulang (21 Desember 2026): dari 32 temuan lama tingkat major dan minor, 31 terbukti beres dan 1 baru sebagian lalu ditutup, tidak ada blocker atau major baru, dan 10 minor baru serta nit-nitnya diperbaiki (dokumen 950 baris). Tiga butir di file lain diterapkan koordinator: panduan dual boot (Tahap 1.1 langkah 6, 6B.2 langkah 1, Tahap 9 langkah 2) dan README (push ke `bluevm`, catatan CB-7 sebelum merge upstream). Ditautkan dari README dan panduan dual boot.
+- [ ] Commit ke branch `bluevm` dan push ke GitHub, kalau semua tes lolos dan identitas git (nama dan email) sudah diberikan pemilik. Semua tes lolos 21 Desember 2026; commit belum dibuat karena identitas git belum diberikan. Tanpa push, folder repo dibawa lewat hard disk backup ([PINDAH-KE-FEDORA 2.2](PINDAH-KE-FEDORA.md#22-yang-kamu-kerjakan) langkah 4 dan [3.6](PINDAH-KE-FEDORA.md#36-ambil-folder-bluevm) Cara 2); partisi Windows hanya cadangan di Jalur A.
+- [x] Catatan titik beku (21 Desember 2026) di bagian atas dokumen ini: setelah laporan akhir koordinator, folder blueVM di Windows tidak diubah lagi ([PINDAH-KE-FEDORA 2.3](PINDAH-KE-FEDORA.md#23-titik-beku-folder-bluevm-di-windows-tidak-diubah-lagi)).
+
+Dikerjakan di Fedora (setelah pindah):
+
+- [ ] Menyiapkan lingkungan pengembangan dan menjalankan semua tes untuk mencatat baseline Fedora (kegagalan lingkungan di WSL bisa berbeda di Fedora).
+- [ ] Data uji hardware acuan dari XML node device asli (ID PCI dan IOMMU group sungguhan), menggantikan fixture dengan ID karangan.
+- [ ] Fase 3: W2 (model pembuatan VM), W4 (jendela wizard), W5 (tab Setup), W6 (panduan wizard).
+- [ ] Fase 4: S2–S12 sesuai urutan rancangan, lalu S13 dari rekaman alat asli.
+- [ ] Verifikasi Host Check dan `bluevm-host` di host asli, lalu uji passthrough pertama (lihat [panduan dual boot, Tahap 9](PANDUAN-DUALBOOT.md#jangan-pasang-driver-nvidia-di-fedora)). Sebelum uji hardware, perbaiki dulu butir checklist di bagian 19.6 rancangan Fase 4 (R7-H-03 untuk F.3, R7-H-04, R7-H-05, R7-H-10).
+- [ ] Fase 5 (Looking Glass), bagian Fase 6 yang bisa dites, dan Fase 7 (paket RPM, dokumentasi pengguna).
+- [ ] Instalasi Windows 11 lewat wizard, driver resmi NVIDIA, Looking Glass, dan validasi Secure Boot/TPM/VBS/HVCI.
+
+## Pekerjaan yang sedang berjalan: batch Fase 1–3
+
+Dimulai 20 Desember 2026. Semua tes memakai test driver libvirt dan data sintetis. Tes dan kode blueVM tidak membaca hardware PC. Data [hardware acuan](#hardware-acuan) diperiksa terpisah secara read-only atas izin pemilik. Celah di pengaman tes yang mencegah pembacaan host asli (HERM-1) sudah diperbaiki dan diuji ulang pada 21 Desember 2026: 332 tes blueVM dijalankan setelah `tests/test_urls.py` menghapus `VIRTINST_TEST_SUITE`, dan tidak ada file host yang dibaca. Satu tes bentrok dengan plugin pengaman; lihat tabel verifikasi. Celah kedua, HERM-1-LOG (tes `bluevm-host` menulis log ke home asli dalam sesi yang sama), ditemukan dan diperbaiki 21 Desember 2026.
+
+- [x] Fondasi:
+  - Paket `virtinst/bluevm/` dan `virtManager/bluevm/` beserta `meson.build` masing-masing.
+  - Titik sambung `# blueVM:` di `virtinst/meson.build`, `virtManager/meson.build`, `ui/meson.build`, dan `po/POTFILES`.
+- [x] Utilitas `cpulist.py` (parsing daftar CPU) dan `hostfs.py` (akses file host yang bisa diarahkan ke folder palsu saat tes).
+- [x] `detect.py`: deteksi GPU dan IOMMU group.
+- [x] `topology.py` dan `plan.py`: topologi CPU host, pembagian RAM, dan CPU pinning.
+- [x] `hostcheck.py`: logika Host Check.
+- [x] `profile.py`: pembuat XML VM standar.
+- [x] UI GTK: menu blueVM, jendela blueVM per koneksi, dan halaman Host Check yang berjalan di thread latar.
+- [x] Review adversarial seluruh hasil oleh 6 reviewer independen. Dimensinya: deteksi dan Host Check, topologi dan perencana, XML profil, UI, tes yang tidak menyentuh host asli dan batasan cakupan, serta konvensi upstream dan build. Tiap temuan diuji ulang oleh verifier.
+  - Hasil: 40 temuan, semuanya dikonfirmasi verifier. 11 minor, 29 nit, tidak ada yang berat.
+  - Daftarnya ada di [Bug dan temuan review](#bug-dan-temuan-review).
+- [x] Perbaiki temuan review dan bug yang sudah diketahui (lihat [Bug dan temuan review](#bug-dan-temuan-review)). Dikerjakan 4 agen perbaikan, lalu digabung dan diverifikasi ulang oleh agen integrasi. Yang tersisa: CB-7, yang butuh keputusan pemilik, dan bug upstream, yang perbaikannya dikirim ke upstream.
+- [x] Verifikasi penuh, 20 Desember 2026 (hasilnya di tabel di bawah):
+  - Seluruh pytest: hanya 5 kegagalan lingkungan, sama dengan baseline.
+  - Cakupan `XMLProperty`: semua properti blueVM tersentuh tes. `tests/test_checkprops.py` upstream hanya gagal pada properti upstream yang dites oleh 2 tes yang dilewati di libvirt 12.0.0.
+  - `meson setup` dan `meson install`.
+  - `tests/test_dist.py` untuk file `.ui` dan pot.
+  - Lint semua file blueVM. `meson test` pylint hanya gagal di file upstream yang tidak diubah.
+  - Smoke test UI dengan screenshot.
+- [x] Perbaikan temuan review ulang dan verifikasi ulang penuh, 21 Desember 2026: UI-COLLECT, PROF-FMT, PROF-RBD, dan UI-WIRING selesai. HOSTFS-SYMLINK baru sebagian (lihat [Bug dan temuan review](#bug-dan-temuan-review)).
+- [x] Ronde 2: perbaikan temuan verifier (P1–P4, U1/U2, H1–H5), lalu verifikasi ulang. Semua item diverifikasi verifier terpisah (H1 dan H5 sebagian). Verifikasi penuh koordinator, 21 Desember 2026: seluruh pytest 1027 lolos dengan hanya 5 kegagalan lingkungan yang sudah dikenal; 420 tes blueVM lolos di kedua backend XML; 400 lolos tanpa GTK; cakupan `XMLProperty` blueVM 6 dari 6; HERM-1 dengan 420 tes tanpa satu pun pembacaan host asli; `test_dist`, `meson setup`/`install`, dan lint 22 file bersih.
+- [x] Ronde 3: perbaikan temuan minor dan nit murah dari verifier ronde 2 (R3-P, R3-U, R3-H), lalu verifikasi ulang. Ketiga verifier terpisah menyatakan semua 17 item diperbaiki. Verifikasi penuh koordinator, 21 Desember 2026: seluruh pytest 1103 lolos dengan hanya 5 kegagalan lingkungan yang sudah dikenal; 496 tes blueVM lolos di kedua backend XML; 470 lolos tanpa GTK; cakupan `XMLProperty` 6 dari 6; HERM-1 496 lolos dengan 0 `HostFS` di root asli dan 0 pembacaan; HERM-2 0 `HostFS`; `test_dist`, registrasi, `meson setup`/`install`, dan lint 22 file bersih; `meson test` pylint hanya gagal di file upstream yang sama seperti sebelumnya.
+- [x] Ronde 4: 2 temuan minor dan 13 nit dari verifier ronde 3 (lihat [Bug dan temuan review](#bug-dan-temuan-review)), dikerjakan bersama gelombang implementasi pertama dan diverifikasi verifier terpisah. Sisa temuan verifier ronde 4 dibawa ke gelombang 2: 1 minor dan 3 nit profil ke W0, 4 nit `hostfs.py` ke S1. Keduanya ditutup di gelombang 2a dan S1 (21 Desember 2026).
+- [x] Gelombang implementasi 1 (W1, W3, R4-P, R4-H), 21 Desember 2026. Setiap bagian langsung diperiksa verifier terpisah yang mencoba membantah hasilnya, dengan uji mutasi di salinan scratch. Verifikasi penuh koordinator setelah gelombang ini: seluruh pytest 1376 lolos dengan hanya 5 kegagalan lingkungan yang sudah dikenal; 769 tes blueVM lolos di kedua backend XML; 721 lolos tanpa GTK; cakupan `XMLProperty` 6 dari 6; HERM-1 769 lolos dengan 0 `HostFS` di root asli dan 0 pembacaan; HERM-2 0 `HostFS`; `test_dist`, registrasi, `meson setup`/`install`, dan lint 27 file bersih; `meson test` pylint hanya gagal di file upstream yang sama seperti sebelumnya.
+- [x] Pemeriksaan hardware PC secara read-only (lihat [Hardware acuan](#hardware-acuan)).
+- [x] Riset fakta hardware acuan: Ryzen 5 5500GT, RTX 3070 Ti, ASRock B550 Pro4, KVM di host AMD, dan cara memasang Fedora di samping Windows yang memakai mode AMD RAID. Hasilnya: 5 agen riset, setiap fakta dilengkapi sumber dan tingkat keyakinan. Ringkasannya ada di [Hardware acuan](#hardware-acuan).
+- [x] Riset tambahan untuk panduan dual boot: installer Fedora 45 (37 fakta), Secure Boot 2026 (27 fakta), ganti CPU dan persiapan Windows (36 fakta), instal ulang Windows 11 (47 fakta), serta driver dan sisa metadata AMD RAID (31 fakta). Layar konfirmasi installer Fedora 45 juga dicek langsung di kode sumbernya (anaconda-webui tag 90).
+- [x] Panduan dual boot untuk pemilik (orang awam): [PANDUAN-DUALBOOT.md](PANDUAN-DUALBOOT.md). Semua tahap sudah ditulis, termasuk Jalur A (Windows 10 dipindah ke mode biasa) dan Jalur B (instal ulang Windows 11). Review oleh 5 reviewer independen, lalu setiap temuan dicoba dibantah oleh verifier terpisah:
+  - [x] Kejelasan bahasa: 20 temuan terverifikasi diterapkan (1 dibantah), ditambah 1 temuan yang terlewat reviewer: Fast Boot harus mati sebelum menyalakan flashdisk. Contohnya: cara mengetik perintah dari HP, cara memakai BIOS, langkah membongkar CPU dan GPU yang aman, perkiraan waktu, dan label "hari ini/besok" diganti "hardware lama/baru".
+  - [x] Keamanan data: 9 temuan terverifikasi diterapkan (1 dibantah karena sudah diperbaiki). Dua yang kritis: uji masuk Windows dengan password tanpa internet sebelum Safe Mode (urutan 1.2 dan 1.3 ditukar), dan cek kelengkapan backup sebelum Jalur B menghapus SSD.
+  - [x] Ketepatan fakta: 23 temuan, semuanya terkonfirmasi (5 sebagian, dengan koreksi verifier). Yang belum tercakup perbaikan sebelumnya diterapkan sebagai 40 suntingan, misalnya: putusan Jalur A/B kini mensyaratkan baris `Units` 512 byte dan menyuruh berhenti (bukan Jalur B) kalau `cannot open /dev/nvme0n1`; pengaturan BIOS Tahap 5 disimpan dalam dua putaran (XMP terpisah); cek IOMMU lewat `ls /sys/kernel/iommu_groups` karena perintah daftar group mencetak `Grup *:` saat IOMMU mati; peringatan `/boot/efi` pindah ke Layar 3 installer dan tombol **Install** ada di kiri bawah (sesuai kode anaconda-webui 90); Clear CMOS tanpa jumper cap, dengan lampu Post Status Checker; langkah CSM/Secure Boot setelah reset; kabel daya GPU dan aturan watt PSU; cadangan kalau flashdisk Windows 11 ditolak Secure Boot; PIN ternyata bisa dipakai di Safe Mode, jadi teks "hanya password" dikoreksi; dan pilihan ESU Windows 10 (sampai 12 Oktober 2027) atau upgrade ke Windows 11 untuk Jalur A.
+  - [x] Konsistensi antardokumen: 7 temuan terverifikasi diterapkan di ROADMAP, ARSITEKTUR, PROGRESS, dan panduan. Contohnya: GPU dipegang `nouveau` sebelum VFIO (mitigasi GNOME dan `/dev/dri` dipindah ke uji passthrough pertama), kabel monitor kedua ditunda sampai VFIO siap, hitungan RAM host untuk UMA 512 MB sampai 2 GB, langkah baru di Tahap 7 untuk memotret memori iGPU, tabel Hardware acuan yang kini sesuai Jalur A/B, komentar XML GPU yang sesuai aturan slot, dan checkbox ROADMAP Fase 0 yang dikembalikan menjadi rencana.
+  - [x] Versi HP: halaman privat di akun claude.ai pemilik, dibuat dari panduan ini. 116 anchor, 69 tautan internal tanpa anchor yang hilang, 54 alamat web bisa diklik, dan checklist bisa dicentang. Halaman diperbarui setiap kali panduan berubah.
+  - Pemeriksa tautan: 111 tautan relatif di 6 file, 0 rusak.
+- [x] Fokuskan dokumentasi ke hardware acuan. Sudah ditulis:
+  - ARSITEKTUR.md: bagian baru [Hardware acuan](ARSITEKTUR.md#hardware-acuan), contoh XML target untuk 5500GT (10 vCPU, pin per pasangan SMT, `emulatorpin` di CPU 0 dan 6), dan tabel RAM yang memperhitungkan memori iGPU.
+  - ROADMAP.md: catatan prioritas hardware, penilaian group dengan dummy host bridge (HC-4), `amd_iommu=on` yang tidak valid, data uji hardware acuan, dan catatan MOK untuk Fase 6.
+  - README.md: status terbaru dan tautan ke PROGRESS.md serta panduan dual boot.
+  - Checklist pemasangan hardware baru menjadi bagian dari panduan dual boot.
+
+  Pemeriksa tautan Markdown (aturan anchor GitHub) memeriksa 64 tautan relatif di README.md dan keempat dokumen `docs/`: 0 rusak. Isi dokumen ini ikut direview bersama panduan dual boot.
+- [~] Fixture dan tes untuk hardware acuan: topologi 6 core/12 thread, iGPU Cezanne, dan RTX 3070 Ti.
+  - [x] Bagian CPU: `tests/data/bluevm/caps/amd-6c12t-apu.xml` dan `test_bluevm_plan_reference_cpu`. Hasilnya: VM di CPU 1–5 dan 7–11 (5 core/10 thread), host dan `emulatorpin` di CPU 0 dan 6, RAM VM 24 GiB tanpa peringatan. Fixture ini mengasumsikan UMA sekitar 512 MB (MemTotal 32.559.108 KiB). Kalau `UMA_AUTO` ternyata 2 GB, host tinggal sekitar 5,5 GiB dan perencana memberi peringatan.
+  - [~] Bagian GPU: susunan IOMMU group platform AMD diuji dengan `tests/data/testdriver/bluevm-amd.xml`. Isinya dummy host bridge tanpa driver, GPP bridge, dan dua fungsi GPU NVIDIA dalam satu group, ditambah iGPU AMD. Host Check menilai GPU itu siap. Fixture ini memakai ID produk karangan. Data uji dengan ID asli 5500GT dan RTX 3070 Ti belum ada.
+- [x] Catat penyimpangan desain di ARSITEKTUR.md: bagian baru [Penyimpangan dari ROADMAP](ARSITEKTUR.md#penyimpangan-dari-roadmap), aturan IOMMU group di [Catatan GPU NVIDIA](ARSITEKTUR.md#catatan-gpu-nvidia), aturan pembuat XML profil di [Konfigurasi VM target](ARSITEKTUR.md#konfigurasi-vm-target), dan baris `tests/data/bluevm/<jenis>/` di tabel lokasi file (CB-6). Checkbox ROADMAP.md sengaja tidak dicentang, karena ROADMAP menyatakan checkbox-nya rencana, bukan status.
+- [ ] Commit ke branch `bluevm` dan push ke [repo GitHub pemilik](https://github.com/multi-moon-project/bluevm). Disetujui pemilik 21 Desember 2026, dijalankan setelah semua tes lolos (lihat [Butuh keputusan pemilik](#butuh-keputusan-pemilik)). Semua tes lolos 21 Desember 2026; menunggu identitas git dari pemilik.
+
+Hasil verifikasi terakhir (21 Desember 2026, setelah gelombang 2a dan Fase 4 S1 digabung dan HERM-1-LOG diperbaiki). Semua baris dijalankan ulang sendiri oleh koordinator, kecuali baris yang diberi tanggal lain atau keterangan lain.
+
+| Pemeriksaan | Hasil |
+|---|---|
+| `pytest tests/test_bluevm_*.py` | 1191 lolos: detect 29, fakes 59, gtkguard 7, hostcheck 63, hostcli 45, hostrun 142, plan 71, profile 344, provisioning 265, registration 25, ui 56, util 85 (termasuk parametrisasi) |
+| Backend XML libxml2 dan etree | 1191 lolos di masing-masing backend |
+| Tanpa GTK 3 (plugin scratch yang menyembunyikan GTK) | 1135 lolos. `tests/test_bluevm_ui.py` tidak dikoleksi, dan ringkasan pytest menyebut alasannya |
+| Seluruh pytest (upstream + blueVM) | 1798 lolos, 5 gagal karena lingkungan (sama dengan baseline), 4 dilewati: 2 tes `test_cli` butuh libvirt yang lebih baru, dan 2 tes `test_checkprops` otomatis dilewati karena ada tes yang gagal |
+| `tests/test_checkprops.py`, dipaksa jalan dengan plugin scratch yang hanya memaklumi 7 kegagalan dan lewatan lingkungan (20 Desember 2026) | Gagal hanya pada 7 properti XML dan 7 opsi CLI upstream (`--hostdev driver.iommufd` dan `--iommu driver.*`). Semuanya hanya dites oleh 2 tes `test_cli` yang dilewati karena libvirt 12.0.0 |
+| Cakupan `XMLProperty` blueVM | 6 dideklarasikan, 6 tersentuh tes. Sejak S1 dicek plugin milik repo `tests/bluevm_propcheck.py`: 0 properti tidak terlacak, 0 tidak tersentuh |
+| `tests/test_dist.py` | 4 lolos: file po, string pot tanpa peringatan xgettext, dan aturan `.ui` (GTK 3.22, nama ATK). Tes appstream tidak dijalankan karena `appstream-util` tidak terpasang |
+| Pendaftaran file di `meson.build` dan `po/POTFILES` | Semua file `.py` dan `.ui` blueVM terdaftar. Tes registrasi gabungan `tests/test_bluevm_registration.py` (25 tes) lolos |
+| `meson setup` dan `meson install` | Berhasil. Semua file blueVM ikut terpasang, termasuk `virtinst/bluevm/artifacts.py` (lihat [Butuh keputusan pemilik](#butuh-keputusan-pemilik)). Dengan prefix `/usr`: `bluevm-host` mode 755, kebijakan polkit dan entri tmpfiles mode 644, sama dengan tiga baris `%files` blueVM di `virt-manager.spec.in`; template `bluevm-host` terisi penuh, dan XML kebijakan polkit valid (9 aksi) |
+| `meson test` | codespell lolos. pytest gagal hanya karena 5 kegagalan lingkungan. pylint gagal hanya di file upstream yang tidak diubah: modul dogtail dan pyatspi tidak terpasang, plus 2 peringatan di `tests/uitests/lib/_node.py` dan `virtManager/lib/testmock.py` |
+| Lint: pylint, ruff 0.12.0, black 25.1.0, codespell | Bersih di 37 file jalur ini: `virtinst/bluevm/` (kecuali `artifacts.py`), `virtManager/bluevm/`, `ui/bluevm*.ui`, tes blueVM dan helper bersamanya (`tests/bluevm_*.py`), `tests/conftest.py`, `virtManager/manager.py`, `bluevm-host`, dan `data/bluevm/bluevm-host.in`. `artifacts.py` gagal ruff (9 baris lebih dari 100 karakter) dan black; file itu tidak diubah karena ditambahkan di luar jalur ini |
+| Bit eksekusi `bluevm-host` di git | Belum bisa dicek: file itu belum masuk index git. Diatur saat commit dengan `git add --chmod=+x bluevm-host` |
+| Pengaman host asli (HERM-1) | 1191 tes blueVM dijalankan setelah `tests/test_urls.py` menghapus `VIRTINST_TEST_SUITE`: semua lolos, 0 `HostFS` di root asli, 0 pembacaan file host asli |
+| Home asli saat HERM-1 (HERM-1-LOG) | Sesi yang sama dengan `HOME` sementara dan `XDG_CACHE_HOME` dikosongkan: 0 file ditulis ke home. `/root/.cache/virt-manager` di WSL tidak ada. Saat tes berjalan, 419 tes di enam modul yang memakai fixture isolasi (fakes, hostcheck, hostcli, hostrun, registration, util) mendapat `VIRTINST_TEST_SUITE=1` dan cache per tes; 772 tes di enam modul lain berjalan tanpa keduanya (temuan F3, dibawa ke Fedora) |
+| URI default libvirt (HERM-2) | Dengan `LIBVIRT_DEFAULT_URI=test:///default`, Host Check dan `HostTopology.from_conn` lewat URI kosong tidak membuat `HostFS` (0 kali) dan tidak membaca file host |
+| Uji mutasi UI-WIRING (salinan scratch, repo tidak diubah; review ulang 21 Desember 2026) | 37 dari 37 mutasi tertangkap: 3 mutasi asli UI-WIRING dan 34 varian dari verifier |
+| Smoke test UI di xvfb, hanya dengan URI test driver (20 Desember 2026) | 148 dari 148 cek lolos: menu, jendela dan menu File-nya, 12 hasil Host Check, status sibuk/gagal/nonaktif/menghubungkan, dan siklus hidup jendela. Tidak ada `HostFS` yang dibuat |
+
+Uji mutasi gelombang 2a dan S1, di salinan scratch: verifier ulang gelombang 2a menangkap 87 dari 92 mutan (5 sisa: 1 batas `kept_workers()` yang terdokumentasi, dan 4 yang dicatat sebagai RV-1 sampai RV-3); agen S1 110 dari 111 (1 ekuivalen), dan setelah perbaikan S1 59 dari 59; verifier S1 21 dari 35 (keamanan) dan 21 dari 31 (tes), dengan semua sisa ditutup di perbaikan S1; HostFS 146 dari 150 (4 ekuivalen). Perbaikan HERM-1-LOG: agen 13 dari 13, verifier 16 dari 17 (1 ekuivalen dalam pemakaian fixture).
+
+Uji mutasi gelombang implementasi 1, oleh verifier terpisah di salinan scratch: W1 56 dari 71 mutan tertangkap (3 ekuivalen, 12 celah tes yang dibawa ke perbaikan W1); W3 46 dari 54 (8 sisa dibawa ke perbaikan W3), dan 317 mutan agen W3 diperiksa ulang; profil 17 dari 21 mutan baru verifier (4 sisa dibawa ke W0); HostFS 145 dari 150, dan fuzz terhadap kernel tanpa pelanggaran.
+
+Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah di salinan scratch, bukan oleh koordinator: profil 198 dari 200 mutan tertangkap (2 lainnya ekuivalen); HostFS 99 dari 100 (1 ekuivalen), ditambah fuzz diferensial 2×1000 pohon direktori yang dibandingkan dengan perilaku kernel tanpa satu pun pelanggaran; tes UI semua daftar mutasi tertangkap. Semua ini tes sintetis, bukan verifikasi di hardware.
+
+## Fase 0: Persiapan
+
+- [x] Fork virt-manager dengan remote `upstream` (basis commit `12909e1ef`, setelah v5.1.0).
+- [ ] Buat repo blueVM sendiri dan push sebagai `origin`. Repo sudah dibuat pemilik: https://github.com/multi-moon-project/bluevm (masih kosong saat dicek 21 Desember 2026). Semua tes lolos di gerbang koordinator 21 Desember 2026 (hanya 5 kegagalan lingkungan yang sudah dikenal); push menunggu identitas git (nama dan email) dari pemilik.
+- [x] Siapkan Linux untuk pengembangan: dipakai WSL2 Ubuntu 26.04 di Windows (bukan Fedora), dengan Python 3.14, libvirt 12.0.0, pytest, pylint, meson, dan xvfb. Ini cukup untuk tes dengan test driver.
+- [x] Baseline tes upstream:
+  - [x] pytest: 607 lolos, 5 gagal karena lingkungan (4 tes butuh program `cpio`, 1 tes tidak cocok dengan versi osinfo-db), 4 dilewati.
+  - [x] `meson test`, dijalankan 20 Desember 2026 di tree blueVM: codespell lolos. pytest gagal karena 5 kegagalan lingkungan yang sama. pylint gagal hanya di file upstream yang tidak diubah blueVM: modul dogtail dan pyatspi tidak terpasang, plus 2 peringatan di `tests/uitests/lib/_node.py` dan `virtManager/lib/testmock.py`.
+  - [x] Menjalankan aplikasi dari source dengan test driver, lewat smoke test UI di xvfb.
+- [~] Pelajari kode upstream: sudah ada peta kode untuk node device, capabilities, pembuatan XML guest, infrastruktur tes, dan UI (jendela utama dan host). Alur `createvm.py` dan `addhardware.py` belum dipelajari secara mendalam.
+
+## Fase 1: Kerangka kode blueVM
+
+- [x] Subpaket `virtinst/bluevm/` dan `virtManager/bluevm/` dengan `meson.build`, didaftarkan lewat `subdir('bluevm')`.
+- [x] Menu **blueVM** (di antara View dan Help) yang membuka jendela blueVM.
+  - Menu disisipkan lewat kode Python saat aplikasi berjalan, bukan dengan mengedit `ui/manager.ui`, supaya merge dari upstream tetap ringan.
+  - Titik sambung di `virtManager/manager.py` hanya 2 baris bertanda `# blueVM:`.
+  - Jendela blueVM: satu jendela per koneksi, berisi tab (sekarang baru tab Host Check), dan menutup sendiri saat koneksinya dihapus.
+- [x] File tes `tests/test_bluevm_*.py` pertama sudah berjalan.
+
+## Fase 2: Deteksi hardware dan Host Check
+
+- [x] Parsing `<iommuGroup>` dan kelas PCI lewat subclass di `virtinst/bluevm/detect.py`, tanpa mengubah `virtinst/nodedev.py`.
+- [x] Klasifikasi GPU: NVIDIA (`0x10de`) dan iGPU (Intel `0x8086` atau AMD `0x1002`). Kelas PCI diambil dari `<class>`, dengan cadangan dari sysfs khusus untuk koneksi lokal.
+- [x] Penilaian IOMMU group GPU, mengikuti aturan kernel VFIO (HC-4, lihat [Catatan GPU NVIDIA](ARSITEKTUR.md#catatan-gpu-nvidia)):
+  - **Siap:** perangkat lain di group hanya bridge (PCI bridge, atau host bridge tanpa driver seperti "PCIe Dummy Host Bridge" di AMD), atau perangkat yang dipegang `vfio-pci` atau `pci-stub`. Perangkat lain tanpa driver tidak menghalangi, tapi diberi peringatan.
+  - **Bermasalah:** ada perangkat yang dipakai driver host lain, atau perangkat yang tidak dikenal di group.
+  - **Tidak ada:** IOMMU mati.
+- [x] Logika Host Check dengan status OK / peringatan / error / info dan saran perbaikan. Pemeriksaannya:
+  - KVM. Kalau QEMU untuk x86_64 belum terpasang, sarannya memasang QEMU.
+  - Nested virtualization, yang dibutuhkan VBS/HVCI di Windows.
+  - IOMMU dan modul `vfio-pci`.
+  - Hugepages.
+  - Firmware UEFI dengan Secure Boot (butuh libvirt 7.2 atau lebih baru), dan TPM 2.0.
+  - SPICE untuk Looking Glass: grafis SPICE dan channel `spicevmc` di domcaps.
+  - iGPU: ada driver dan menjadi primary display.
+  - GPU NVIDIA dan IOMMU group masing-masing GPU NVIDIA. Kalau libvirt tidak memberi data PCI, hasilnya peringatan, bukan error "GPU tidak ada".
+  - Kebijakan host lokal yang sama dengan perencana CPU (`hostfs.local_hostfs()`): file host hanya dibaca untuk koneksi lokal yang bukan test driver. `run_host_checks()` juga menerima `vmmConnection` dari UI.
+  - Ringkasan status (`summarize()`) ada di modul yang sama tanpa GTK, untuk UI dan nanti `bluevm-host check`.
+- [x] Data uji `tests/data/testdriver/bluevm-gpu.xml` (iGPU Intel, GPU NVIDIA siap, GPU NVIDIA kedua yang satu group dengan controller USB), `bluevm-noiommu.xml` (IOMMU mati), dan `bluevm-amd.xml` (platform AMD dengan dummy host bridge dan GPP bridge satu group dengan GPU NVIDIA, ID produk karangan).
+- [x] Tes `tests/test_bluevm_detect.py` dan `tests/test_bluevm_hostcheck.py`. Host palsu dibuat di folder sementara. Sistem file asli tidak dibaca, juga saat tes upstream yang menghapus `VIRTINST_TEST_SUITE` ikut dijalankan dalam sesi yang sama (HERM-1 sudah diperbaiki).
+- [x] Halaman **Host Check** di UI:
+  - Tiap pemeriksaan tampil dengan ikon status, judul, detail, dan saran perbaikan. Pembaca layar mendapat nama dan deskripsi tiap baris.
+  - Ada ringkasan status dan tombol **Run Again**. Ringkasan menyebut pemeriksaan yang tidak bisa diselesaikan, jadi "No problems found." hanya muncul kalau semua pemeriksaan OK.
+  - Pemeriksaan berjalan di thread latar sehingga UI tidak macet, dan berjalan otomatis saat koneksi selesai tersambung kalau halamannya sedang terbuka.
+  - Diuji dengan `tests/test_bluevm_ui.py` (logika UI tanpa widget sungguhan) dan smoke test dengan test driver di xvfb.
+- [ ] Verifikasi akhir di hardware baru.
+
+## Fase 3: Wizard VM passthrough
+
+- [x] `virtinst/bluevm/plan.py` dan `topology.py`:
+  - Pembagian RAM: default 24 GB, seimbang 16 GB, hugepages 2 MB atau 1 GB.
+  - CPU pinning dari `<host><topology>` dan cache L3. Intel hybrid: VM di P-core, host di E-core. AMD dengan beberapa domain L3 (CCD pada Zen 3 ke atas): VM di domain dengan L3 terbesar. Selain itu, termasuk AMD Zen/Zen+/Zen 2 (family 17h), host menyimpan core yang memuat CPU 0. Strategi bisa dipaksa lewat `plan_cpus(strategy=...)`.
+  - Lewat koneksi remote atau test driver, P-core dan E-core tidak bisa dibedakan, jadi rencana untuk CPU Intel membawa peringatan.
+- [x] `virtinst/bluevm/profile.py` membangun XML sesuai [konfigurasi VM target](ARSITEKTUR.md#konfigurasi-vm-target):
+  - q35, UEFI dengan Secure Boot (kunci terdaftar), SMM, dan TPM 2.0 CRB.
+  - `host-passthrough`, hugepages, vCPU pinning, dan `emulatorpin`.
+  - Semua fungsi GPU sebagai hostdev `managed='no'` (O-W17, W0), juga pada kartu dengan lebih dari dua fungsi. libvirt tidak melepas GPU dari driver host saat VM start dan tidak mengembalikannya saat VM berhenti, jadi GPU harus sudah terikat ke `vfio-pci` sejak boot (D-01). Bila belum, libvirt menolak menyalakan VM (belum diverifikasi di hardware, H-10).
+  - SPICE dan shared memory Looking Glass; video `none`, atau `vga` saat instalasi.
+  - Input virtio dan `memballoon none`.
+  - Perangkat default upstream yang tidak dibutuhkan tidak ditambahkan (usbredir, tablet, console, RNG, QXL, dan sound card default). Dengan Looking Glass, VM mendapat sound card ich9 dengan audio SPICE (PROF-8).
+- [x] Opsi ISO Windows dan ISO virtio-win sebagai CD-ROM SATA di pembuat XML profil.
+- [x] Pembuat XML profil tidak membuat atau mengubah storage pool (PROF-1). Path yang tidak ada ditolak dengan pesan sesuai jenis filenya (PROF-2). Kalau QEMU tidak mendukung SPICE, XML tidak dibuat (PROF-3). RAM di bawah 4 GiB, vCPU kurang dari 2, atau ISO Windows tanpa ISO virtio-win menghasilkan peringatan di `BlueVMGuest.warnings` (PROF-4, PROF-5).
+- [x] Penanda `<metadata>` blueVM (`<bluevm:vm version="1" profile="..."/>`) yang bisa dibaca ulang. Atribut `profile` berisi `custom` kalau RAM VM tidak sama dengan ukuran preset, dan versinya dibaca dengan `marker_version()` (PROF-6, PROF-7).
+- [x] Tes pembanding XML di `tests/data/bluevm/compare/`:
+  - `profile-default.xml`: CPU 8 core/16 thread menjadi 14 vCPU, RAM 24 GB.
+  - `profile-install.xml`: CPU hybrid menjadi 16 vCPU, RAM 16 GB, disk, dan 2 ISO.
+  - Keduanya diterima oleh test driver libvirt, dan dites di kedua backend XML (PROF-9).
+- [ ] Wizard di `virtManager/bluevm/`: pilih ISO, pilih profil, dan tampilkan ringkasan RAM, CPU, dan GPU sebelum VM dibuat. Catatan dari review:
+  - [x] Rancangan final selesai 21 Desember 2026: [docs/rancangan/FASE3-WIZARD.md](rancangan/FASE3-WIZARD.md). Isinya model murni tanpa GTK (`virtinst/bluevm/wizard.py` dan `provisioning.py`), jendela wizard dan tab Setup GTK, serta provisioning yang bisa dilanjutkan setelah reboot (instalasi Windows, driver resmi NVIDIA/virtio, Looking Glass, validasi Secure Boot/TPM/VBS/HVCI yang dilaporkan pengguna, finalisasi perangkat). Sudah direview untuk keselamatan/UX dan kemampuan uji: 45 temuan, 43 diterima, 2 diterima sebagian. Butir T0, `compatibility.py`, dan opsi hidden KVM/vendor ID/SMBIOS/timing di ROADMAP Fase 3 tidak termasuk.
+  - Urutan implementasi (status 21 Desember 2026):
+    - [x] W0: hostdev GPU `managed='no'` (O-W17, disetujui pemilik 21 Desember 2026). Diimplementasikan dan lulus tes sintetis: setiap hostdev PCI dari setiap build profil memakai `managed='no'`, yaitu build default, instalasi, tanpa Looking Glass dan jaringan, koneksi remote, serta kartu empat fungsi di domain, bus, dan slot lain. XML yang disimpan test driver libvirt tetap `managed='no'`, juga XML live setelah start dan setelah stop. Kelima file pembanding (`profile-default.xml`, `profile-install.xml`, `wizard-install.xml`, `wizard-final.xml`, `wizard-final-direct.xml`) hanya berbeda di `managed`. Sisa temuan profil ronde 4 (F1-F4) ikut ditutup, dan temuan verifier W0 (1 minor, 4 nit) ditutup di perbaikan lanjutan gelombang 2a. Tes profil 278 menjadi 344. W0 dijalankan sebelum W2, bukan setelah W6 seperti di rancangan, supaya bagian berikutnya langsung dibangun di atas `managed='no'`. Penolakan start oleh libvirt saat kartu belum terikat ke `vfio-pci` belum diverifikasi di hardware (H-10).
+    - [x] W1: inti provisioning (`provisioning.py`), murni tanpa GTK. Diimplementasikan dan lulus tes sintetis di gelombang 1 (214 tes; 50 mutan agen tertangkap). Verifier terpisah menemukan 2 major, 6 minor, dan 2 nit; uji mutasinya menangkap 56 dari 71 mutan. Dua major: tombol Start Over muncul pada VM yang diadopsi lewat **Set Up This VM** walaupun Windows sudah terpasang, sehingga TPM dan NVRAM bisa ikut terhapus; dan setelah **Restore Setup Display** pada VM adopsi, Finalize dan Restore hilang. Perbaikan W1 dan perbaikan lanjutannya (gelombang 2a):
+      - Record adopsi tidak pernah mengizinkan Start Over.
+      - Start Over hanya ditawarkan selama record hanya berisi langkah sebelum "Windows finished installing" (`start-install`, `boot-from-dvd`, `storage-driver`). Jadi tombol itu tidak muncul lagi setelah centang `windows-installed` dicabut sementara jawaban sesudahnya tetap ada, atau setelah Restore Setup Display.
+      - `discard_vm` juga memeriksa record yang tersimpan di VM, sehingga record usang dari jendela lain tidak menghapus apa pun. Rollback Create tanpa record hanya menghapus VM tanpa record atau dengan record baru dari Create.
+      - Restore Setup Display pada record tanpa layar setup menyimpan layar itu lebih dulu, jadi Finalize dapat mematikannya lagi.
+      - Kesalahan apa pun saat post-check memicu rollback dengan satu `ActionError`.
+
+      265 tes provisioning. Semua mutan W1 di bagian 6.8 rancangan, 12 mutan sisa verifier gelombang 1, dan 7 mutan sisa verifier perbaikan W1 tertangkap. Status: diimplementasikan dan lulus tes sintetis; belum diverifikasi di hardware. Sisa nit RV-3 dan RV-4 dicatat di [Bug dan temuan review](#bug-dan-temuan-review).
+    - [ ] W2: model pembuatan VM (`wizard.py`), murni tanpa GTK.
+    - [x] W3: infrastruktur tes GTK (`tests/bluevm_gtkstub.py`, aturan di `tests/conftest.py`, `tests/test_bluevm_gtkguard.py`). Diimplementasikan di gelombang 1: tes UI 26 menjadi 48 tanpa satu pun tes lama yang dilemahkan, ditambah 5 tes penjaga tanpa GTK. Verifier terpisah: 21 dari 22 butir terpenuhi, 46 dari 54 mutan tertangkap, 3 minor dan 5 nit, semuanya soal kelengkapan tes (tidak ada bug produk). Dua ronde perbaikan W3 di gelombang 2a menutup semuanya: penjaga fungsi worker sekarang juga menangkap impor langsung dan salinan fungsi worker di modul GTK, dan widget pengganti mengikuti fakta GTK 3.24.52 dari probe Xvfb. Tes UI dan penjaga 63, lolos di kedua backend XML; uji mutasi agen 91 dari 92 tertangkap (1 sisa adalah batas closure yang terdokumentasi). Status: lulus tes sintetis; belum dijalankan di Fedora. Sisa nit RV-1 dan RV-2 dicatat di [Bug dan temuan review](#bug-dan-temuan-review).
+    - [ ] W4: jendela wizard (`virtManager/bluevm/wizard.py`, `ui/bluevm-wizard.ui`).
+    - [ ] W5: tab Setup dan menu (`virtManager/bluevm/setup.py`, `ui/bluevm-setup.ui`).
+    - [ ] W6: panduan wizard untuk pengguna dan pembaruan ARSITEKTUR.
+  - Tampilkan peringatan dari `MemoryPlan.warnings`, `CPUPlan.warnings`, dan `BlueVMGuest.warnings`, serta tawarkan pilihan strategi CPU.
+  - Pastikan QEMU bisa membaca disk dan ISO yang dipilih (`DeviceDisk.check_path_search` dan `fix_path_search`). `build_guest()` tidak melakukannya karena bisa mengubah ACL.
+  - Di koneksi remote, disk dan ISO dipilih dari storage pool, karena path biasa ditolak.
+- [ ] Uji nyata di hardware baru: Windows 11 boot dengan GPU NVIDIA dan driver resmi.
+
+## Fase 4: Helper host `bluevm-host` dan hook libvirt
+
+- [x] Rancangan rinci selesai 21 Desember 2026: [docs/rancangan/FASE4-BLUEVM-HOST.md](rancangan/FASE4-BLUEVM-HOST.md), dengan fakta platform bersumber di [docs/rancangan/FASE4-FAKTA-PLATFORM.md](rancangan/FASE4-FAKTA-PLATFORM.md). Implementasi dan tesnya dikerjakan di Windows/WSL dengan root palsu dan perintah tiruan; uji di host Fedora asli menyusul setelah Fedora terpasang.
+  - [x] Peta integrasi kode (cara upstream memasang program CLI, `HostFS`, Host Check, penanda metadata profil, konvensi tes) dan riset fakta platform dari sumber primer (parameter IOMMU, grubby/BLS di Fedora, pilihan pengikatan VFIO, hook libvirt, hugepages, polkit/pkexec, penulisan aman di `/etc`).
+  - [x] Desain v1, termasuk keputusan D-01. Pilihannya: GPU passthrough diikat ke vfio-pci sejak boot lewat `modprobe.d` dan initramfs (perintah baru `setup-vfio`/`remove-vfio`), sehingga nouveau tidak pernah memegang kartu dan libvirt tidak perlu melepas driver saat VM menyala. `mutter-device-ignore` ditunda ke Fase 6 karena risikonya masih tinggi. Ditambah cek read-only driver tiap fungsi GPU dan node `/dev/dri`.
+  - [x] Review keamanan operasi root (34 temuan, 1 blocker: pkexec bisa menjangkau `--connect`) dan review kemampuan uji (26 temuan), lalu revisi final v2. Semua 60 temuan punya tanggapan: 57 diterima, 3 diterima sebagian dengan alasan. Perubahan utama: opsi `--connect` dihapus (root hanya memakai `qemu:///system`), wrapper khusus untuk program yang berjalan sebagai root, guard di hook yang menolak VM memakai storage, keyboard, atau GPU tampilan milik host, serta cek SELinux tanpa pernah menyarankan mode permissive atau boolean.
+  - [x] Verifikasi silang rancangan v2 (21 Desember 2026): apakah perbaikan tiap temuan benar-benar tertulis di teks rancangan, bukan hanya di tabel tanggapan. Hasilnya, rancangan belum siap diimplementasikan apa adanya:
+    - Keamanan: 12 dari 21 temuan beres, 9 baru sebagian. Temuan baru yang serius: guard hook belum mengenali disk libvirt `type='nvme'`, yang bisa membuat libvirt mengambil seluruh kontroler NVMe tempat Fedora terpasang. Ada juga 7 temuan minor baru, misalnya keyboard Bluetooth yang belum dikenali sebagai input host.
+    - Kemampuan uji: 4 dari 13 temuan beres, 9 baru sebagian (termasuk blocker T-01: pengaman `RealRunner` masih bisa terlewati). Ada 12 temuan baru, 5 di antaranya major.
+  - [x] Revisi v3 untuk menutup 38 butir terbuka itu, lalu verifikasi ulang. Ketiga putaran dan putaran tindak lanjut selesai 21 Desember 2026: ke-38 butir beres, 4 minor sisa ronde 3 ditutup, dan rancangan diselaraskan dengan `managed='no'` (O-W17). Verifier putaran terakhir masih menemukan 6 minor, semuanya di bagian S3, S5, S7 dan checklist uji hardware (aturan "restart dulu" di cek #5 setelah rollback, urutan langkah checklist, kernel cadangan, catatan pratinjau rollback). Putaran rancangan berikutnya (dua putaran, selesai 21 Desember 2026) menutup keenam minor itu beserta temuan verifikasi keenam. Verifikasi ketujuh tidak menemukan blocker atau major, jadi review rancangan berhenti di sini sesuai aturan kecepatan. Sisa 5 minor dan 19 nit dicatat di [bagian 19.6 rancangan](rancangan/FASE4-BLUEVM-HOST.md#196-open-after-the-seventh-verification), masing-masing dengan bagian yang memperbaikinya (S2, S3, S5, S7, S11, dan checklist uji hardware). Kedua verifier memastikan bagian kontrak S1 sama persis dengan salinan yang dibekukan.
+  - [x] Bagian rancangan yang dipakai S1 dinyatakan stabil, jadi S1 dimulai dari salinan rancangan yang dibekukan (21 Desember 2026).
+- [ ] Implementasi per bagian, urutan penggabungan S1 → S2/S3/S6 → S5 → S7 → S8 → S4 → S9 → S12 → S11 (status 21 Desember 2026):
+  - [x] S1: kerangka CLI, `bluevm-host check`, wrapper root, kebijakan polkit, entri tmpfiles, dan baris paket, bersama tes registrasi gabungan (Fase 4 dan wizard) dan 4 nit `hostfs.py` dari ronde 4. Selesai 21 Desember 2026 dan lulus tes sintetis: `check` dengan keluaran teks dan JSON (format 1) dan exit code 0, 4, atau 5; wrapper `/usr/bin/bluevm-host` dari template dengan `@PYTHON@ -IB`; kebijakan polkit 9 aksi `auth_admin`; `/usr/lib/tmpfiles.d/bluevm.conf`; dan tiga baris `%files`. Kontraknya tercatat di [ARSITEKTUR](ARSITEKTUR.md#kontrak-helper-host-dan-akses-file-host). Belum dijalankan: `pkexec` sungguhan dan `check` di Fedora asli. Sisa terbukanya ada di [Bug dan temuan review](#bug-dan-temuan-review).
+  - [ ] S2: inspeksi host read-only dan cek inti (boot, parameter IOMMU, SELinux, Secure Boot, layanan libvirt). Termasuk R7-T-02 dan R7-T-03 (alasan entri boot default tidak terbaca) dari [bagian 19.6 rancangan](rancangan/FASE4-BLUEVM-HOST.md#196-open-after-the-seventh-verification).
+  - [ ] S3: penulisan file yang aman, riwayat transaksi, dan `rollback`. Termasuk R7-T-08, R7-T-09, R7-T-12 dan teks retensi R7-H-02 dari bagian 19.6 rancangan.
+  - [ ] S6: hook libvirt (`qemuhook.py`) dengan guard perangkat host.
+  - [ ] S5: `setup-vfio`/`remove-vfio` (keputusan D-01). Termasuk minor R7-H-01, R7-H-02, R7-H-03, R7-T-01, R7-T-02 dan nit S5 dari bagian 19.6 rancangan.
+  - [ ] S7: `install-hooks`/`remove-hooks`. Termasuk R7-H-03, R7-T-11 dan R7-T-13 dari bagian 19.6 rancangan.
+  - [ ] S8: `hugepages status|alloc|free`.
+  - [ ] S4: `setup-iommu` (tidak menambah apa pun di AMD; tidak pernah `amd_iommu=on`).
+  - [ ] S9: klien pkexec untuk GUI dan tes kebijakan polkit.
+  - [ ] S12: tes alur ujung ke ujung dengan host tiruan.
+  - [ ] S11: panduan pengguna `docs/BLUEVM-HOST.md` dan pembaruan ARSITEKTUR. Termasuk peringatan R7-H-03: jangan melepas GPU secara manual dengan `virsh nodedev-detach` saat host berjalan.
+  - [ ] S10 (opsional): dialog **Fix...** di GUI.
+  - [ ] S13 (setelah uji hardware): tes ulang dari rekaman keluaran alat asli di Fedora.
+- [~] Program `bluevm-host` dengan perintah `check`, `setup-iommu`, `hugepages alloc|free`, dan `install-hooks`. Baru `check` (S1); perintah lain menyusul di S4, S7, dan S8.
+- [~] Aturan polkit di `data/bluevm/` untuk pkexec. Kebijakan dengan 9 aksi sudah ada (S1); klien pkexec dan tes kesamaan aksi menyusul di S9.
+- [ ] Hook libvirt `qemu.d/bluevm`: alokasi hugepages saat `prepare begin` dan pelepasan saat `release end`, hanya untuk VM bertanda blueVM, tanpa memanggil API libvirt.
+
+## Fase 5: Integrasi Looking Glass
+
+- [ ] Deteksi Looking Glass client dan versinya.
+- [ ] Tombol **Buka layar VM** dan opsi membukanya otomatis.
+- [~] Ukuran shared memory dihitung otomatis dari resolusi. Rumusnya sudah ada di `profile.py`, tapi belum terhubung ke UI.
+- [ ] Modul kernel KVMFR (`/dev/kvmfr0`).
+- [ ] Panduan pemasangan Looking Glass host di Windows.
+
+## Fase 6: Switch GPU dinamis host ↔ VM
+
+- [ ] GPU NVIDIA kembali ke driver `nvidia` saat VM mati, dan pindah ke `vfio-pci` saat VM start.
+- [ ] Periksa proses yang membuka `/dev/nvidia*` sebelum VM start.
+- [ ] Pastikan compositor desktop tidak membuka GPU NVIDIA.
+
+## Profil Desktop Hardware (bagian Fase 3)
+
+**[ ] Belum diimplementasikan.** Rancangan revisi menggantikan fase sampingan yang sebelumnya dibatasi. Kontrak model profil, audit perangkat, provisioning, dan validasi kini bagian Fase 3 serta [arsitektur](ARSITEKTUR.md#profil-desktop-hardware-kontrak-implementasi); validasi aplikasi dan performa menjadi gerbang Fase 7. [Spesifikasi teknis](TEKNIK-DESKTOP.md) menambahkan audit CPUID/timing/firmware/perangkat dan protokol uji Valorant/Vanguard per build; **belum ada hasil hardware atau game yang lulus**.
+
+- [ ] Audit profil dan perangkat akhir, termasuk firmware, topology, storage, GPU multifunction, USB/input, display, dan audio, dengan golden XML dan migrasi berversi.
+- [ ] Wizard menuntun pemasangan Windows, driver resmi, validasi keamanan, finalisasi perangkat, dan pengujian fungsi, serta dapat dilanjutkan sesudah reboot.
+- [ ] Uji Windows 11 dengan Secure Boot, TPM 2.0, VBS/HVCI, Windows Update, dan driver NVIDIA aktif pada hardware acuan.
+- [ ] Ukur CPU/GPU/frame time/latensi terhadap Windows native dan dokumentasikan hasil positif maupun negatif pada setiap skenario yang diuji.
+
+- [ ] T0 inventory/audit provider dan laporan CPUID/timer/firmware/perangkat sebelum tuning; lihat [TEKNIK-DESKTOP.md](TEKNIK-DESKTOP.md#11-urutan-implementasi-dan-deliverable).
+- [ ] Hardware profile v2, fingerprint host, audit perangkat serta opsi dedicated storage/USB berdasarkan gap, versioning, dan golden install/final XML.
+- [ ] Protokol penerimaan Valorant/Vanguard per versi pada hardware+akun pengguna. Tidak boleh ditandai lolos dari validasi XML/game launch saja.
+
+## Fase 7: Profil, rebranding, dan rilis beta
+
+- [ ] Profil siap pakai: Desktop Hardware, AI/CUDA, dan Seimbang. Pembagian memori "Seimbang" sudah ada di perencana. Implementasi Desktop Hardware mengikuti rancangan terpadu Fase 3.
+- [ ] Rebranding penuh: nama aplikasi, ikon, app ID, dan nama paket.
+- [ ] Paket RPM untuk Fedora, lalu DEB atau Flatpak.
+- [ ] Dokumentasi pengguna dalam bahasa Indonesia dan Inggris.
+
+## Bug dan temuan review
+
+Item yang dicentang sudah diperbaiki dan diverifikasi ulang pada 20 Desember 2026. Item itu tetap dicatat di sini sebagai riwayat.
+
+- [x] `hostfs.py`: pengaman "jangan baca host asli saat tes" masih bisa terlewati lewat root `//` atau symlink ke `/`. Diperbaiki: root dibandingkan dengan `os.path.realpath`, dan pengaman juga aktif selama pytest berjalan (`PYTEST_CURRENT_TEST`).
+- [x] `cpulist.py`: masih menerima teks aneh seperti `1_0`, `+3`, atau digit non-ASCII. Diperbaiki: hanya digit ASCII yang diterima.
+- [x] `hostfs.py` (kecil): path dengan `..` bisa keluar dari folder palsu. Diperbaiki: path yang keluar dari root ditolak dengan `ValueError`.
+- [ ] Bug upstream virt-manager, sudah ada sebelum blueVM dan bisa direproduksi tanpa blueVM: menghapus koneksi yang sedang aktif memicu `TypeError` di `vmmManager.conn_state_changed` (`virtManager/manager.py`). Sesuai aturan ARSITEKTUR, perbaikannya sebaiknya dikirim ke upstream.
+- [ ] Bug upstream dengan pola yang sama seperti HC-UI-2. `close()` di `virtManager/host.py` dan `virtManager/manager.py`, serta `_close()` di `virtManager/vmwindow.py`, mengembalikan `None` kalau jendela sudah tersembunyi, sehingga GTK menghancurkan jendela pada permintaan tutup kedua. Di jalur jendela yang masih terlihat, ketiganya mengembalikan `1`.
+  - Sudah direproduksi oleh reviewer di xvfb pada jendela Connection Details (`vmmHost`) upstream tanpa kode blueVM. Setelah dua pesan tutup dari window manager, jendela hancur, dan saat dibuka lagi isinya kosong. Saat aplikasi keluar muncul `AttributeError` di `hoststorage.py` dan `hostnets.py`.
+  - Sesuai aturan ARSITEKTUR, perbaikannya dikirim ke upstream.
+
+Temuan review ulang setelah perbaikan (20 Desember 2026). Perbaikan selesai 20 Desember 2026, diverifikasi oleh verifier terpisah, lalu dijalankan ulang oleh koordinator pada 21 Desember 2026:
+
+- [x] UI-COLLECT (besar) `tests/test_bluevm_ui.py`: tanpa GTK 3, file ini gagal diimpor dan pytest berhenti saat koleksi, sehingga **tidak ada satu tes pun** yang berjalan. Ini akan terjadi di CI upstream, yang tidak memasang GTK. Diperbaiki: blok `# blueVM:` di `tests/conftest.py` tidak mengoleksi file ini kalau GTK 3 tidak ada, dan ringkasan pytest menyebut alasannya. Tes lain tetap jalan (317 lolos tanpa GTK).
+- [ ] PROF-FMT (minor, keamanan data) `profile.py`: image disk di luar storage pool hanya dikenali sebagai qcow2 atau raw. Image VirtualBox (VDI) atau VMware (VMDK) dipasang sebagai raw, dan image yang tidak bisa dibaca dipasang tanpa format. Windows Setup di VM bisa menimpa image aslinya. Diperbaiki: header image lokal di luar pool dibaca. qcow2 dan raw dipasang dengan format yang benar. qcow v1, QED, VMDK, VDI, VHD, VHDX, Parallels, Bochs, cloop, UML COW, dan LUKS ditolak dengan saran `qemu-img convert -O qcow2`. ISO dan image yang tidak bisa dibaca juga ditolak dengan pesan sendiri. Celah lanjutan dicatat di bawah sebagai P1–P4.
+- [x] PROF-RBD (nit) `profile.py`: volume pool jaringan (misalnya rbd `pool/volume`) ditolak di koneksi lokal. Diperbaiki: URL dicari dulu sebagai volume pool, dan format volume pool jaringan diambil dari libvirt.
+- [x] HOSTFS-SYMLINK (nit) `hostfs.py`: pemeriksaan "path tidak boleh keluar dari folder palsu" hanya melihat teks path, belum mengikuti symlink. Ini hanya berpengaruh ke tes; root asli `/` tidak terdampak. Sebagian diperbaiki: path di-resolve dengan `os.path.realpath` dan dibandingkan dengan root yang di-resolve sekali saat `HostFS` dibuat (6 tes baru). Tersisa H1 dan H3 di bawah. Selesai di ronde 2: `HostFS` kini memakai pembaca symlink sendiri yang berjalan per komponen dan tidak bergantung pada versi Python. Uji acak verifier pada 1000 susunan folder, dibandingkan dengan kernel, tidak menemukan satu pun jalan keluar dari root.
+- [x] UI-WIRING (nit) `tests/test_bluevm_ui.py`: tiga perbaikan UI (deskripsi pembaca layar, ringkasan status, menu Quit) belum dijaga tes. Membatalkan salah satunya tidak membuat tes gagal. Diperbaiki: 4 tes baru dan 2 tes yang ditulis ulang dengan widget pengganti. Ketiga mutasi asli dan 34 variannya tertangkap.
+
+Temuan verifier perbaikan (21 Desember 2026). Diperbaiki di ronde 2, lalu diverifikasi verifier terpisah:
+
+- [x] P1 (minor, keamanan data) `profile.py`: volume di dalam storage pool tidak dicek header-nya. libvirt melaporkan VHDX, deskriptor VMDK, dan volume LUKS sebagai raw, sehingga volume itu bisa dipasang sebagai raw. Diperbaiki: volume file lokal yang dilaporkan raw atau tanpa format dicek header-nya kalau bisa dibaca; volume terenkripsi ditolak untuk semua peran; volume yang tidak bisa dibaca (misalnya milik root) tetap memakai format dari libvirt.
+- [x] P2 (nit) `tests/test_bluevm_profile.py`: 5 mutan pembaca header lolos dari tes, misalnya format `unknown` dari libvirt, awal deskriptor VMDK, dan baris CRLF.
+- [x] P3/P4 (nit) `profile.py`: arsip atau image terkompresi (tar, zip, gzip, xz, bzip2, zstd, 7z) dan VHD *fixed* di luar pool dipasang sebagai raw. Folder yang dipilih sebagai ISO menghasilkan CD-ROM `type='dir'`, yang ditolak libvirt saat VM dinyalakan. Diperbaiki: arsip ditolak dengan saran mengekstrak dulu, VHD yang footer-nya hanya di akhir file ditolak, dan folder ditolak sebagai ISO.
+- [x] U1/U2 (nit) `tests/test_bluevm_ui.py`: widget pengganti menerima API GTK apa pun, termasuk yang tidak ada di GTK asli. `_checks_done_cb`, `_set_status`, `_set_busy`, dan `_clear_results` yang asli belum dites. 4 dari 5 mutasi HC-UI-8 belum tertangkap: hasil worker lama ikut tampil, pemeriksaan ulang yang antre hilang, menu blueVM dipasang setelah Help, dan `show()` tidak menaikkan penghitung jendela. Diperbaiki: widget pengganti dicek terhadap kelas GTK asli, metode asli halaman dan jendela ikut dijalankan, dan 88 dari 88 mutasi tertangkap.
+- [x] H1–H5 (nit) `hostfs.py`: di Python < 3.13, `os.path.realpath` berhenti di symlink loop, sehingga loop + `..` + link ke luar masih bisa keluar dari root palsu (H1). Docstring "tidak ada yang dibaca di luar root" tidak tepat, karena `realpath` memeriksa path di luar root (H2). Tes `test_bluevm_hostfs_host_root_unresolved` mematikan pengaman (H3). Belum ada tes bahwa root hanya di-resolve sekali (H4). Byte NUL di path membuat `exists`/`isdir` melempar `ValueError` di root palsu, padahal di root asli hasilnya `False` (H5). Hasil ronde 2: H2, H3, dan H4 diperbaiki. H1 dan H5 sebagian: celahnya tertutup, tapi beberapa mutan belum tertangkap tes dan root palsu masih di-resolve dengan `realpath`. Selesai di ronde 3 (R3-H).
+
+Temuan verifier ronde 2 (21 Desember 2026), diperbaiki di ronde 3 dan dinyatakan beres oleh verifier terpisah:
+
+- [x] R3-P (profil). Keputusan koordinator demi keamanan data: volume pool yang dilaporkan libvirt sebagai raw tapi header-nya qcow2 **ditolak** dengan saran me-refresh pool, bukan dipasang sebagai qcow2. Header yang mungkin ditulis guest tidak boleh menentukan format atau rantai *backing file*. Juga: image qcow2 dengan *backing file* ditolak (blueVM hanya memakai image mandiri), qcow2 terenkripsi (`crypt_method`) ditolak, pesan VHD rusak dibedakan dari VHD *fixed*, dan 6 mutan yang masih lolos dikunci dengan tes.
+- [x] R3-U (tes UI). Minor: status widget pengganti disimpan di atribut publik yang tidak dimiliki widget asli, sehingga kode yang salah tetap lolos tes. Juga: tipe argumen dan `None`, `show_all()` beserta flag `visible` dari `.ui`, nilai kembalian `_checks_done_cb`, `run_checks()` di koneksi yang terputus, serta `_cleanup()` dan `show_instance()` jendela.
+- [x] R3-H (`hostfs.py`). Minor: root yang diganti menjadi symlink setelah `HostFS` dibuat bisa memindahkan pembacaan keluar root; batas lompatan symlink untuk link absolut belum dikunci tes. Juga: mutan resolver yang tersisa, byte NUL dan karakter surrogate yang perilakunya belum seragam, dan root palsu yang masih di-resolve dengan `realpath`.
+
+Hasil ronde 3: profil sekarang juga menolak qcow2 dengan *external data file*; root `HostFS` di-resolve sendiri seperti kernel (tanpa `realpath`) dan dikunci per (st_dev, st_ino) pada pembacaan pertama; tes UI bertambah dari 20 menjadi 26 dan widget pengganti dicek terhadap API PyGObject asli. Tidak ada kode produk UI yang berubah, karena tidak ditemukan bug produk.
+
+Temuan verifier ronde 3 (21 Desember 2026). Dikerjakan di ronde 4 bersama gelombang implementasi pertama:
+
+- [x] R4-P (profil). Minor: penolakan `<backingStore>` sejak ronde 3 ikut menolak volume snapshot LVM, yang sebelumnya diterima, dengan saran yang tidak bisa dipakai di pool logical. Minor: volume file yang dilaporkan libvirt sebagai qcow2 tidak dibaca, sehingga *external data file* di dalamnya tidak terdeteksi, dan header qcow2 tulisan guest kembali dipercaya setelah libvirt memindai ulang pool. Nit: nama pool dalam perintah `virsh pool-refresh` belum di-quote untuk shell, saran refresh untuk versi qcow2 yang tidak dikenali libvirt, dan data uji yang belum membedakan field yang bersebelahan. Sisa temuan R4-P ditutup di W0 (gelombang 2a):
+  - Volume qcow2 lokal yang dapat dibaca harus berheader qcow2 QEMU versi 2 atau 3.
+  - Versi qcow2 lain ditolak juga di luar pool untuk semua peran (versi 1 adalah QCOW v1: ditolak sebagai disk VM, dipakai sebagai raw untuk ISO).
+  - Header yang terlalu pendek untuk field versi dihitung versi 0.
+  - Saran refresh menjadi `virsh -c <URI> pool-refresh --pool=<nama>` yang di-quote untuk shell, di akhir pesan.
+  - Header `QFI` yang tetap dianggap qcow2 oleh probe libvirt ditolak tanpa saran refresh.
+
+  Status: diimplementasikan dan lulus tes sintetis. Perintah `virsh` belum dijalankan karena `virsh` tidak ada di WSL, dan perilaku libvirt/QEMU nyata belum diverifikasi.
+- [x] R4-U (tes UI, 4 nit, dikerjakan di W3). Flag `visible` item submenu belum dicek, urutan dua pengecekan di `_checks_done_cb` belum dikunci tes, widget pengganti menolak `inf`/`NaN` untuk gfloat padahal PyGObject menerimanya, serta tooltip ikon status dan pembungkusan teks di baris hasil belum dicek.
+- [x] R4-H (`hostfs.py`, 7 nit). Separuh `st_dev` dari kunci root dan penolakan symlink pada root yang sudah dikunci belum dikunci tes; beberapa kasus tepi kesamaan dengan kernel dan pengodean nama belum dikunci tes; byte NUL atau surrogate di teks root diterima sebagai root yang belum ada; socket uji bisa gagal di path sementara yang panjang; dan dua catatan docstring (celah folder induk dan inode yang dipakai ulang).
+
+Temuan gelombang 2a, S1, dan gerbang koordinator (21 Desember 2026):
+
+- [x] Verifier W0, W1, dan W3: 2 major dan 6 minor W1, 1 minor dan 4 nit W0, serta 3 minor dan 5 nit W3 diperbaiki. Verifier ulang menyatakan 30 dari 30 butir terpenuhi.
+- [x] Verifier S1 (keamanan, serta kemampuan uji dan konvensi): tidak ada blocker atau major. Semua temuan minor dan nit (S1-SEC-01 sampai S1-SEC-14, F1 sampai F11) ditangani dalam satu ronde. Contohnya: exit code tetap benar saat pembaca output tertutup, pengaman tes menolak tanpa pernah memanggil fungsi asli, dan root palsu harus absolut dan kanonis. F12 dicatat sebagai penyimpangan yang disengaja: `_cpu_vendor()` tetap memakai vendor dari capabilities libvirt bila `/proc/cpuinfo` tidak terbaca. Sesuai kebijakan kecepatan, verifikasi ulang kedua tidak dijalankan karena tidak ada blocker atau major; gantinya gerbang koordinator.
+- [x] HERM-1-LOG (minor, isolasi tes; ditemukan gerbang koordinator). Pada sesi pytest yang ikut mengoleksi `tests/test_urls.py`, modul upstream itu menghapus `VIRTINST_TEST_SUITE` saat diimpor. Tes `bluevm-host` yang berjalan sebagai user biasa lalu menulis log virt-install ke home asli (`~/.cache/virt-manager/bluevm-host.log` di WSL; isinya hanya data host palsu dan test driver, tanpa pembacaan host), dan 3 tes logging S1 gagal. Run pytest biasa tidak terdampak karena `test_urls.py` tidak dikoleksi. Diperbaiki 21 Desember 2026: `isolated(tmp_path)`, isi fixture `bluevm_isolation` di `tests/bluevm_fakes.py`, kini memasang `VIRTINST_TEST_SUITE=1` dan `XDG_CACHE_HOME` per tes (`<tmp_path>-xdg-cache`, yang baru dibuat kalau ada kode yang menulis ke sana) lewat MonkeyPatch yang sama dengan patch lainnya, lalu mengembalikan keduanya saat blok selesai. 4 tes baru di `tests/test_bluevm_fakes.py` mengunci nilai, pemulihan, skenario `test_urls.py`, dan log yang sengaja ditulis ke direktori cache tes. Tidak ada kode produk yang diubah. Agen perbaikan menangkap 13 dari 13 mutan. Verifier terpisah tidak menemukan blocker atau major: 16 dari 17 mutannya tertangkap (1 sisa ekuivalen dalam pemakaian fixture), dan home sementara tetap kosong di sesi HERM-1. Docstring yang menyebut semua tes blueVM berjalan di dalam fixture (F2) dikoreksi koordinator; F1, F3, dan F5 dicatat di sisa terbuka S1 di bawah. Log dan folder `/root/.cache/virt-manager` yang dibuat gerbang pertama di WSL sudah dihapus koordinator.
+- [ ] RV-1 dan RV-2 (nit, tes W3): penolakan *internal child* di widget pengganti dan pembungkus fungsi worker yang bersarang belum dikunci tes. Dibawa ke Fedora.
+- [ ] RV-3 (nit, tes W1): error libvirt saat `discard_vm` membaca record tersimpan belum dikunci tes. Perilaku sekarang sudah benar (error diteruskan sebelum undefine). Dibawa ke Fedora.
+- [ ] RV-4 (nit, rancangan W1): kalau semua jawaban setelah `windows-installed`, lalu `windows-installed` sendiri, dicabut berurutan, Start Over muncul lagi dan konfirmasinya menyatakan Windows belum terpasang. Diputuskan bersama W4/W5: penanda yang menetap, atau teks konfirmasi yang lebih hati-hati (lihat SAF-07 di [rancangan wizard](rancangan/FASE3-WIZARD.md#13-review-disposition)).
+- [x] RV-5 (nit, dokumen): catatan dokumen format disk menyebut qcow2 "versi selain 2 atau 3" ditolak dengan pesan versi, padahal versi 1 dikenali sebagai QCOW v1. Dikoreksi koordinator sebelum teksnya masuk ARSITEKTUR.
+- [ ] Sisa terbuka S1, dibawa ke Fedora:
+  - fixture isolasi baru dipakai modul tes S1; detect, plan, profile, provisioning, ui, dan gtkguard belum. Verifier HERM-1-LOG (F3, minor, sudah ada sebelum perbaikan): dalam sesi yang ikut mengoleksi `tests/test_urls.py`, 772 tes di keenam modul itu berjalan tanpa mode tes dan tanpa `XDG_CACHE_HOME` sementara. Saat ini tidak ada yang menulis ke home, tapi jalur kode baru ke `cli.setupLogging()` atau `make_scratchdir()` akan menulis ke home asli. Pilihannya: modul itu memakai fixture isolasi (atau fixture ringan yang hanya memasang kedua variabel), atau hook di blok blueVM `tests/conftest.py`;
+  - aturan POTFILES gabungan menolak file `ui/bluevm-*.ui` tanpa teks terjemahan sampai bagian 6.7 rancangan wizard dan bagian 12.3 rancangan Fase 4 diselaraskan;
+  - kebijakan polkit memuat 9 aksi, sedangkan `SUBCOMMANDS` baru berisi `check`; S9 menambah tes kesamaan;
+  - peringatan SEC-17 muncul dua kali di stderr pada run `--debug` teks (kosmetik);
+  - verifier HERM-1-LOG F1 (nit): belum ada tes bahwa `isolated()` bersarang yang badannya melempar exception tetap memulihkan kedua variabel (perilakunya sudah benar, dan dalam pemakaian fixture mutannya ekuivalen);
+  - verifier HERM-1-LOG F5 (nit): direktori cache tes berada di luar root palsu hanya karena konvensi; `fake_root()` belum menolak root di atas `tmp_path`.
+
+Temuan minor dari review adversarial (kode ID dipakai di catatan review):
+
+- [x] HC-2 `hostcheck.py`: kalau libvirt tidak memberi data PCI, atau datanya tanpa kelas PCI, Host Check melaporkan GPU hilang dan menyarankan memasang ulang kartu. Diperbaiki: hasilnya peringatan dengan saran memasang driver node device libvirt, atau memakai libvirt 5.2 ke atas untuk kelas PCI.
+- [x] HC-3 `hostcheck.py`: kalau QEMU untuk x86_64 belum terpasang, saran yang muncul malah mengaktifkan VT-x/AMD-V di BIOS. Diperbaiki: sarannya memasang QEMU lalu me-restart libvirt.
+- [x] HC-4 `detect.py`: aturan IOMMU group lebih ketat dari aturan kernel VFIO. Perangkat tanpa driver di group yang sama, misalnya "PCIe Dummy Host Bridge" di platform AMD, membuat GPU dilaporkan ERROR padahal VM tetap bisa jalan. Ini relevan untuk hardware acuan. Diperbaiki mengikuti aturan kernel VFIO, dan penyimpangan dari ROADMAP Fase 2 dicatat di [ARSITEKTUR](ARSITEKTUR.md#penyimpangan-dari-roadmap).
+- [x] TP-1 `plan.py`: strategi L3 ikut aktif di APU Zen 2 dengan satu CCD (satu L3 per CCX), sehingga VM tidak bisa diberi lebih banyak core. Ryzen 5 5500GT (Zen 3, satu L3) tidak terdampak. Diperbaiki: AMD family 17h tidak lagi dipisah per L3.
+- [x] PROF-1 `profile.py`: pembuat XML membuat storage pool permanen yang autostart di host, bahkan kalau pembuatan XML akhirnya gagal. Diperbaiki: pembuat XML tidak membuat, menyalakan, atau me-refresh storage pool.
+- [x] PROF-3 `profile.py`: grafis SPICE dan channel `spicevmc` tetap ditulis walaupun domcaps menyatakan QEMU tidak mendukung SPICE. Diperbaiki: XML tidak dibuat dan muncul pesan error. Host Check juga punya pemeriksaan SPICE.
+- [x] HC-UI-1 `virtManager/bluevm/hostcheck.py`: ringkasan menampilkan "No problems found." dengan ikon OK padahal pemeriksaan tidak dijalankan. Diperbaiki: ringkasan menyebut jumlah pemeriksaan yang tidak bisa diselesaikan, dengan ikon info.
+- [x] HC-UI-2 `virtManager/bluevm/window.py`: permintaan tutup kedua pada jendela yang sudah tersembunyi menghancurkan jendela, sehingga membukanya lagi menampilkan jendela kosong. Diperbaiki: jendela hanya disembunyikan, juga lewat tombol X.
+- [x] HERM-1 tes: pengaman `HostFS` mati kalau `tests/test_urls.py` atau `tests/test_inject.py` dari upstream ikut dijalankan dalam satu sesi pytest, karena keduanya menghapus variabel `VIRTINST_TEST_SUITE`. `test_local_host_policy` lalu membaca host asli. Diperbaiki: tes memasang pengganti `HostFS` sebelum pemanggilan pertama, dan pengaman juga aktif lewat `PYTEST_CURRENT_TEST`.
+- [x] CB-2 `README.md`: status masih menyebut kode identik dengan upstream, dan tabel dokumen belum memuat PROGRESS.md. Diperbaiki 20 Desember 2026: status dan tabel dokumen diperbarui.
+- [x] CB-1 `PROGRESS.md`: item codespell di [Butuh keputusan pemilik](#butuh-keputusan-pemilik) salah. Sudah dikoreksi.
+
+29 temuan nit lainnya, dikelompokkan per bagian:
+
+- [x] Host Check: teks dan saran yang kurang tepat, kalimat jamak tanpa `ngettext`, serta fungsi yang gagal kalau diberi `vmmConnection` alih-alih koneksi virtinst (HC-1, HC-5 sampai HC-8, CB-4). Diperbaiki.
+- [x] Perencana: pembulatan yang bertentangan dengan ambang peringatan, pesan "0 core", model CPU offline yang tidak seperti libvirt asli, dan CPU hybrid tanpa SMT (TP-2 sampai TP-5). Diperbaiki beserta CB-3: setiap baris `plan.py` dan `topology.py` tersentuh tes.
+- [x] XML profil: pesan error, belum ada cek minimum Windows 11, disk virtio tanpa ISO virtio-win, penanda profil, tidak ada perangkat suara untuk audio Looking Glass, dan tes yang hanya berjalan di satu backend XML (PROF-2, PROF-4 sampai PROF-9). Diperbaiki.
+- [x] UI: teks dialog, aksesibilitas, nama file `ui/bluevm.ui` yang tidak sesuai pola `ui/bluevm-*.ui`, dan belum ada tes UI di repo (HC-UI-3 sampai HC-UI-8). Diperbaiki: file jendela sekarang `ui/bluevm-window.ui`, jendela punya menu File, dan `tests/test_bluevm_ui.py` menguji logika UI tanpa widget sungguhan.
+- [x] Tes dan konvensi: kebijakan host lokal untuk URI default, dua implementasi kebijakan host lokal yang berbeda, satu jalur kode tanpa tes, dan tabel lokasi file di ARSITEKTUR (HERM-2, HERM-3, CB-3, CB-6). Diperbaiki: Host Check dan perencana CPU memakai satu kebijakan (`hostfs.local_hostfs()`), yang juga mengenali test driver lewat URI default.
+- [x] CB-5 `PROGRESS.md`: kalimat bahwa hardware PC tidak dibaca sama sekali bertentangan dengan pemeriksaan read-only. Sudah dikoreksi.
+- [ ] CB-7: perubahan nama `README.md` upstream menjadi `README.virt-manager.md` akan konflik setiap kali README upstream berubah. Ini butuh keputusan pemilik (lihat di bawah).
+
+## Keterbatasan yang diketahui
+
+- Semua data uji sintetis. Belum ada yang diuji di hardware nyata.
+- Test driver libvirt 12 membuang elemen `<driver>`, jadi pembacaan nama driver hanya diuji dengan string XML dan folder sysfs palsu.
+- GPU diskrit AMD atau Intel ikut dihitung sebagai "iGPU", sesuai definisi di ROADMAP.
+- Strategi CPU berbasis L3 memberi VM satu blok L3 saja. Ini konservatif untuk CPU dengan 4 CCD atau lebih.
+- Topologi guest selalu 1 socket dan 1 die.
+- XML hanya menulis `<hugepages/>`, jadi rencana hugepages 1 GB membutuhkan `default_hugepagesz=1G` di host.
+- Fitur Hyper-V tambahan mengikuti default upstream, yang bergantung pada host (domcaps dan vendor CPU).
+- Fungsi-fungsi GPU ditempatkan di root port PCIe guest yang terpisah, bukan dalam satu slot multifunction.
+- Pemeriksaan firmware Secure Boot bergantung pada enum `secure` di domcaps. Belum dipastikan apakah itu berarti firmware secboot sudah terpasang di setiap versi libvirt.
+- Kode GTK hanya dites tanpa widget sungguhan: `tests/test_bluevm_ui.py` menguji teks, handler, dan file `.ui` dengan objek pengganti. Perilaku widget asli baru diverifikasi lewat smoke test di xvfb di luar repo, karena dogtail dan pyatspi untuk `tests/uitests` tidak terpasang.
+- `tests/test_bluevm_ui.py` butuh GTK 3. Tanpa GTK 3 file itu tidak dikoleksi dan ringkasan pytest menyebut alasannya, sehingga tes lain tetap jalan. Workflow CI upstream (`.github/workflows/ci.yml`, Fedora) tidak memasang GTK 3, jadi 15 tes UI tidak berjalan di sana (lihat [Butuh keputusan pemilik](#butuh-keputusan-pemilik)).
+- `tests/test_checkprops.py` upstream tidak bisa lolos di WSL ini. 7 properti XML dan 7 opsi CLI upstream hanya dites oleh 2 tes `test_cli` yang dilewati karena libvirt 12.0.0 lebih lama dari 12.1.0 dan 12.7.0.
+- Ikon status mengikuti tema GTK. Tema Adwaita baru tidak punya `emblem-default`, jadi dipakai ikon cadangan.
+- Ukuran jendela blueVM belum disimpan antar sesi.
+
+## Lingkungan pengembangan dan cara membatalkannya
+
+- Tes dijalankan di WSL2 Ubuntu 26.04, karena `virtinst` tidak bisa diimpor di Windows.
+- Paket WSL yang dipasang untuk tes: `virt-manager python3-libvirt gir1.2-libosinfo-1.0 osinfo-db python3-libxml2 python3-requests python3-argcomplete python3-pytest pylint pycodestyle codespell meson ninja-build gettext python3-docutils xvfb xauth python3-venv` beserta dependensinya. Untuk membatalkan: `sudo apt-get remove <paket-paket itu> && sudo apt-get autoremove`.
+- Memasang `python3-venv` ikut memperbarui paket python3.14 ke pembaruan resmi Ubuntu `3.14.4-1ubuntu0.2`.
+- black 25.1.0 dan ruff 0.12.0 (versi yang sama dengan `.pre-commit-config.yaml`) dipasang di venv `~/.local/share/bluevm-lint` di WSL. Untuk membatalkan: hapus folder itu.
+
+## Butuh keputusan pemilik
+
+- [x] Buat repo `origin`: https://github.com/multi-moon-project/bluevm.
+- [x] Commit dan push. Disetujui 21 Desember 2026: push ke `origin` kalau semua tes lolos. Artinya semua tes blueVM lolos, dan seluruh pytest hanya gagal pada 5 kegagalan lingkungan WSL yang sudah dikenal (sama dengan baseline upstream). Commit dibuat di branch `bluevm`, bukan di `main` upstream, supaya merge dari upstream tetap bersih. Sebelum push, isi repo dicek dulu supaya tidak ada data pribadi.
+- [ ] Nama dan email untuk commit. `git config user.name` dan `user.email` belum diatur di PC ini, jadi commit belum bisa dibuat. Bisa memakai email noreply GitHub supaya email pribadi tidak ikut terbit.
+- [ ] Namespace metadata blueVM dan awalan aksi polkit, saat ini sementara: `urn:bluevm:libvirt:domain:1.0` (penanda VM), `urn:bluevm:libvirt:provisioning:1.0` (status provisioning wizard), dan `org.bluevm.host.*` (polkit). Pastikan sebelum rilis pertama, karena namespace tersimpan di XML setiap VM dan hook mengenali VM blueVM lewat namespace itu (O-1, O-W1).
+- [x] Hostdev GPU `managed='no'` (O-W17, bersama Fase 4; bagian W0). **Disetujui pemilik 21 Desember 2026.** Sejak W0 profil memakai `managed='no'` untuk semua fungsi GPU: libvirt tidak melepas GPU dari driver Fedora (nouveau) saat VM menyala dan tidak mengembalikannya saat VM mati. Pada kartu Ampere seperti RTX 3070 Ti, pelepasan driver saat sistem berjalan dilaporkan bisa membekukan GNOME atau membuat kernel crash, dan libvirt tidak lagi melakukannya. GPU harus sudah diikat ke `vfio-pci` sejak boot (`bluevm-host setup-vfio`, D-01). Kalau belum, libvirt menolak menyalakan VM dengan pesan "Unmanaged PCI device ... must be manually detached from the host" (belum diverifikasi di hardware, H-10). VM yang dibuat sebelum W0 masih `managed='yes'` dan tidak diubah otomatis. Hanya untuk VM seperti itu, selama Host Check belum melaporkan hook terpasang, tab Setup memberi peringatan agar VM dinyalakan lewat tombol Start blueVM.
+- [ ] Keputusan rancangan lainnya: [bagian 17 rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md#17-decisions-only-the-owner-can-make) dan [bagian 11 rancangan wizard](rancangan/FASE3-WIZARD.md#11-owner-decisions). Implementasi memakai usulan default yang tertulis di sana sampai pemilik memutuskan lain. Usulan itu umumnya pilihan yang paling hati-hati: menolak kasus yang belum didukung, atau hanya menampilkan perintah tanpa menjalankannya.
+- [ ] Pertahankan atau hapus paket WSL di atas setelah pekerjaan selesai.
+- [ ] `virtinst/bluevm/artifacts.py`. Modul audit artifak T0 ini ditambahkan di luar jalur ini pada 20 Desember 2026, bersama `CLAUDE.md`, dan ikut terpasang lewat `virtinst/bluevm/meson.build`. Belum ada tes atau kode lain yang memakainya, dan file ini gagal ruff (9 baris lebih dari 100 karakter) dan black. Jalur ini tidak merawatnya, karena T0 tidak dikerjakan (lihat [Jadwal aktif T0–T5](#jadwal-aktif-t0t5)). Pilihannya: hapus file itu beserta barisnya di `meson.build`, atau pertahankan sebagai pekerjaan terpisah yang dirawat pemiliknya sendiri. **Keputusan sementara pemilik (21 Desember 2026): jangan dihapus dulu.** File itu tetap ada dan tetap tidak dirawat di jalur ini.
+- [ ] CI untuk tes UI. `tests/test_bluevm_ui.py` butuh GTK 3, sedangkan job CI upstream hanya memasang RPM `virt-install` dan `virt-manager-common`. Tanpa GTK, file itu sekarang tidak dikoleksi (tidak lagi menghentikan pytest), tapi 15 tes UI-nya juga tidak berjalan. Pilihannya: tambahkan pemasangan GTK 3 (misalnya RPM `virt-manager` hasil build) ke `.github/workflows/ci.yml` dengan komentar `# blueVM:`, atau jalankan tes UI hanya di lingkungan yang punya GTK.
+- [ ] Tes UI dogtail untuk jendela blueVM. Tempatnya di `tests/uitests` milik upstream, yang belum ada di tabel lokasi file ARSITEKTUR. Lingkungan ujinya butuh dogtail, pyatspi, dan Atspi.
+- [ ] Audio Looking Glass B8. Panduan B8 (masih rilis kandidat) menyarankan audio lewat USB (`<redirdev bus='usb' type='spicevmc'/>`). Profil sekarang mengikuti "classic SPICE audio" dari B7 stabil. Pindah ke audio USB setelah B8 stabil butuh channel usbredir.
+- [ ] Pemeriksaan ejaan (codespell). Catatan sebelumnya di sini keliru dan sudah dikoreksi setelah review (CB-1):
+  - `meson test codespell` lolos, tapi hanya karena pola `*.md` dan `man/*.rst` di `tests/meson.build` tidak pernah diperluas. File `.md` di root dan halaman man tidak pernah benar-benar dicek. Ini bug upstream yang sudah lama ada dan layak dilaporkan ke upstream.
+  - Yang benar-benar gagal adalah workflow GitHub `.github/workflows/codespell.yml`, yang berjalan di setiap pull request. Puluhan kata Indonesia di `README.md` dan `docs/*.md` dianggap salah ketik, misalnya "paket", "sistem", dan "modul".
+  - Pilihannya: tambahkan `./README.md,./docs` ke `skip` di `.codespellrc` dengan komentar `# blueVM:` (sudah diuji reviewer: 0 temuan), matikan atau batasi workflow itu di fork, atau biarkan gagal.
+- [ ] Nama file README. `README.md` upstream dipindah ke `README.virt-manager.md`, dan `README.md` diisi README blueVM. Perubahan ini sudah ada sebelum batch Fase 1–3. Akibatnya, setiap perubahan README dari upstream akan konflik saat merge (CB-7). Pilihannya:
+  - Kembalikan `README.md` upstream dan pindahkan README blueVM ke `README.bluevm.md` atau `docs/README.md`. Merge jadi bersih.
+  - Pertahankan seperti sekarang, dan catat `README.md` di ARSITEKTUR sebagai titik konflik yang diselesaikan manual.
+- [ ] Pasang Ryzen 5 5500GT dan RTX 3070 Ti (direncanakan 21 Desember 2026). Langkah ini dibutuhkan untuk verifikasi akhir Fase 2–3 dan untuk Fase 4–6.
+- [ ] Jalur instalasi Fedora native, karena SSD dalam mode AMD RAID. Kedua jalur sudah ditulis di [panduan dual boot](PANDUAN-DUALBOOT.md):
+  - Jalur A, bila SSD berupa disk *legacy*: Windows 10 dipindah ke mode biasa lewat Safe Mode.
+  - Jalur B, bila Windows berada di dalam *array*: Windows 11 dipasang ulang.
+  - Jalurnya dipastikan dengan pengecekan read-only dari Fedora Live ([Tahap 2 panduan](PANDUAN-DUALBOOT.md#tahap-2-cek-jenis-disk-read-only)). Semua langkah dijalankan pemilik sendiri.
+- [ ] Flashdisk untuk Fedora Live. Satu-satunya flashdisk yang terdeteksi (29 GB, berlabel ESD-USB) berisi installer Windows, dan menulis Fedora ke sana akan menghapus isinya.
+- [ ] Aktifkan XMP di BIOS supaya RAM berjalan di 3200 MT/s (sekarang 2400). Bandwidth RAM berpengaruh langsung ke performa iGPU.

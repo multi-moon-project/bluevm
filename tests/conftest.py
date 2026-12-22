@@ -141,3 +141,63 @@ def pytest_configure(config):
 
     TESTCONFIG.debug = config.getoption("--log-level") == "debug"
     tests.setup_logging()
+
+
+# blueVM: the blueVM GTK test files (tests/test_bluevm_ui.py and every
+# tests/test_bluevm_*_ui.py) import virtManager, which needs the GTK 3
+# typelibs. Upstream CI installs only virt-install and virt-manager-common, so
+# without GTK 3 each of them is collected as a file without tests, also when
+# it is named on the command line (pytest_ignore_collect is not called for
+# those paths). No import error, no skip (a skip turns test_checkprops.py
+# off), and the terminal summary says why, one line per file.
+_bluevm_not_collected = {}
+
+
+def _is_bluevm_gtk_test(name):
+    """Whether the test file named ``name`` is a blueVM GTK test file"""
+    import fnmatch
+
+    return name == "test_bluevm_ui.py" or fnmatch.fnmatch(name, "test_bluevm_*_ui.py")
+
+
+class _BlueVMWithoutGtk(pytest.File):
+    def collect(self):
+        return []
+
+
+def _bluevm_makemodule(module_path, parent, **kwargs):
+    if not _is_bluevm_gtk_test(module_path.name):
+        return None
+
+    import gi
+
+    try:
+        # Looks for the typelibs without importing Gtk, which opens the display
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+    except ValueError as e:
+        node = _BlueVMWithoutGtk.from_parent(parent, **kwargs)
+        _bluevm_not_collected[node.nodeid] = str(e)
+        return node
+    return None
+
+
+# blueVM: the same version split as pytest_ignore_collect above
+if getattr(pytest, "version_tuple", (0,)) >= (7,):
+
+    def pytest_pycollect_makemodule(module_path, parent):
+        return _bluevm_makemodule(module_path, parent, path=module_path)
+
+else:
+
+    def pytest_pycollect_makemodule(path, parent):
+        return _bluevm_makemodule(pathlib.Path(path), parent, fspath=path)
+
+
+# blueVM: say which blueVM tests were not collected, see above
+def pytest_terminal_summary(terminalreporter):
+    for nodeid, error in _bluevm_not_collected.items():
+        terminalreporter.write_line(
+            "blueVM: the tests of %s were not collected because GTK 3 is missing: %s"
+            % (nodeid, error)
+        )

@@ -1,0 +1,65 @@
+<capabilities>
+  <!-- Synthetic host for blueVM tests, not taken from a real machine.
+       Intel-style hybrid without SMT: 8 P-cores (CPUs 0-7) and 16 E-cores
+       (CPUs 8-23, clusters of 4 sharing an L2), one thread per core, one
+       36 MiB L3 for all CPUs. Every core looks alike in the capabilities: only
+       sysfs cpu_core/cpus and cpu_atom/cpus, which the tests fake under
+       tmp_path, tell the P-cores from the E-cores.
+  -->
+
+  <host>
+    <cpu>
+      <arch>x86_64</arch>
+      <model>Skylake-Client-noTSX-IBRS</model>
+      <vendor>Intel</vendor>
+      <topology sockets='1' dies='1' clusters='1' cores='24' threads='1'/>
+      <pages unit='KiB' size='4'/>
+      <pages unit='KiB' size='2048'/>
+      <pages unit='KiB' size='1048576'/>
+    </cpu>
+    <iommu support='yes'/>
+    <topology>
+      <cells num='1'>
+        <cell id='0'>
+          <memory unit='KiB'>32559108</memory>
+          <pages unit='KiB' size='4'>8139777</pages>
+          <pages unit='KiB' size='2048'>0</pages>
+          <pages unit='KiB' size='1048576'>0</pages>
+          <distances>
+            <sibling id='0' value='10'/>
+          </distances>
+          <cpus num='24'>
+            <cpu id='0' socket_id='0' die_id='0' cluster_id='0' core_id='0' siblings='0'/>
+            <cpu id='1' socket_id='0' die_id='0' cluster_id='4' core_id='4' siblings='1'/>
+            <cpu id='2' socket_id='0' die_id='0' cluster_id='8' core_id='8' siblings='2'/>
+            <cpu id='3' socket_id='0' die_id='0' cluster_id='12' core_id='12' siblings='3'/>
+            <cpu id='4' socket_id='0' die_id='0' cluster_id='16' core_id='16' siblings='4'/>
+            <cpu id='5' socket_id='0' die_id='0' cluster_id='20' core_id='20' siblings='5'/>
+            <cpu id='6' socket_id='0' die_id='0' cluster_id='24' core_id='24' siblings='6'/>
+            <cpu id='7' socket_id='0' die_id='0' cluster_id='28' core_id='28' siblings='7'/>
+            <cpu id='8' socket_id='0' die_id='0' cluster_id='32' core_id='32' siblings='8'/>
+            <cpu id='9' socket_id='0' die_id='0' cluster_id='32' core_id='33' siblings='9'/>
+            <cpu id='10' socket_id='0' die_id='0' cluster_id='32' core_id='34' siblings='10'/>
+            <cpu id='11' socket_id='0' die_id='0' cluster_id='32' core_id='35' siblings='11'/>
+            <cpu id='12' socket_id='0' die_id='0' cluster_id='36' core_id='36' siblings='12'/>
+            <cpu id='13' socket_id='0' die_id='0' cluster_id='36' core_id='37' siblings='13'/>
+            <cpu id='14' socket_id='0' die_id='0' cluster_id='36' core_id='38' siblings='14'/>
+            <cpu id='15' socket_id='0' die_id='0' cluster_id='36' core_id='39' siblings='15'/>
+            <cpu id='16' socket_id='0' die_id='0' cluster_id='40' core_id='40' siblings='16'/>
+            <cpu id='17' socket_id='0' die_id='0' cluster_id='40' core_id='41' siblings='17'/>
+            <cpu id='18' socket_id='0' die_id='0' cluster_id='40' core_id='42' siblings='18'/>
+            <cpu id='19' socket_id='0' die_id='0' cluster_id='40' core_id='43' siblings='19'/>
+            <cpu id='20' socket_id='0' die_id='0' cluster_id='44' core_id='44' siblings='20'/>
+            <cpu id='21' socket_id='0' die_id='0' cluster_id='44' core_id='45' siblings='21'/>
+            <cpu id='22' socket_id='0' die_id='0' cluster_id='44' core_id='46' siblings='22'/>
+            <cpu id='23' socket_id='0' die_id='0' cluster_id='44' core_id='47' siblings='23'/>
+          </cpus>
+        </cell>
+      </cells>
+    </topology>
+    <cache>
+      <bank id='0' level='3' type='both' size='36' unit='MiB' cpus='0-23'/>
+    </cache>
+  </host>
+
+</capabilities>

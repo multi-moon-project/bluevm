@@ -1,0 +1,1890 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+Fakes, helpers and the isolation fixture of the bluevm-host tests
+(section 12 of docs/rancangan/FASE4-BLUEVM-HOST.md).
+
+Slice S1 created this file. Afterwards it is coordinator-owned and
+append-only: each later slice adds its own section at the end, and the
+registries SIMULATORS, ENV_SEAMS, HOST_DEFAULTS and VIOLATION_CLASSES are
+read at call time, so a section only appends entries.
+
+The bluevm-host test modules import the isolation fixture with
+``from tests.bluevm_fakes import bluevm_isolation  # noqa: F401``, so
+tests/conftest.py stays unchanged. As of 21 Dec 2026 these are fakes,
+hostcheck, hostcli, hostrun, registration and util; detect, gtkguard,
+plan, profile, provisioning and ui do not import it yet.
+"""
+
+import builtins
+import contextlib
+import datetime
+import fnmatch
+import functools
+import hashlib
+import inspect
+import io
+import json
+import os
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import types
+
+import pytest
+
+import tests
+from tests import utils
+from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
+from virtinst.bluevm import hostcli, hostfs, hostrun
+from virtinst.bluevm.hostfs import HostFS
+
+FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
+# run_cli()'s exit status for a run that a crash fault ended
+CRASHED = "crashed"
+# The machine id of the reference host (a placeholder)
+MACHINE_ID = "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0"
+
+
+######################
+# Violations (12.1)  #
+######################
+
+
+class Violation:
+    """A harness violation: its kind, a detail and the stack that made it"""
+
+    __slots__ = ("kind", "detail", "stack")
+
+    def __init__(self, kind, detail, stack):
+        self.kind = kind
+        self.detail = detail
+        self.stack = stack
+
+    def __repr__(self):
+        return "<Violation %s: %s>" % (self.kind, self.detail)
+
+
+# The violations of the running test; the isolation fixture empties it
+_VIOLATIONS = []
+
+# Classes whose every instance is a violation (S6 appends qemuhook.HookTripwire)
+VIOLATION_CLASSES = [hostfs.RootOnlyRead, hostfs.HostAccessForbidden]
+
+# The MonkeyPatch of the running test's isolation fixture
+_ACTIVE = {"patch": None}
+
+
+def _stack_text(depth=14):
+    """
+    The frames that called record_violation(), innermost last. Only the
+    frame objects are read, no source file: the tripwire matrix records
+    every file access while a violation is recorded.
+    """
+    frame = inspect.currentframe().f_back.f_back
+    lines = []
+    while frame is not None and len(lines) < depth:
+        code = frame.f_code
+        lines.append(
+            '  File "%s", line %d, in %s' % (code.co_filename, frame.f_lineno, code.co_name)
+        )
+        frame = frame.f_back
+    return "\n".join(reversed(lines))
+
+
+def record_violation(kind, detail):
+    """Append a violation to the running test's list, before anything raises"""
+    _VIOLATIONS.append(Violation(kind, detail, _stack_text()))
+
+
+def violations():
+    """The violations recorded so far in the running test"""
+    return list(_VIOLATIONS)
+
+
+def check_violations(start=0):
+    """
+    Fail when the running test recorded a violation, from entry ``start``
+    on (the fixture's teardown check)
+    """
+    found = _VIOLATIONS[start:]
+    if found:
+        text = "\n".join("%s: %s\n%s" % (item.kind, item.detail, item.stack) for item in found)
+        raise AssertionError("bluevm_isolation: harness violations:\n" + text)
+
+
+@contextlib.contextmanager
+def expect_violations(kind):
+    """
+    A block that provokes violations of ``kind`` on purpose: at least one
+    must be recorded inside it, and those are removed from the list. Other
+    kinds stay.
+    """
+    start = len(_VIOLATIONS)
+    try:
+        yield
+    finally:
+        new = _VIOLATIONS[start:]
+        _VIOLATIONS[start:] = [item for item in new if item.kind != kind]
+    if not any(item.kind == kind for item in new):
+        raise AssertionError("expected a %s violation, but none was recorded" % kind)
+
+
+def _watch_class(patch, cls):
+    """Record every new instance of ``cls`` as a violation of its class name"""
+    original = cls.__init__
+
+    def __init__(self, *args, **kwargs):
+        record_violation(cls.__name__, " ".join(str(arg) for arg in args))
+        original(self, *args, **kwargs)
+
+    patch.setattr(cls, "__init__", __init__)
+
+
+def watch_hook_namespace(namespace):
+    """Watch the HookTripwire class of a hook copy loaded with runpy.run_path()"""
+    patch = _ACTIVE["patch"]
+    assert patch is not None, "watch_hook_namespace() needs the bluevm_isolation fixture"
+    _watch_class(patch, namespace["HookTripwire"])
+    return namespace
+
+
+#########################
+# The isolation fixture #
+#########################
+
+WATCHED_SIGNALS = (
+    signal.SIGINT,
+    signal.SIGTERM,
+    signal.SIGHUP,
+    signal.SIGQUIT,
+    signal.SIGTSTP,
+    signal.SIGTTIN,
+    signal.SIGTTOU,
+)
+_REFUSED_OS_FUNCTIONS = (
+    "system",
+    "popen",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "posix_spawn",
+    "posix_spawnp",
+)
+
+
+def _current_umask():
+    mask = os.umask(0o022)
+    os.umask(mask)
+    return mask
+
+
+def _starts_sys_executable(path):
+    """True when the "#!" line of the file ``path`` runs sys.executable"""
+    try:
+        with open(path, "rb") as f:
+            first = f.readline(4096).rstrip(b"\n")
+    except OSError:
+        return False
+    shebang = b"#!" + os.fsencode(sys.executable)
+    return first == shebang or first.startswith(shebang + b" ")
+
+
+def _allowed_program(program, tmp_path):
+    """
+    sys.executable, or a rendered wrapper below the test's tmp_path: a
+    regular file whose "#!" line runs sys.executable (section 12.1). A
+    "#!/bin/sh" file, a missing path or a sibling of tmp_path is none.
+    """
+    if program == sys.executable:
+        return True
+    top = os.path.realpath(tmp_path)
+    path = os.path.realpath(program)
+    return path.startswith(top + os.sep) and os.path.isfile(path) and _starts_sys_executable(path)
+
+
+def _refusing(name):
+    def refused(*args, **_kwargs):
+        record_violation("spawn", "os.%s%r" % (name, args))
+        raise AssertionError("bluevm_isolation: os.%s is not allowed in tests" % name)
+
+    # Lets a test check that it calls the refusing stand-in, never os.<name>
+    refused.bluevm_refused = name
+    return refused
+
+
+def cache_home(tmp_path):
+    """
+    The XDG_CACHE_HOME that isolated(tmp_path) sets: a sibling of
+    ``tmp_path`` (for a test's tmp_path, in pytest's base directory). So it
+    is per test, outside every fake root, snapshot and spawn-guard tree
+    below tmp_path, and exists only once code writes there. pytest's
+    per-test directory names have no "-", so it is never another test's
+    tmp_path.
+    """
+    return os.path.abspath(tmp_path) + "-xdg-cache"
+
+
+@contextlib.contextmanager
+def isolated(tmp_path):
+    """
+    The body of the isolation fixture, as a context manager that its
+    self-tests can nest: only sys.executable children (and files below
+    ``tmp_path``) may start, the cwd, the umask and the signal handlers must
+    be unchanged at the end, and a harness violation recorded inside fails
+    even when the code under test caught its exception.
+
+    Inside, VIRTINST_TEST_SUITE is "1" (tests/__init__.py sets it, but
+    tests/test_urls.py removes it for the rest of the session) and
+    XDG_CACHE_HOME is cache_home(tmp_path), so a test that removes
+    VIRTINST_TEST_SUITE on purpose still never writes the real ~/.cache.
+    Both are restored at the end.
+    """
+    patch = pytest.MonkeyPatch()
+    outer = _ACTIVE["patch"]
+    start = len(_VIOLATIONS)
+    _ACTIVE["patch"] = patch
+    cwd = os.getcwd()
+    umask = _current_umask()
+    handlers = {signum: signal.getsignal(signum) for signum in WATCHED_SIGNALS}
+    # Wrapped in place, so every reference to subprocess.Popen, also one
+    # taken at import time, goes through the guard
+    original = getattr(subprocess.Popen, "_execute_child")
+    # The real signature, also through the guard of an outer isolated()
+    signature = inspect.signature(original)
+
+    @functools.wraps(original)
+    def guarded(popen, args, executable, *rest, **kwargs):
+        argv = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
+        programs = [os.fsdecode(argv[0])] if argv else [""]
+        if executable is not None:
+            programs.append(os.fsdecode(executable))
+        # shell=True runs /bin/sh -c, whatever argv[0] is
+        call = signature.bind(popen, args, executable, *rest, **kwargs)
+        shell = call.arguments.get("shell", True)
+        if shell or not all(_allowed_program(program, tmp_path) for program in programs):
+            what = "%r%s" % (argv, " with shell=True" if shell else "")
+            record_violation("spawn", what)
+            raise AssertionError("bluevm_isolation: refusing to start %s" % what)
+        return original(popen, args, executable, *rest, **kwargs)
+
+    try:
+        # Test-suite mode keeps cli.setupLogging() off disk; without it, the
+        # per-user log goes below the test's own cache directory
+        patch.setenv("VIRTINST_TEST_SUITE", "1")
+        patch.setenv("XDG_CACHE_HOME", cache_home(tmp_path))
+        patch.setattr(subprocess.Popen, "_execute_child", guarded)
+        patch.setattr(subprocess, "_USE_POSIX_SPAWN", False)
+        for name in _REFUSED_OS_FUNCTIONS:
+            if hasattr(os, name):
+                patch.setattr(os, name, _refusing(name))
+        for cls in VIOLATION_CLASSES:
+            _watch_class(patch, cls)
+        yield
+    finally:
+        patch.undo()
+        _ACTIVE["patch"] = outer
+    problems = []
+    if os.getcwd() != cwd:
+        problems.append("the cwd changed to %s" % os.getcwd())
+    if _current_umask() != umask:
+        problems.append("the umask changed to %04o" % _current_umask())
+    for signum, handler in handlers.items():
+        if signal.getsignal(signum) != handler:
+            problems.append("the handler of %s changed" % signal.Signals(signum).name)
+    assert not problems, "bluevm_isolation: " + "; ".join(problems)
+    check_violations(start)
+
+
+@pytest.fixture(autouse=True)
+def bluevm_isolation(tmp_path):
+    """
+    Every test of a module that imports this fixture runs inside
+    isolated(), with VIRTINST_TEST_SUITE and a per-test XDG_CACHE_HOME set:
+    a harness violation, a process that is not allowed, or a changed cwd,
+    umask or signal handler fails the test
+    """
+    _VIOLATIONS.clear()
+    with isolated(tmp_path):
+        yield
+
+
+##############
+# Registries #
+##############
+
+# Tool basename -> factory f(env) -> handler(argv, input_bytes) -> CommandResult
+SIMULATORS = {}
+# Lazy HostEnv field -> factory f(env) -> object
+ENV_SEAMS = {}
+# (name, prepare): prepare(tmp_path) returns the call that uses one
+# production default; the tripwire matrix requires HostAccessForbidden
+HOST_DEFAULTS = []
+
+
+#########
+# Clock #
+#########
+
+
+class FakeClock:
+    """
+    env.clock(): starts at FIXED_NOW and adds 1 s per call; advance(s)
+    adds s, hold(t) returns t until release(). After a release, the next
+    value comes after the held time and after every earlier value.
+    """
+
+    def __init__(self, start=FIXED_NOW, held=None):
+        self.next = start
+        self.held = held
+
+    def __call__(self):
+        if self.held is not None:
+            return self.held
+        value = self.next
+        self.next += datetime.timedelta(seconds=1)
+        return value
+
+    def advance(self, seconds):
+        self.next += datetime.timedelta(seconds=seconds)
+
+    def hold(self, when):
+        self.held = when
+
+    def release(self):
+        """End a hold; the clock goes on after the held time and never goes back"""
+        if self.held is not None:
+            self.next = max(self.next, self.held + datetime.timedelta(seconds=1))
+        self.held = None
+
+
+class FakeBoottime:
+    """env.boottime(): starts at 1000.0, settable"""
+
+    START = 1000.0
+
+    def __init__(self, value=START):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class FakeMonotonic:
+    """env.monotonic() and env.sleep(): sleep() advances the clock"""
+
+    def __init__(self, value=500.0):
+        self.value = value
+        self.slept = []
+
+    def __call__(self):
+        return self.value
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.value += seconds
+
+
+class CounterHex:
+    """env.rand_hex(n): "0001", "0002", ... with 2n hex digits"""
+
+    def __init__(self, start=0):
+        self.count = start
+
+    def __call__(self, nbytes=2):
+        self.count += 1
+        return "%0*x" % (2 * nbytes, self.count)
+
+
+##############
+# Simulators #
+##############
+
+
+def command_result(argv, returncode=0, stdout="", stderr=""):
+    return hostrun.CommandResult(argv, returncode, stdout, stderr, 0.0)
+
+
+class FakeRunner(hostrun.Runner):
+    """
+    Runs simulators instead of processes. Only _execute() is overridden, so
+    every rule of the Runner template applies. ``handlers`` replaces single
+    SIMULATORS entries by tool basename.
+    """
+
+    def __init__(self, env, handlers=None):
+        super().__init__(env)
+        self.handlers = dict(handlers or {})
+        self.calls = []
+
+    def _execute(self, argv, input_bytes, timeout):
+        name = os.path.basename(argv[0])
+        if name not in self.handlers:
+            if name not in SIMULATORS:
+                record_violation("simulator", name)
+                raise AssertionError("FakeRunner: no simulator for %s" % name)
+            self.handlers[name] = SIMULATORS[name](self.env)
+        self.calls.append(list(argv))
+        return self.handlers[name](argv, input_bytes)
+
+
+class _FakeState:
+    """A simulator's state, kept as JSON below /.fake in the fake root"""
+
+    def __init__(self, env, name, default):
+        self.path = os.path.join(env.root, ".fake", name + ".json")
+        self.default = default
+
+    def load(self):
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return json.loads(json.dumps(self.default))
+
+    def save(self, data):
+        directory = os.path.dirname(self.path)
+        os.makedirs(directory, exist_ok=True)
+        os.chmod(directory, 0o755)
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(data, f, sort_keys=True)
+        os.chmod(self.path, 0o644)
+
+
+class FakeSystemctl:
+    """systemctl is-enabled, is-active, show -p and try-reload-or-restart"""
+
+    DEFAULT_UNITS = {
+        "virtqemud.socket": {"enabled": "enabled", "active": "active"},
+        "virtqemud.service": {"enabled": "enabled", "active": "active"},
+        "libvirtd.service": {"enabled": "disabled", "active": "inactive"},
+    }
+
+    def __init__(self, env):
+        self.state = _FakeState(env, "systemctl", {"units": self.DEFAULT_UNITS, "reloads": []})
+
+    def __call__(self, argv, input_bytes):
+        data = self.state.load()
+        args = argv[1:]
+        if len(args) == 2 and args[0] in ("is-enabled", "is-active"):
+            unit = data["units"].get(args[1])
+            key = "enabled" if args[0] == "is-enabled" else "active"
+            value = unit[key] if unit else ("not-found" if key == "enabled" else "inactive")
+            good = value in ("enabled", "active")
+            return command_result(argv, 0 if good else (1 if key == "enabled" else 3), value + "\n")
+        if len(args) == 4 and args[0] == "show" and args[1] == "-p":
+            unit = data["units"].get(args[3], {})
+            value = {"ActiveState": unit.get("active", "inactive")}.get(args[2], "")
+            return command_result(argv, 0, "%s=%s\n" % (args[2], value))
+        if len(args) == 2 and args[0] == "try-reload-or-restart":
+            data["reloads"].append(args[1])
+            self.state.save(data)
+            return command_result(argv)
+        return command_result(argv, 1, "", "Unknown fake systemctl call: %s\n" % args)
+
+
+class FakeRpm:
+    """rpm -q, rpm -qf and rpm --eval %{_rpmlock_path}"""
+
+    LOCK_PATH = "/usr/lib/sysimage/rpm/.rpm.lock"
+    DEFAULT = {
+        "packages": {
+            "libvirt-daemon-kvm": "libvirt-daemon-kvm-12.0.0-1.fc45.x86_64",
+            "edk2-ovmf": "edk2-ovmf-20251119-1.fc45.noarch",
+            "swtpm-tools": "swtpm-tools-0.10.1-1.fc45.x86_64",
+            "grubby": "grubby-8.40-80.fc45.x86_64",
+            "dracut": "dracut-108-1.fc45.x86_64",
+        },
+        "files": {},
+    }
+
+    def __init__(self, env):
+        self.state = _FakeState(env, "rpm", self.DEFAULT)
+
+    def __call__(self, argv, input_bytes):
+        data = self.state.load()
+        args = argv[1:]
+        if args == ["--eval", "%{_rpmlock_path}"]:
+            return command_result(argv, 0, self.LOCK_PATH + "\n")
+        if len(args) == 2 and args[0] == "-q":
+            nevra = data["packages"].get(args[1])
+            if nevra:
+                return command_result(argv, 0, nevra + "\n")
+            return command_result(argv, 1, "package %s is not installed\n" % args[1])
+        if len(args) == 2 and args[0] == "-qf":
+            owner = data["files"].get(args[1])
+            if owner:
+                return command_result(argv, 0, data["packages"].get(owner, owner) + "\n")
+            return command_result(argv, 1, "file %s is not owned by any package\n" % args[1])
+        return command_result(argv, 1, "", "Unknown fake rpm call: %s\n" % args)
+
+
+SIMULATORS["systemctl"] = FakeSystemctl
+SIMULATORS["rpm"] = FakeRpm
+
+
+class FakeNSS:
+    """env.nss: users {uid: (name, gid)} and groups {name: (gid, members)}"""
+
+    def __init__(self, users=None, groups=None):
+        self.users = dict(users or {1000: ("user", 1000)})
+        self.groups = dict(groups or {"libvirt": (980, []), "kvm": (36, ["qemu"])})
+
+    def user_by_uid(self, uid):
+        return self.users.get(uid)
+
+    def group(self, name):
+        entry = self.groups.get(name)
+        return None if entry is None else (entry[0], sorted(entry[1]))
+
+
+class FakeSignals:
+    """
+    env.signal_guard(): a context manager that records its use. A signal
+    planned with raise_at(point, signum) sets env.cancel when the FaultPlan
+    passes that point while the guard is active.
+    """
+
+    def __init__(self):
+        self.planned = {}
+        self.active = 0
+        self.entered = 0
+        self.env = None
+
+    def __call__(self):
+        return self
+
+    def raise_at(self, point, signum):
+        self.planned[point] = signum
+
+    def fire(self, point, env):
+        if self.active and point in self.planned:
+            env.cancel = self.planned.pop(point)
+
+    def __enter__(self):
+        self.active += 1
+        self.entered += 1
+        return self
+
+    def __exit__(self, *exc_info):
+        self.active -= 1
+        return False
+
+
+class FakeInhibit:
+    """env.inhibit(what, why): records each use"""
+
+    def __init__(self):
+        self.calls = []
+        self.active = 0
+
+    @contextlib.contextmanager
+    def __call__(self, what, why):
+        self.calls.append((what, why))
+        self.active += 1
+        try:
+            yield self
+        finally:
+            self.active -= 1
+
+
+class FakeRpmLock:
+    """env.rpm_lock(): raises PackageManagerBusy when ``busy``"""
+
+    def __init__(self, busy=False):
+        self.busy = busy
+        self.taken = 0
+        self.held = False
+
+    @contextlib.contextmanager
+    def __call__(self):
+        if self.busy:
+            raise hostrun.PackageManagerBusy(FakeRpm.LOCK_PATH)
+        self.taken += 1
+        self.held = True
+        try:
+            yield self
+        finally:
+            self.held = False
+
+
+class FakeDiskFree:
+    """env.disk_free(hostpath): (free, total) bytes from a table, longest prefix wins"""
+
+    GIB = 1 << 30
+    DEFAULT = {"/": (200 * GIB, 400 * GIB), "/boot": (GIB // 2, GIB), "/boot/efi": (GIB // 2, GIB)}
+
+    def __init__(self, table=None):
+        self.table = dict(self.DEFAULT if table is None else table)
+
+    def __call__(self, hostpath):
+        best = max(
+            (
+                path
+                for path in self.table
+                if hostpath == path or hostpath.startswith(path.rstrip("/") + "/")
+            ),
+            key=len,
+        )
+        return self.table[best]
+
+
+class FakeProcessSetup:
+    """env.process_setup(): counts its calls"""
+
+    def __init__(self):
+        self.calls = 0
+
+    def __call__(self):
+        self.calls += 1
+
+
+class InlineDeadline:
+    """env.call_with_deadline(): calls fn inline; ``timeouts`` scripted LibvirtTimeouts first"""
+
+    def __init__(self, timeouts=0):
+        self.timeouts = timeouts
+        self.calls = []
+
+    def __call__(self, fn, seconds=hostrun.LIBVIRT_DEADLINE_SECONDS):
+        self.calls.append(seconds)
+        if self.timeouts:
+            self.timeouts -= 1
+            raise hostrun.LibvirtTimeout("libvirt did not answer within %s s." % seconds)
+        return fn()
+
+
+def allow_all_access(_scon, _tcon, _tclass, _perms):
+    """The default env.selinux_access of make_env(): every permission allowed"""
+    return hostrun.AccessDecision([], permissive=False)
+
+
+def no_transition(scon, _tcon, _tclass):
+    """The default env.selinux_create of make_env(): no domain transition"""
+    return scon
+
+
+def no_connection():
+    """The default env.connect of make_env(): libvirt is not there"""
+    raise ConnectionRefusedError("make_env(): this test injected no libvirt connection")
+
+
+class MissingSeam:
+    """A lazy HostEnv field without an ENV_SEAMS factory: any use is a violation"""
+
+    def __init__(self, name):
+        self._name = name
+
+    def _fail(self):
+        record_violation("seam", self._name)
+        raise AssertionError("make_env(): no ENV_SEAMS factory for %s" % self._name)
+
+    def __getattr__(self, attr):
+        if attr.startswith("__"):
+            raise AttributeError(attr)
+        self._fail()
+
+    def __call__(self, *args, **kwargs):
+        self._fail()
+
+
+#########
+# Faults #
+#########
+
+
+class SimulatedCrash(BaseException):
+    """A crash fault: nothing may catch it"""
+
+
+class FaultInjected(Exception):
+    """An exception fault, handled like any step failure"""
+
+
+class FaultPlan:
+    """
+    Faults at chosen points (section 12.2): at(point, nth, path, crash)
+    fires at the nth occurrence of ``point`` whose target matches the
+    fnmatch pattern ``path``. A crash copies the fake root to frozen/ and
+    raises SimulatedCrash; any other fault raises FaultInjected. With
+    ``record``, every point passed is recorded.
+    """
+
+    def __init__(self, record=False):
+        self.record = record
+        self.passed = []
+        self.faults = []
+        self.frozen = None
+        self.signals = None
+        self._counts = {}
+
+    def at(self, point, nth=1, path=None, crash=False):
+        if any(fault["crash"] == crash for fault in self.faults):
+            raise ValueError("A FaultPlan holds one exception fault and one crash fault")
+        self.faults.append({"point": point, "nth": nth, "path": path, "crash": crash, "seen": 0})
+        return self
+
+    def hit(self, point, path, env):
+        key = (point, path)
+        self._counts[key] = self._counts.get(key, 0) + 1
+        if self.record:
+            self.passed.append(
+                {
+                    "point": point,
+                    "path": path,
+                    "nth": self._counts[key],
+                    "active_step": env.active_step,
+                    "phase": env.phase,
+                }
+            )
+        if isinstance(self.signals, FakeSignals):
+            self.signals.fire(point, env)
+        for fault in self.faults:
+            if fault["point"] != point:
+                continue
+            if fault["path"] is not None and not fnmatch.fnmatchcase(path or "", fault["path"]):
+                continue
+            fault["seen"] += 1
+            if fault["seen"] != fault["nth"]:
+                continue
+            if fault["crash"]:
+                self.frozen = freeze(env)
+                raise SimulatedCrash("%s %s" % (point, path))
+            raise FaultInjected("%s %s" % (point, path))
+
+
+def freeze(env):
+    """Copy env's fake root to frozen/ next to it, with the fake time it would hand out next"""
+    frozen = os.path.join(os.path.dirname(env.root), "frozen")
+    shutil.copytree(env.root, frozen, symlinks=True)
+    clock = env.clock
+    state = {
+        "next": clock.next.isoformat(),
+        "held": clock.held.isoformat() if clock.held is not None else None,
+        "boottime": env.boottime(),
+        "monotonic": env.monotonic(),
+        "rand": env.rand_hex.count,
+    }
+    os.makedirs(os.path.join(frozen, ".fake"), exist_ok=True)
+    os.chmod(os.path.join(frozen, ".fake"), 0o755)
+    with open(os.path.join(frozen, ".fake", "time.json"), "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    return frozen
+
+
+def recover(frozen, **kwargs):
+    """A fresh HostEnv over the frozen copy, its fake time continuing from the crash"""
+    with open(os.path.join(frozen, ".fake", "time.json"), encoding="utf-8") as f:
+        state = json.load(f)
+    held = state["held"]
+    kwargs.setdefault(
+        "clock",
+        FakeClock(
+            datetime.datetime.fromisoformat(state["next"]),
+            datetime.datetime.fromisoformat(held) if held else None,
+        ),
+    )
+    kwargs.setdefault("boottime", FakeBoottime(state["boottime"]))
+    monotonic = FakeMonotonic(state["monotonic"])
+    kwargs.setdefault("monotonic", monotonic)
+    kwargs.setdefault("sleep", monotonic.sleep)
+    kwargs.setdefault("rand_hex", CounterHex(state["rand"]))
+    return make_env(os.path.dirname(frozen), root=frozen, **kwargs)
+
+
+############
+# make_env #
+############
+
+CODE_DIR = "/usr/share/virt-manager"
+# relative path -> bytes of every virtinst *.py file, read once per session
+_CODE_FILES = {}
+
+
+def code_files():
+    """{"virtinst/...py": bytes} of the checkout, without KNOWN_UNMAINTAINED"""
+    if not _CODE_FILES:
+        source = os.path.join(utils.TOPDIR, "virtinst")
+        for dirpath, dirnames, filenames in os.walk(source):
+            dirnames[:] = sorted(name for name in dirnames if name != "__pycache__")
+            rel = os.path.relpath(dirpath, utils.TOPDIR).replace(os.sep, "/")
+            for name in sorted(filenames):
+                relpath = rel + "/" + name
+                if name.endswith(".py") and relpath not in KNOWN_UNMAINTAINED:
+                    with open(os.path.join(dirpath, name), "rb") as f:
+                        _CODE_FILES[relpath] = f.read()
+    return dict(_CODE_FILES)
+
+
+def _copy_code(root):
+    """
+    A fresh copy of the virtinst package at CODE_DIR in the fake root,
+    written byte by byte with explicit modes (0755 directories, 0644
+    files), never with copy2() or copytree(), so the 0777 modes of a DrvFs
+    checkout never reach it (T-NF-12)
+    """
+    top = os.path.join(root, CODE_DIR.lstrip("/"))
+    if os.path.isdir(top):
+        return
+    for relpath, data in sorted(code_files().items()):
+        parts = [part for part in (CODE_DIR + "/" + os.path.dirname(relpath)).split("/") if part]
+        local = root
+        for part in parts:
+            local = os.path.join(local, part)
+            if not os.path.isdir(local):
+                os.mkdir(local)
+                os.chmod(local, 0o755)
+        path = os.path.join(top, relpath)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, 0o644)
+
+
+def fake_root(root):
+    """
+    The text of the fake root ``root``, checked before anything creates or
+    changes a file there. It must not lead to the real "/", which
+    make_env() would chmod and fill with a copy of the code, and it must
+    be absolute and canonical: os.path.realpath() gives it back, so no
+    symlink, "..", "//" or cwd can take os.makedirs() and os.chmod()
+    somewhere else. Raises HostAccessForbidden, which the isolation
+    fixture records.
+    """
+    root = os.fspath(root)
+    if not os.path.isabs(root) or HostFS.leads_to_host_root(root) or os.path.realpath(root) != root:
+        raise hostrun.HostAccessForbidden(
+            "fake root %r: not a canonical absolute directory of the test" % root
+        )
+    return root
+
+
+def fake_env_fields(root, euid=0):
+    """Fake values for every HOST_TOUCHING_FIELDS field, over the fake ``root``"""
+    deny = hostrun.ROOT_ONLY_PATHS if euid != 0 else None
+    signals = FakeSignals()
+    return {
+        "root": root,
+        "hostfs": HostFS(root, deny=deny),
+        "runner": None,
+        "nss": FakeNSS(),
+        "selinux_access": allow_all_access,
+        "selinux_create": no_transition,
+        "rpm_lock": FakeRpmLock(),
+        "inhibit": FakeInhibit(),
+        "signal_guard": signals,
+        "process_setup": FakeProcessSetup(),
+        "connect": no_connection,
+        "disk_free": FakeDiskFree(),
+        "log_path": None,
+        "environ": {},
+        "code_dir": CODE_DIR,
+        "packaged_hook_path": CODE_DIR + "/virtinst/bluevm/qemuhook.py",
+    }
+
+
+# The HostEnv fields created on first use (section 2.1)
+LAZY_FIELDS = ("writer", "labeler", "pool_io", "ledger")
+
+
+def make_env(tmp_path, runner=None, euid=0, tty_answers=None, environ=None, **seams):
+    """
+    A HostEnv over the fake root tmp_path/root (section 12.2). ``euid``
+    other than 0 installs the denying HostFS. ``tty_answers`` makes stdin
+    a terminal that gives these lines. ``seams`` replace single fields;
+    ``runner`` is a Runner, a factory f(env), or None for a FakeRunner.
+    """
+    root = fake_root(seams.pop("root", os.path.join(tmp_path, "root")))
+    os.makedirs(root, exist_ok=True)
+    os.chmod(root, 0o755)
+    _copy_code(root)
+    fields = fake_env_fields(root, euid)
+    monotonic = FakeMonotonic()
+    fields.update(
+        euid=euid,
+        trusted_uid=os.getuid(),
+        trusted_gid=os.getgid(),
+        environ={} if environ is None else environ,
+        clock=FakeClock(),
+        boottime=FakeBoottime(),
+        monotonic=monotonic,
+        sleep=monotonic.sleep,
+        rand_hex=CounterHex(),
+        stdin=io.StringIO("".join(answer + "\n" for answer in tty_answers or ())),
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+        isatty=lambda: tty_answers is not None,
+        call_with_deadline=InlineDeadline(),
+        faults=FaultPlan(),
+    )
+    lazy = {name: seams.pop(name) for name in LAZY_FIELDS if name in seams}
+    fields.update(seams)
+    if fields["faults"] is not None:
+        fields["faults"].signals = fields["signal_guard"]
+    env = hostrun.HostEnv(**fields)
+    for name in LAZY_FIELDS:
+        if name in lazy:
+            setattr(env, name, lazy[name])
+        elif name in ENV_SEAMS:
+            setattr(env, name, ENV_SEAMS[name](env))
+        else:
+            setattr(env, name, MissingSeam(name))
+    if runner is None:
+        env.runner = FakeRunner(env)
+    elif isinstance(runner, hostrun.Runner):
+        env.runner = runner
+    else:
+        env.runner = runner(env)
+    return env
+
+
+###########
+# Helpers #
+###########
+
+
+def tree_snapshot(root, exclude=()):
+    """Host path -> (type, mode, uid, gid, sha256 or link target) of every name below ``root``"""
+    root = os.fspath(root)
+    snapshot = {}
+
+    def excluded(hostpath):
+        return any(hostpath == item or hostpath.startswith(item + "/") for item in exclude)
+
+    def entry(path):
+        st = os.lstat(path)
+        mode = stat.S_IMODE(st.st_mode)
+        if stat.S_ISLNK(st.st_mode):
+            return ("link", mode, st.st_uid, st.st_gid, os.readlink(path))
+        if stat.S_ISDIR(st.st_mode):
+            return ("dir", mode, st.st_uid, st.st_gid, None)
+        if stat.S_ISREG(st.st_mode):
+            with open(path, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()
+            return ("file", mode, st.st_uid, st.st_gid, digest)
+        return ("other", mode, st.st_uid, st.st_gid, stat.S_IFMT(st.st_mode))
+
+    snapshot["/"] = entry(root)
+    for dirpath, dirnames, filenames in os.walk(root):
+        rel = os.path.relpath(dirpath, root)
+        base = "/" if rel == "." else "/" + rel.replace(os.sep, "/") + "/"
+        keep = []
+        for name in sorted(dirnames + filenames):
+            hostpath = base + name
+            if excluded(hostpath):
+                continue
+            snapshot[hostpath] = entry(os.path.join(dirpath, name))
+            if name in dirnames:
+                keep.append(name)
+        dirnames[:] = keep
+    return snapshot
+
+
+HOST_TREE_EXCLUDE = ("/var/lib/bluevm", "/run/bluevm", "/.fake")
+
+
+def host_tree(root):
+    """tree_snapshot() of the host itself: no blueVM store, no fake state, a fixed btime"""
+    snapshot = tree_snapshot(root, HOST_TREE_EXCLUDE)
+    stat_path = os.path.join(os.fspath(root), "proc", "stat")
+    if "/proc/stat" in snapshot and not os.path.islink(stat_path):
+        with open(stat_path, encoding="utf-8") as f:
+            lines = [
+                "btime 0" if line.startswith("btime ") else line for line in f.read().splitlines()
+            ]
+        kind, mode, uid, gid, _digest = snapshot["/proc/stat"]
+        digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+        snapshot["/proc/stat"] = (kind, mode, uid, gid, digest)
+    return snapshot
+
+
+def run_cli(env, argv, expect_crash=False):
+    """
+    hostcli.main(argv, env) with fresh output streams, as (exit status,
+    stdout, stderr); sys.stdout and sys.stderr point at the same streams,
+    and the test suite's logging comes back afterwards. A KeyboardInterrupt
+    or an unexpected crash fails the test.
+    """
+    env.stdout = io.StringIO()
+    env.stderr = io.StringIO()
+    saved = (sys.stdout, sys.stderr)
+    sys.stdout, sys.stderr = env.stdout, env.stderr
+    try:
+        code = hostcli.main(list(argv), env=env)
+    except SimulatedCrash:
+        if not expect_crash:
+            raise
+        code = CRASHED
+    except KeyboardInterrupt as e:
+        raise AssertionError("KeyboardInterrupt escaped hostcli.main()") from e
+    finally:
+        sys.stdout, sys.stderr = saved
+        tests.setup_logging()
+    if expect_crash and code != CRASHED:
+        raise AssertionError("run_cli(expect_crash=True): no crash happened")
+    return code, env.stdout.getvalue(), env.stderr.getvalue()
+
+
+def json_objects(text):
+    """The JSON objects in ``text``, which must hold nothing else"""
+    decoder = json.JSONDecoder()
+    objects = []
+    pos = 0
+    text = text.strip()
+    while pos < len(text):
+        obj, end = decoder.raw_decode(text, pos)
+        objects.append(obj)
+        pos = end
+        while pos < len(text) and text[pos].isspace():
+            pos += 1
+    return objects
+
+
+def assert_read_only(env, argv):
+    """Run ``argv`` and assert that it changed nothing: no file, no mutating command"""
+    before = tree_snapshot(env.root)
+    mutating = len([item for item in env.faults.passed if item["point"] == "runner:before"])
+    record = env.faults.record
+    env.faults.record = True
+    try:
+        code, out, err = run_cli(env, argv)
+    finally:
+        env.faults.record = record
+    assert tree_snapshot(env.root) == before
+    calls = [item for item in env.faults.passed if item["point"] == "runner:before"]
+    assert len(calls) == mutating, calls
+    for name in ("pool_io", "ledger"):
+        # isinstance() first: any other attribute of a MissingSeam is a violation
+        seam = getattr(env, name)
+        if not isinstance(seam, MissingSeam) and getattr(seam, "writes", None):
+            raise AssertionError("%s wrote %s" % (name, seam.writes))
+    if "--json" in argv:
+        assert len(json_objects(out)) == 1, out
+    return code, out, err
+
+
+#################
+# SysfsBuilder  #
+#################
+
+
+# Functions f(builder) that reference_host(fresh=False) runs after the base
+# host: the configured state each slice adds (S5 the vfio files, image
+# manifests and the slot on vfio-pci, S7 the packaged hook in qemu.d)
+CONFIGURED_STATE = []
+# Functions f(builder, now) that simulate_reboot(now) runs before it writes
+# the boot state (S5: the binding rules)
+REBOOT_RULES = []
+# Seconds that simulate_reboot() adds to the fake boottime of its env
+REBOOT_BOOTTIME_STEP = 3600.0
+# The content of SysfsBuilder.tool() files: an interpreter that does not
+# exist, so a fake tool can never start (only FakeRunner "runs" it)
+FAKE_TOOL_SCRIPT = "#!/nonexistent/bluevm-fake-tool\n# fake %s\nexit 1\n"
+
+
+class SysfsBuilder:
+    """
+    Builds a fake host tree. Every symlink target is relative; every file
+    and directory gets an explicit chmod; kernels get distinct mtimes
+    through os.utime. No age test ever sees a wall-clock mtime: every file
+    whose age matters is stamped from explicit values or the fake clock.
+    """
+
+    # Kernels of the reference host, oldest first; the newest is the default
+    KERNELS = ("6.17.4-300.fc45.x86_64", "6.17.7-300.fc45.x86_64", "6.18.1-300.fc45.x86_64")
+    KERNEL_MTIME = 1765000000
+    ROOT_UUID = "5f1d0b8e-0000-4000-8000-00000000b1e0"
+    RTX = "0000:01:00.0"
+    RTX_AUDIO = "0000:01:00.1"
+    IGPU = "0000:0a:00.0"
+    IGPU_AUDIO = "0000:0a:00.1"
+    NVME = "0000:02:00.0"
+    USB = "0000:03:00.0"
+    NIC = "0000:04:00.0"
+
+    def __init__(self, root, env=None):
+        """``root``: the fake root; ``env``: its HostEnv, whose fake boottime a reboot moves on"""
+        self.root = fake_root(root)
+        self.env = env
+        os.makedirs(self.root, exist_ok=True)
+        os.chmod(self.root, 0o755)
+        self.devpaths = {}
+        self._kernel_count = 0
+        self._input_count = 0
+        self._usb_devnum = 1
+
+    def local(self, hostpath):
+        return os.path.join(self.root, hostpath.lstrip("/"))
+
+    def _parents(self, hostpath):
+        """Create the missing directories above ``hostpath`` with mode 0755"""
+        missing = []
+        parent = os.path.dirname(os.path.normpath(hostpath))
+        while parent != "/" and not os.path.lexists(self.local(parent)):
+            missing.append(parent)
+            parent = os.path.dirname(parent)
+        for directory in reversed(missing):
+            os.mkdir(self.local(directory))
+            os.chmod(self.local(directory), 0o755)
+
+    def mkdir(self, hostpath, mode=0o755):
+        self._parents(hostpath)
+        local = self.local(hostpath)
+        if not os.path.isdir(local):
+            os.mkdir(local)
+        os.chmod(local, mode)
+
+    def write(self, hostpath, text, mode=0o644):
+        """
+        The file ``hostpath`` with ``text`` (str or bytes) and ``mode``. A
+        file that is there already is written again, also a read-only one
+        (/proc/cmdline is 0444): its owner gets the write bit back first,
+        which a test that does not run as root needs.
+        """
+        self._parents(hostpath)
+        local = self.local(hostpath)
+        data = text.encode("utf-8") if isinstance(text, str) else text
+        if os.path.isfile(local) and not os.path.islink(local):
+            os.chmod(local, stat.S_IMODE(os.lstat(local).st_mode) | stat.S_IWUSR)
+        with open(local, "wb") as f:
+            f.write(data)
+        os.chmod(local, mode)
+
+    def symlink(self, hostpath, target):
+        """A symlink at ``hostpath``; an absolute host path target is made relative"""
+        self._parents(hostpath)
+        if target.startswith("/"):
+            target = os.path.relpath(target, os.path.dirname(hostpath))
+        local = self.local(hostpath)
+        if os.path.lexists(local):
+            os.unlink(local)
+        os.symlink(target, local)
+
+    def remove(self, hostpath):
+        local = self.local(hostpath)
+        if os.path.isdir(local) and not os.path.islink(local):
+            shutil.rmtree(local)
+        elif os.path.lexists(local):
+            os.unlink(local)
+
+    # CPU, firmware tables, IOMMU
+
+    def cpu(self, vendor="AuthenticAMD", flags=("svm",)):
+        """/proc/cpuinfo with 12 threads, /dev/kvm and the kvm module's nested=1"""
+        amd = vendor in ("AuthenticAMD", "HygonGenuine")
+        model = "AMD Ryzen 5 5500GT with Radeon Graphics" if amd else "Intel(R) Core(TM) CPU"
+        blocks = [
+            "processor\t: %d\nvendor_id\t: %s\nmodel name\t: %s\nflags\t\t: fpu %s\n"
+            % (number, vendor, model, " ".join(flags))
+            for number in range(12)
+        ]
+        self.write("/proc/cpuinfo", "\n".join(blocks), mode=0o444)
+        self.write("/dev/kvm", "", mode=0o666)
+        module = "kvm_amd" if amd else "kvm_intel"
+        self.write("/sys/module/%s/parameters/nested" % module, "1\n" if amd else "Y\n")
+
+    def acpi_table(self, name):
+        self.write(
+            "/sys/firmware/acpi/tables/" + name, name.encode("ascii") + b"\0" * 44, mode=0o400
+        )
+
+    def iommu_group(self, number, bdfs, dtype="DMA-FQ"):
+        group = "/sys/kernel/iommu_groups/%d" % number
+        self.mkdir(group + "/devices")
+        self.write(group + "/type", dtype + "\n")
+        for bdf in bdfs:
+            self.symlink(group + "/devices/" + bdf, self.devpaths[bdf])
+            self.symlink(self.devpaths[bdf] + "/iommu_group", group)
+
+    # Devices
+
+    def pci(
+        self,
+        bdf,
+        vendor,
+        device,
+        pci_class,
+        driver=None,
+        module=None,
+        boot_vga=None,
+        group=None,
+        drm=(),
+        modalias=None,
+        parent=None,
+    ):
+        """A PCI function below the root bus, or below the bridge ``parent``"""
+        base = self.devpaths[parent] if parent else "/sys/devices/pci0000:00"
+        devpath = base + "/" + bdf
+        self.devpaths[bdf] = devpath
+        self.mkdir(devpath)
+        self.write(devpath + "/vendor", "0x%04x\n" % vendor)
+        self.write(devpath + "/device", "0x%04x\n" % device)
+        self.write(devpath + "/class", "0x%06x\n" % pci_class)
+        if modalias is None:
+            modalias = "pci:v%08Xd%08Xsv00000000sd00000000bc%02Xsc%02Xi%02X" % (
+                vendor,
+                device,
+                pci_class >> 16,
+                (pci_class >> 8) & 0xFF,
+                pci_class & 0xFF,
+            )
+        self.write(devpath + "/modalias", modalias + "\n")
+        if boot_vga is not None:
+            self.write(devpath + "/boot_vga", "1\n" if boot_vga else "0\n")
+        self.symlink("/sys/bus/pci/devices/" + bdf, devpath)
+        if driver:
+            self.bind(bdf, driver, module)
+        if group is not None:
+            self.mkdir("/sys/kernel/iommu_groups/%d/devices" % group)
+            if not os.path.exists(self.local("/sys/kernel/iommu_groups/%d/type" % group)):
+                self.write("/sys/kernel/iommu_groups/%d/type" % group, "DMA-FQ\n")
+            self.symlink("/sys/kernel/iommu_groups/%d/devices/%s" % (group, bdf), devpath)
+            self.symlink(devpath + "/iommu_group", "/sys/kernel/iommu_groups/%d" % group)
+        for node in drm:
+            self.mkdir(devpath + "/drm/" + node)
+            self.symlink("/sys/class/drm/" + node, devpath + "/drm/" + node)
+            self.write("/dev/dri/" + node, "", mode=0o660)
+        return devpath
+
+    def bind(self, bdf, driver, module=None):
+        """Bind the PCI function ``bdf`` to ``driver``"""
+        drvdir = "/sys/bus/pci/drivers/" + driver
+        self.mkdir(drvdir)
+        self.symlink(self.devpaths[bdf] + "/driver", drvdir)
+        self.symlink(drvdir + "/" + bdf, self.devpaths[bdf])
+        if module:
+            self.mkdir("/sys/module/" + module)
+            self.symlink(drvdir + "/module", "/sys/module/" + module)
+
+    def drm_connector(self, card, name, status, bdf):
+        connector = "%s/drm/%s/%s-%s" % (self.devpaths[bdf], card, card, name)
+        self.mkdir(connector)
+        self.write(connector + "/status", status + "\n")
+        self.symlink("/sys/class/drm/%s-%s" % (card, name), connector)
+
+    def usb_device(self, bdf, port, vendor, product, interfaces):
+        """
+        A USB device on the controller ``bdf``. ``interfaces``: (class,
+        subclass, protocol, key_bits); key_bits gives the interface an input
+        device with these key capabilities
+        """
+        devpath = "%s/usb1/1-%s" % (self.devpaths[bdf], port)
+        self.mkdir(devpath)
+        self.write(devpath + "/idVendor", "%04x\n" % vendor)
+        self.write(devpath + "/idProduct", "%04x\n" % product)
+        self.write(devpath + "/busnum", "1\n")
+        self._usb_devnum += 1
+        self.write(devpath + "/devnum", "%d\n" % self._usb_devnum)
+        self.symlink("/sys/bus/usb/devices/1-%s" % port, devpath)
+        for number, (cls, subclass, protocol, key_bits) in enumerate(interfaces):
+            iface = "%s/1-%s:1.%d" % (devpath, port, number)
+            self.mkdir(iface)
+            self.write(iface + "/bInterfaceClass", "%02x\n" % cls)
+            self.write(iface + "/bInterfaceSubClass", "%02x\n" % subclass)
+            self.write(iface + "/bInterfaceProtocol", "%02x\n" % protocol)
+            if key_bits:
+                self._input_count += 1
+                hid = "%s/0003:%04X:%04X.%04X" % (iface, vendor, product, self._input_count)
+                inputdir = "%s/input/input%d" % (hid, self._input_count)
+                self.write(inputdir + "/capabilities/key", key_bits + "\n")
+                self.write(inputdir + "/id/bustype", "0003\n")
+                self.symlink("/sys/class/input/input%d" % self._input_count, inputdir)
+        return devpath
+
+    def block(self, name, bdf_path, partitions=(), slaves=(), devnum=None):
+        """
+        A block device below the PCI function ``bdf_path`` (None: a virtual
+        device such as zram0); partitions are names below it
+        """
+        if bdf_path is None:
+            devpath = "/sys/devices/virtual/block/" + name
+        else:
+            devpath = "%s/nvme/nvme0/%s" % (self.devpaths[bdf_path], name)
+        major, minor = (devnum or "259:0").split(":")
+        self.mkdir(devpath)
+        self.write(devpath + "/dev", "%s:%s\n" % (major, minor))
+        self.symlink("/sys/block/" + name, devpath)
+        self.symlink("/sys/class/block/" + name, devpath)
+        self.write("/dev/" + name, "", mode=0o660)
+        for offset, part in enumerate(partitions, start=1):
+            partpath = devpath + "/" + part
+            self.mkdir(partpath)
+            self.write(partpath + "/dev", "%s:%d\n" % (major, int(minor) + offset))
+            self.write(partpath + "/partition", "%d\n" % offset)
+            self.symlink("/sys/class/block/" + part, partpath)
+            self.write("/dev/" + part, "", mode=0o660)
+        for slave in slaves:
+            self.symlink(devpath + "/slaves/" + slave, "/sys/class/block/" + slave)
+        return devpath
+
+    # /proc and /sys files
+
+    def mountinfo(self, entries):
+        """
+        /proc/self/mountinfo from entries: (mount id, parent id,
+        major:minor, root, mount point, fstype, source, super options)
+        """
+        lines = ["%d %d %s %s %s rw,relatime - %s %s %s" % entry for entry in entries]
+        self.write("/proc/self/mountinfo", "\n".join(lines) + "\n", mode=0o444)
+
+    def swaps(self, entries):
+        """entries: (device, type, size KiB)"""
+        lines = ["Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority"]
+        lines += ["%s\t\t%s\t%d\t\t0\t\t100" % entry for entry in entries]
+        self.write("/proc/swaps", "\n".join(lines) + "\n", mode=0o444)
+
+    def btrfs(self, fsid, members):
+        for member in members:
+            self.symlink(
+                "/sys/fs/btrfs/%s/devices/%s" % (fsid, member), "/sys/class/block/" + member
+            )
+
+    def meminfo(self, total_kib, available_kib, hugepagesize_kib=2048):
+        lines = [
+            "MemTotal:       %d kB" % total_kib,
+            "MemFree:        %d kB" % (available_kib - 1048576),
+            "MemAvailable:   %d kB" % available_kib,
+            "HugePages_Total:       0",
+            "HugePages_Free:        0",
+            "HugePages_Rsvd:        0",
+            "HugePages_Surp:        0",
+            "Hugepagesize:       %d kB" % hugepagesize_kib,
+        ]
+        self.write("/proc/meminfo", "\n".join(lines) + "\n", mode=0o444)
+
+    def hugepage_pool(self, page_kib, nr=0, free=0, resv=0, surplus=0, overcommit=0):
+        pool = "/sys/kernel/mm/hugepages/hugepages-%dkB" % page_kib
+        values = {
+            "nr_hugepages": nr,
+            "free_hugepages": free,
+            "resv_hugepages": resv,
+            "surplus_hugepages": surplus,
+            "nr_overcommit_hugepages": overcommit,
+        }
+        for name, value in values.items():
+            self.write("%s/%s" % (pool, name), "%d\n" % value)
+
+    def mounts(self, entries):
+        """entries: (source, mount point, fstype, options)"""
+        lines = ["%s %s %s %s 0 0" % entry for entry in entries]
+        self.write("/proc/mounts", "\n".join(lines) + "\n", mode=0o444)
+
+    def cmdline(self, text):
+        self.write("/proc/cmdline", text + "\n", mode=0o444)
+
+    def selinux(self, mode="enforcing"):
+        if mode == "disabled":
+            self.remove("/sys/fs/selinux")
+        else:
+            self.write("/sys/fs/selinux/enforce", "1" if mode == "enforcing" else "0")
+        self.write("/etc/selinux/config", "SELINUX=%s\nSELINUXTYPE=targeted\n" % mode)
+
+    def secure_boot(self, enabled=True, lockdown="integrity"):
+        name = "SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+        self.write("/sys/firmware/efi/efivars/" + name, b"\x06\x00\x00\x00" + bytes([int(enabled)]))
+        modes = ["none", "integrity", "confidentiality"]
+        text = " ".join("[%s]" % mode if mode == lockdown else mode for mode in modes)
+        self.write("/sys/kernel/security/lockdown", text + "\n", mode=0o444)
+
+    def btime(self, epoch):
+        self.write(
+            "/proc/stat",
+            "cpu  100 0 100 1000 0 0 0 0 0 0\nbtime %d\nprocesses 1000\n" % epoch,
+            mode=0o444,
+        )
+
+    def current_btime(self):
+        with open(self.local("/proc/stat"), encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("btime "):
+                    return int(line.split()[1])
+        return None
+
+    def tool(self, name):
+        """A trusted fake tool in /usr/bin; its "#!" line names no interpreter: it cannot start"""
+        if not os.path.lexists(self.local("/usr/sbin")):
+            self.mkdir("/usr/bin")
+            self.symlink("/usr/sbin", "/usr/bin")
+        self.write("/usr/bin/" + name, FAKE_TOOL_SCRIPT % name, mode=0o755)
+
+    def kernel(self, kver, image=True, mtime=None):
+        """An installed kernel with its BLS entry, modules and initramfs image"""
+        self._kernel_count += 1
+        if mtime is None:
+            mtime = self.KERNEL_MTIME + 86400 * self._kernel_count
+        self.mkdir("/boot")
+        self.write("/boot/vmlinuz-" + kver, b"\x7fELF fake kernel", mode=0o755)
+        paths = ["/boot/vmlinuz-" + kver]
+        if image:
+            self.write("/boot/initramfs-%s.img" % kver, b"fake initramfs", mode=0o600)
+            paths.append("/boot/initramfs-%s.img" % kver)
+        self.mkdir("/boot/loader/entries", 0o700)
+        entry = "/boot/loader/entries/%s-%s.conf" % (MACHINE_ID, kver)
+        self.write(
+            entry,
+            "title Fedora Linux (%s) 45 (Workstation Edition)\nversion %s\nlinux /vmlinuz-%s\n"
+            "initrd /initramfs-%s.img $tuned_initrd\noptions root=UUID=%s ro "
+            "rootflags=subvol=root rhgb quiet\ngrub_users $grub_users\ngrub_arg --unrestricted\n"
+            "grub_class fedora\n" % (kver, kver, kver, kver, self.ROOT_UUID),
+            mode=0o600,
+        )
+        paths.append(entry)
+        self.write(
+            "/usr/lib/modules/%s/modules.dep" % kver,
+            "kernel/drivers/vfio/pci/vfio-pci.ko.xz: kernel/drivers/vfio/vfio.ko.xz\n",
+        )
+        self.write("/usr/lib/modules/%s/vmlinuz" % kver, b"\x7fELF fake kernel", mode=0o755)
+        for path in paths:
+            os.utime(self.local(path), (mtime, mtime), follow_symlinks=False)
+
+    def rescue(self, image=True):
+        self.mkdir("/boot")
+        self.write("/boot/vmlinuz-0-rescue-" + MACHINE_ID, b"\x7fELF fake rescue", mode=0o755)
+        if image:
+            self.write("/boot/initramfs-0-rescue-%s.img" % MACHINE_ID, b"fake rescue", mode=0o600)
+        self.mkdir("/boot/loader/entries", 0o700)
+        self.write(
+            "/boot/loader/entries/%s-0-rescue.conf" % MACHINE_ID,
+            "title Fedora Linux (0-rescue-%s) 45 (Workstation Edition)\nversion 0-rescue-%s\n"
+            "linux /vmlinuz-0-rescue-%s\ninitrd /initramfs-0-rescue-%s.img\n"
+            "options root=UUID=%s ro rootflags=subvol=root rhgb quiet\n"
+            % (MACHINE_ID, MACHINE_ID, MACHINE_ID, MACHINE_ID, self.ROOT_UUID),
+            mode=0o600,
+        )
+
+    def container_marker(self, name):
+        self.write(name if name.startswith("/") else "/" + name, "")
+
+    def rpm_lock_file(self):
+        self.write(FakeRpm.LOCK_PATH, "", mode=0o644)
+
+    def default_kernel(self):
+        return self.KERNELS[-1]
+
+    def _boot_state(self, now):
+        """The files a boot writes: cmdline, running kernel, /run, btime"""
+        kver = self.default_kernel()
+        self.cmdline(
+            "BOOT_IMAGE=(hd0,gpt2)/vmlinuz-%s root=UUID=%s ro rootflags=subvol=root rhgb quiet"
+            % (kver, self.ROOT_UUID)
+        )
+        self.write("/proc/sys/kernel/osrelease", kver + "\n", mode=0o444)
+        self.remove("/run")
+        self.mkdir("/run", 0o755)
+        self.mkdir("/run/bluevm", 0o755)
+        self.mkdir("/run/bluevm/hugepages", 0o700)
+        self.hugepage_pool(2048)
+        self.btime(int(now.timestamp()))
+
+    def reference_host(self, fresh=True):
+        """
+        The machine of tests/data/testdriver/bluevm-ref.xml (section 12.2),
+        all-OK for hostcheck by construction. fresh=True: nouveau and
+        snd_hda_intel drive the RTX slot (card1, renderD129) and no blueVM
+        file exists. fresh=False: the RTX functions have no driver and no
+        DRM nodes, then each CONFIGURED_STATE entry adds its configured
+        state; no record is written under /var/lib/bluevm.
+        """
+        self.write("/etc/machine-id", MACHINE_ID + "\n", mode=0o444)
+        self.write("/etc/os-release", 'NAME="Fedora Linux"\nVERSION_ID=45\nID=fedora\n')
+        self.symlink("/lib", "/usr/lib")
+        self.cpu()
+        self.acpi_table("IVRS")
+        self.write(
+            "/etc/default/grub",
+            'GRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX="rhgb quiet"\nGRUB_ENABLE_BLSCFG=true\n',
+        )
+        self.mkdir("/etc/libvirt", 0o700)
+        self.mkdir("/etc/modprobe.d")
+        self.mkdir("/etc/dracut.conf.d")
+        self.mkdir("/var/lib")
+        self.mkdir("/var/log")
+        for name in ("grubby", "dracut", "lsinitrd", "modprobe", "systemctl", "restorecon"):
+            self.tool(name)
+        for name in ("rpm", "virtqemud"):
+            self.tool(name)
+        self.rpm_lock_file()
+        # PCI: the GPU slot shares group 1 with the dummy host bridge and the GPP bridge
+        self.pci("0000:00:00.0", 0x1022, 0x1630, 0x060000, group=0)
+        self.pci("0000:00:01.0", 0x1022, 0x1632, 0x060000, group=1)
+        self.pci("0000:00:01.1", 0x1022, 0x1633, 0x060400, driver="pcieport", group=1)
+        gpu_driver, audio_driver = ("nouveau", "snd_hda_intel") if fresh else (None, None)
+        self.pci(
+            self.RTX,
+            0x10DE,
+            0x2482,
+            0x030000,
+            driver=gpu_driver,
+            module=gpu_driver,
+            boot_vga=False,
+            group=1,
+            drm=("card1", "renderD129") if fresh else (),
+            parent="0000:00:01.1",
+        )
+        self.pci(
+            self.RTX_AUDIO,
+            0x10DE,
+            0x228B,
+            0x040300,
+            driver=audio_driver,
+            module=audio_driver,
+            group=1,
+            parent="0000:00:01.1",
+        )
+        # Placeholders (real IDs unknown): NVMe, chipset USB controller, NIC
+        for bridge, group in (("0000:00:02.1", 2), ("0000:00:02.2", 4), ("0000:00:02.3", 6)):
+            self.pci(bridge, 0x1022, 0x1634, 0x060400, driver="pcieport", group=group)
+        self.pci(
+            self.NVME,
+            0xFFFE,
+            0x0001,
+            0x010802,
+            driver="nvme",
+            module="nvme",
+            group=3,
+            parent="0000:00:02.1",
+        )
+        self.pci(
+            self.USB,
+            0xFFFE,
+            0x0002,
+            0x0C0330,
+            driver="xhci_hcd",
+            module="xhci_pci",
+            group=5,
+            parent="0000:00:02.2",
+        )
+        self.pci(
+            self.NIC,
+            0xFFFE,
+            0x0003,
+            0x020000,
+            driver="r8169",
+            module="r8169",
+            group=7,
+            parent="0000:00:02.3",
+        )
+        self.pci("0000:00:08.1", 0x1022, 0x1635, 0x060400, driver="pcieport", group=8)
+        self.pci(
+            self.IGPU,
+            0x1002,
+            0x1638,
+            0x030000,
+            driver="amdgpu",
+            module="amdgpu",
+            boot_vga=True,
+            group=9,
+            drm=("card0", "renderD128"),
+            parent="0000:00:08.1",
+        )
+        self.pci(
+            self.IGPU_AUDIO,
+            0x1002,
+            0x1637,
+            0x040300,
+            driver="snd_hda_intel",
+            module="snd_hda_intel",
+            group=10,
+            parent="0000:00:08.1",
+        )
+        self.drm_connector("card0", "HDMI-A-1", "connected", self.IGPU)
+        if fresh:
+            self.drm_connector("card1", "DP-1", "disconnected", self.RTX)
+        # Keyboard (boot protocol, keys) and mouse on the chipset USB controller (placeholder IDs)
+        self.usb_device(
+            self.USB,
+            "2",
+            0xFFFE,
+            0x1001,
+            [(3, 1, 1, "1000000000007 ff9f207ac14057ff febeffdfffefffff fffffffffffffffe")],
+        )
+        self.usb_device(self.USB, "3", 0xFFFE, 0x1002, [(3, 1, 2, "")])
+        # Storage: one NVMe with the ESP, /boot, the btrfs root and a Windows partition
+        self.block(
+            "nvme0n1",
+            self.NVME,
+            ("nvme0n1p1", "nvme0n1p2", "nvme0n1p3", "nvme0n1p4"),
+            devnum="259:0",
+        )
+        self.block("zram0", None, devnum="251:0")
+        self.btrfs(self.ROOT_UUID, ["nvme0n1p3"])
+        self.mountinfo(
+            [
+                (60, 1, "0:30", "/root", "/", "btrfs", "/dev/nvme0n1p3", "rw,subvol=/root"),
+                (61, 60, "0:30", "/home", "/home", "btrfs", "/dev/nvme0n1p3", "rw,subvol=/home"),
+                (62, 60, "259:2", "/", "/boot", "ext4", "/dev/nvme0n1p2", "rw"),
+                (63, 62, "259:1", "/", "/boot/efi", "vfat", "/dev/nvme0n1p1", "rw,umask=0077"),
+                (64, 60, "0:40", "/", "/dev/hugepages", "hugetlbfs", "hugetlbfs", "rw,pagesize=2M"),
+            ]
+        )
+        self.mounts(
+            [
+                ("/dev/nvme0n1p3", "/", "btrfs", "rw,subvol=/root"),
+                ("/dev/nvme0n1p3", "/home", "btrfs", "rw,subvol=/home"),
+                ("/dev/nvme0n1p2", "/boot", "ext4", "rw"),
+                ("/dev/nvme0n1p1", "/boot/efi", "vfat", "rw,umask=0077"),
+                ("hugetlbfs", "/dev/hugepages", "hugetlbfs", "rw,pagesize=2M"),
+            ]
+        )
+        self.mkdir("/dev/hugepages")
+        self.swaps([("/dev/zram0", "partition", 8388604)])
+        self.meminfo(32 * 1048576, 28 * 1048576)
+        for kver in self.KERNELS:
+            self.kernel(kver)
+        self.rescue()
+        self.mkdir("/boot/efi", 0o700)
+        self.mkdir("/boot/efi/EFI/fedora", 0o700)
+        self.selinux("enforcing")
+        self.secure_boot(True)
+        self._boot_state(FIXED_NOW - datetime.timedelta(hours=1))
+        if not fresh:
+            for configure in CONFIGURED_STATE:
+                configure(self)
+
+    def simulate_reboot(self, now):
+        """
+        A restart at ``now`` (an aware datetime, env.clock()): each
+        REBOOT_RULES entry runs first, then the boot state is written again,
+        btime becomes ``now`` and the fake boottime of ``env`` moves on
+        """
+        current = self.current_btime()
+        when = int(now.timestamp())
+        assert current is None or when >= current, "simulate_reboot(): %s is before btime" % now
+        for rule in REBOOT_RULES:
+            rule(self, now)
+        self._boot_state(now)
+        if self.env is not None and isinstance(self.env.boottime, FakeBoottime):
+            self.env.boottime.set(self.env.boottime() + REBOOT_BOOTTIME_STEP)
+
+    def pci_inventory(self):
+        """{bdf: (vendor, device, class, IOMMU group)} of every PCI function in the tree"""
+        inventory = {}
+        for bdf in sorted(os.listdir(self.local("/sys/bus/pci/devices"))):
+            devdir = self.local("/sys/bus/pci/devices/" + bdf)
+            values = []
+            for name in ("vendor", "device", "class"):
+                with open(os.path.join(devdir, name), encoding="utf-8") as f:
+                    values.append(int(f.read(), 16))
+            group = int(os.path.basename(os.readlink(os.path.join(devdir, "iommu_group"))))
+            inventory[bdf] = (*values, group)
+        return inventory
+
+
+REFERENCE_XML = os.path.join(utils.DATADIR, "testdriver", "bluevm-ref.xml")
+
+
+def reference_uri(caps="kvm-x86_64.xml", domcaps="kvm-x86_64-domcaps-latest.xml"):
+    """
+    The magic test-driver URI of the reference host: bluevm-ref.xml as a
+    KVM host that says it is qemu:///system, like utils.URIs.kvm_x86
+    """
+    capsdir = os.path.join(utils.DATADIR, "capabilities")
+    uri = "__virtinst_test__test://%s,predictable,fakeuri=qemu:///system" % REFERENCE_XML
+    if caps:
+        uri += ",caps=%s" % os.path.join(capsdir, caps)
+    if domcaps:
+        uri += ",domcaps=%s" % os.path.join(capsdir, domcaps)
+    return uri
+
+
+def reference_connect(**kwargs):
+    """An env.connect that returns a test-driver connection on bluevm-ref.xml"""
+    conn = utils.URIs.openconn(reference_uri(**kwargs))
+    return lambda: conn
+
+
+#############################
+# Tripwire matrix (S1 part) #
+#############################
+
+
+def _matrix_root(tmp_path):
+    root = os.path.join(tmp_path, "matrix-root")
+    os.makedirs(root, exist_ok=True)
+    return root
+
+
+def _host_env_fields(tmp_path):
+    return fake_env_fields(_matrix_root(tmp_path))
+
+
+def _host_env_without(name):
+    def prepare(tmp_path):
+        fields = _host_env_fields(tmp_path)
+        del fields[name]
+        return lambda: hostrun.HostEnv(**fields)
+
+    return prepare
+
+
+def _host_env_on_host_root(tmp_path):
+    fields = _host_env_fields(tmp_path)
+    fields["root"] = "/"
+    return lambda: hostrun.HostEnv(**fields)
+
+
+def _real_runner_fake_root(tmp_path):
+    env = make_env(tmp_path)
+    return lambda: hostrun.RealRunner(env)
+
+
+def _real_runner_host_root(_tmp_path):
+    stub = types.SimpleNamespace(root="/")
+    return lambda: hostrun.RealRunner(stub)
+
+
+def _selinux_access(_tmp_path):
+    return lambda: hostrun.SelinuxfsAccess().access("a_t", "b_t", "file", ["read"])
+
+
+def _selinux_create(_tmp_path):
+    return lambda: hostrun.SelinuxfsAccess().create("a_t", "b_t", "process")
+
+
+def _nss_on_class(lookup):
+    # The lookups are static methods: called on the class, no __init__ runs
+    return lambda _tmp_path: lambda: lookup(hostrun.SystemNSS)
+
+
+def _no_transact(_hostpath, _request):
+    return b""
+
+
+def _selinux_real_transact(query):
+    # A fake HostFS, but the default transact, which opens the real selinuxfs
+    def prepare(tmp_path):
+        view = HostFS(_matrix_root(tmp_path))
+        return lambda: query(hostrun.SelinuxfsAccess(view, None))
+
+    return prepare
+
+
+def _selinux_real_hostfs(_tmp_path):
+    return lambda: hostrun.SelinuxfsAccess(None, _no_transact).access("a_t", "b_t", "file", [])
+
+
+def _selinux_host_root(_tmp_path):
+    view = types.SimpleNamespace(root="/")
+    return lambda: hostrun.SelinuxfsAccess(view, _no_transact).access("a_t", "b_t", "file", [])
+
+
+def _rpm_lock(tmp_path):
+    env = make_env(tmp_path)
+    return lambda: hostrun.RpmLock(env)
+
+
+HOST_DEFAULTS += [
+    ("HostFS('/')", lambda _tmp_path: lambda: HostFS("/")),
+    ("RealRunner on a fake root", _real_runner_fake_root),
+    ("RealRunner on root /", _real_runner_host_root),
+]
+HOST_DEFAULTS += [
+    ("HostEnv without %s" % name, _host_env_without(name)) for name in hostrun.HOST_TOUCHING_FIELDS
+]
+HOST_DEFAULTS += [
+    ("HostEnv on root /", _host_env_on_host_root),
+    ("SystemNSS", lambda _tmp_path: hostrun.SystemNSS),
+    ("SystemNSS.user_by_uid on the class", _nss_on_class(lambda nss: nss.user_by_uid(0))),
+    ("SystemNSS.group on the class", _nss_on_class(lambda nss: nss.group("root"))),
+    ("SelinuxfsAccess access", _selinux_access),
+    ("SelinuxfsAccess create", _selinux_create),
+    (
+        "SelinuxfsAccess access with the real transact",
+        _selinux_real_transact(lambda query: query.access("a_t", "b_t", "file", ["read"])),
+    ),
+    (
+        "SelinuxfsAccess create with the real transact",
+        _selinux_real_transact(lambda query: query.create("a_t", "b_t", "process")),
+    ),
+    ("SelinuxfsAccess with the real HostFS", _selinux_real_hostfs),
+    ("SelinuxfsAccess on root /", _selinux_host_root),
+    ("rpm lock", _rpm_lock),
+    ("inhibitor", lambda _tmp_path: lambda: hostrun.LogindInhibitor("shutdown:sleep", "test")),
+    ("connect", lambda _tmp_path: hostrun.connect_system),
+    ("disk_free", lambda _tmp_path: lambda: hostrun.statvfs_free("/", "/")),
+]
+
+
+class HostAccessRecorder:
+    """
+    While active, record and refuse every call that could reach the host
+    (section 12.1): file, directory, user database, socket and libvirt
+    calls, the spawn, and imports of gi. A refused call is a "host-access"
+    violation and raises AssertionError; the real function never runs, so
+    a broken tripwire fails the tripwire matrix without touching the host.
+    """
+
+    def __init__(self, patch):
+        import grp
+        import pwd
+        import socket
+
+        import libvirt
+
+        from virtinst import cli
+
+        self.calls = []
+        targets = [
+            (builtins, "open"),
+            (io, "open"),
+            (os, "open"),
+            (os, "stat"),
+            (os, "lstat"),
+            (os, "statvfs"),
+            (os, "listdir"),
+            (os, "scandir"),
+            (os, "readlink"),
+            (os, "getxattr"),
+            (os, "chdir"),
+            (socket, "socket"),
+            (libvirt, "open"),
+            (libvirt, "openReadOnly"),
+            (libvirt, "openAuth"),
+            (cli, "getConnection"),
+            (subprocess.Popen, "_execute_child"),
+        ]
+        targets += [(pwd, name) for name in dir(pwd) if name.startswith("getpw")]
+        targets += [(grp, name) for name in dir(grp) if name.startswith("getgr")]
+        for target, name in targets:
+            patch.setattr(target, name, self._recorder(target, name))
+        original_import = builtins.__import__
+
+        def recording_import(name, *args, **kwargs):
+            if name == "gi" or name.startswith("gi."):
+                self._refuse("import", name)
+            return original_import(name, *args, **kwargs)
+
+        patch.setattr(builtins, "__import__", recording_import)
+
+    def _refuse(self, label, detail):
+        self.calls.append((label, detail))
+        record_violation("host-access", "%s %r" % (label, detail))
+        raise AssertionError("HostAccessRecorder: %s would reach the host" % label)
+
+    def _recorder(self, target, name):
+        label = "%s.%s" % (getattr(target, "__name__", target), name)
+
+        def record(*args, **_kwargs):
+            self._refuse(label, args[:2])
+
+        return record

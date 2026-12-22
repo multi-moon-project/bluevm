@@ -1,0 +1,73 @@
+<capabilities>
+  <!-- Synthetic host for blueVM tests, not taken from a real machine.
+       AMD-style 16 cores / 32 threads on two CCDs: SMT siblings N and N+16,
+       96 MiB L3 (3D V-Cache) on CCD0 and 32 MiB L3 on CCD1. Zen 4 signature
+       (CPUID family 25): one L3 per CCD.
+  -->
+
+  <host>
+    <cpu>
+      <arch>x86_64</arch>
+      <model>EPYC-Genoa</model>
+      <vendor>AMD</vendor>
+      <signature family='25' model='97' stepping='2'/>
+      <topology sockets='1' dies='1' clusters='1' cores='16' threads='2'/>
+      <pages unit='KiB' size='4'/>
+      <pages unit='KiB' size='2048'/>
+      <pages unit='KiB' size='1048576'/>
+    </cpu>
+    <iommu support='yes'/>
+    <topology>
+      <cells num='1'>
+        <cell id='0'>
+          <memory unit='KiB'>32559108</memory>
+          <pages unit='KiB' size='4'>8139777</pages>
+          <pages unit='KiB' size='2048'>0</pages>
+          <pages unit='KiB' size='1048576'>0</pages>
+          <distances>
+            <sibling id='0' value='10'/>
+          </distances>
+          <cpus num='32'>
+            <cpu id='0' socket_id='0' die_id='0' cluster_id='0' core_id='0' siblings='0,16'/>
+            <cpu id='1' socket_id='0' die_id='0' cluster_id='1' core_id='1' siblings='1,17'/>
+            <cpu id='2' socket_id='0' die_id='0' cluster_id='2' core_id='2' siblings='2,18'/>
+            <cpu id='3' socket_id='0' die_id='0' cluster_id='3' core_id='3' siblings='3,19'/>
+            <cpu id='4' socket_id='0' die_id='0' cluster_id='4' core_id='4' siblings='4,20'/>
+            <cpu id='5' socket_id='0' die_id='0' cluster_id='5' core_id='5' siblings='5,21'/>
+            <cpu id='6' socket_id='0' die_id='0' cluster_id='6' core_id='6' siblings='6,22'/>
+            <cpu id='7' socket_id='0' die_id='0' cluster_id='7' core_id='7' siblings='7,23'/>
+            <cpu id='8' socket_id='0' die_id='0' cluster_id='8' core_id='8' siblings='8,24'/>
+            <cpu id='9' socket_id='0' die_id='0' cluster_id='9' core_id='9' siblings='9,25'/>
+            <cpu id='10' socket_id='0' die_id='0' cluster_id='10' core_id='10' siblings='10,26'/>
+            <cpu id='11' socket_id='0' die_id='0' cluster_id='11' core_id='11' siblings='11,27'/>
+            <cpu id='12' socket_id='0' die_id='0' cluster_id='12' core_id='12' siblings='12,28'/>
+            <cpu id='13' socket_id='0' die_id='0' cluster_id='13' core_id='13' siblings='13,29'/>
+            <cpu id='14' socket_id='0' die_id='0' cluster_id='14' core_id='14' siblings='14,30'/>
+            <cpu id='15' socket_id='0' die_id='0' cluster_id='15' core_id='15' siblings='15,31'/>
+            <cpu id='16' socket_id='0' die_id='0' cluster_id='0' core_id='0' siblings='0,16'/>
+            <cpu id='17' socket_id='0' die_id='0' cluster_id='1' core_id='1' siblings='1,17'/>
+            <cpu id='18' socket_id='0' die_id='0' cluster_id='2' core_id='2' siblings='2,18'/>
+            <cpu id='19' socket_id='0' die_id='0' cluster_id='3' core_id='3' siblings='3,19'/>
+            <cpu id='20' socket_id='0' die_id='0' cluster_id='4' core_id='4' siblings='4,20'/>
+            <cpu id='21' socket_id='0' die_id='0' cluster_id='5' core_id='5' siblings='5,21'/>
+            <cpu id='22' socket_id='0' die_id='0' cluster_id='6' core_id='6' siblings='6,22'/>
+            <cpu id='23' socket_id='0' die_id='0' cluster_id='7' core_id='7' siblings='7,23'/>
+            <cpu id='24' socket_id='0' die_id='0' cluster_id='8' core_id='8' siblings='8,24'/>
+            <cpu id='25' socket_id='0' die_id='0' cluster_id='9' core_id='9' siblings='9,25'/>
+            <cpu id='26' socket_id='0' die_id='0' cluster_id='10' core_id='10' siblings='10,26'/>
+            <cpu id='27' socket_id='0' die_id='0' cluster_id='11' core_id='11' siblings='11,27'/>
+            <cpu id='28' socket_id='0' die_id='0' cluster_id='12' core_id='12' siblings='12,28'/>
+            <cpu id='29' socket_id='0' die_id='0' cluster_id='13' core_id='13' siblings='13,29'/>
+            <cpu id='30' socket_id='0' die_id='0' cluster_id='14' core_id='14' siblings='14,30'/>
+            <cpu id='31' socket_id='0' die_id='0' cluster_id='15' core_id='15' siblings='15,31'/>
+          </cpus>
+        </cell>
+      </cells>
+    </topology>
+    <cache>
+      <bank id='0' level='3' type='both' size='96' unit='MiB' cpus='0-7,16-23'/>
+      <bank id='1' level='3' type='both' size='32' unit='MiB' cpus='8-15,24-31'/>
+    </cache>
+  </host>
+
+</capabilities>

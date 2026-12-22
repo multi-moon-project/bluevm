@@ -36,3 +36,14 @@ install_data(
   ui_files,
   install_dir: pkgdir / 'ui'
 )
+
+# blueVM: blueVM windows
+bluevm_ui_files = files(
+  'bluevm-hostcheck.ui',
+  'bluevm-window.ui',
+)
+
+install_data(
+  bluevm_ui_files,
+  install_dir: pkgdir / 'ui'
+)

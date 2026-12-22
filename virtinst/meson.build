@@ -39,6 +39,8 @@ install_data(
 subdir('devices')
 subdir('domain')
 subdir('install')
+# blueVM: blueVM support code
+subdir('bluevm')
 
 conf = configuration_data()
 conf.set('version', meson.project_version())

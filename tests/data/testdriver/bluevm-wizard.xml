@@ -1,0 +1,1567 @@
+<node>
+<!--
+  blueVM wizard fixture (Phase 3, slices W1 and W2): a test-driver host
+  modelled on the reference desktop, an AMD Cezanne APU with its iGPU for
+  the host and an RTX 3070 Ti for the VM. PCI ids come from the PCI ID
+  database; the rest is synthetic. Paths such as /bluevm-images must not
+  exist on test machines, so nothing is read from them.
+
+  IOMMU groups (every member lists the whole group, bridges included):
+    0  00:00.0 root complex
+    1  00:01.0 dummy host bridge (no driver), 00:01.1 GPP bridge,
+       01:00.0 RTX 3070 Ti, 01:00.1 its HDMI audio
+       => ready: the host bridge and the PCI bridge are allowed peers
+    2  00:02.1 GPP bridge, 02:00.0 NVMe controller
+    3  00:02.2 GPP bridge, 04:00.0/04:00.1 a second NVIDIA GPU,
+       05:00.0 USB controller
+       => not ready: the USB controller shares the group
+    4  00:08.1 internal GPP bridge
+    5  0a:00.0 Cezanne iGPU
+    6  0a:00.1 Cezanne HDMI audio
+
+  libvirt's test driver drops <driver> when it loads this file, and it
+  loads every pool and network active and ignores the pool sizes of this
+  file: each pool has 100 GiB capacity, and its available space is that
+  minus the allocation of its volumes. tests/bluevm_testutil.py
+  wizard_conn() stops the pool "offline" and the network "isolated", so
+  tests see them inactive.
+
+  Static domains have fixed UUIDs b1e0a000-0000-4000-8000-0000000000NN.
+  The blueVM ones are virtinst's install build of the profile as libvirt's
+  test driver stores it, with the disk on /bluevm-vms/<name>.qcow2 (no
+  pool volume) and the ISO volumes of the pool "default" as DVDs.
+-->
+
+  <cpu>
+    <nodes>1</nodes>
+    <sockets>1</sockets>
+    <cores>6</cores>
+    <threads>2</threads>
+    <active>12</active>
+    <mhz>3600</mhz>
+    <model>x86_64</model>
+  </cpu>
+  <memory>32559108</memory>
+
+  <device>
+    <name>computer</name>
+    <capability type='system'>
+      <hardware>
+        <vendor>Synthetic</vendor>
+        <version>Desktop Board</version>
+        <uuid>00000000-b1e0-4000-8000-000000000003</uuid>
+      </hardware>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:00.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1630'>Renoir/Cezanne Root Complex</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='0'>
+        <address domain='0x0000' bus='0x00' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.0</path>
+    <parent>computer</parent>
+    <capability type='pci'>
+      <class>0x060000</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>0</function>
+      <product id='0x1632'>Renoir PCIe Dummy Host Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_01_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>1</slot>
+      <function>1</function>
+      <product id='0x1633'>Renoir PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.0</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>nouveau</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2482'>GA104 [GeForce RTX 3070 Ti]</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_01_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:01.1/0000:01:00.1</path>
+    <parent>pci_0000_00_01_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>1</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x228b'>GA104 High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='1'>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x0'/>
+        <address domain='0x0000' bus='0x00' slot='0x01' function='0x1'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>1</function>
+      <product id='0x1634'>Renoir/Cezanne PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_02_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.1/0000:02:00.0</path>
+    <parent>pci_0000_00_02_1</parent>
+    <driver>
+      <name>nvme</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x010802</class>
+      <domain>0</domain>
+      <bus>2</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0xa80a'>NVMe SSD Controller PM9A1/PM9A3/980PRO</product>
+      <vendor id='0x144d'>Samsung Electronics Co Ltd</vendor>
+      <iommuGroup number='2'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x1'/>
+        <address domain='0x0000' bus='0x02' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_02_2</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>2</slot>
+      <function>2</function>
+      <product id='0x1634'>Renoir/Cezanne PCIe GPP Bridge</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_04_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2/0000:04:00.0</path>
+    <parent>pci_0000_00_02_2</parent>
+    <driver>
+      <name>nouveau</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>4</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x2482'>GA104 [GeForce RTX 3070 Ti]</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_04_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2/0000:04:00.1</path>
+    <parent>pci_0000_00_02_2</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>4</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x228b'>GA104 High Definition Audio Controller</product>
+      <vendor id='0x10de'>NVIDIA Corporation</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_05_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:02.2/0000:05:00.0</path>
+    <parent>pci_0000_00_02_2</parent>
+    <driver>
+      <name>xhci_hcd</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x0c0330</class>
+      <domain>0</domain>
+      <bus>5</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x43ee'>500 Series Chipset USB 3.1 XHCI Controller</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <iommuGroup number='3'>
+        <address domain='0x0000' bus='0x00' slot='0x02' function='0x2'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x0'/>
+        <address domain='0x0000' bus='0x04' slot='0x00' function='0x1'/>
+        <address domain='0x0000' bus='0x05' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_00_08_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1</path>
+    <parent>computer</parent>
+    <driver>
+      <name>pcieport</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x060400</class>
+      <domain>0</domain>
+      <bus>0</bus>
+      <slot>8</slot>
+      <function>1</function>
+      <product id='0x1635'>Renoir/Cezanne Internal PCIe GPP Bridge to Bus</product>
+      <vendor id='0x1022'>Advanced Micro Devices, Inc. [AMD]</vendor>
+      <capability type='pci-bridge'/>
+      <iommuGroup number='4'>
+        <address domain='0x0000' bus='0x00' slot='0x08' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_0a_00_0</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:0a:00.0</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>amdgpu</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x030000</class>
+      <domain>0</domain>
+      <bus>10</bus>
+      <slot>0</slot>
+      <function>0</function>
+      <product id='0x1638'>Cezanne [Radeon Vega Series / Radeon Vega Mobile Series]</product>
+      <vendor id='0x1002'>Advanced Micro Devices, Inc. [AMD/ATI]</vendor>
+      <iommuGroup number='5'>
+        <address domain='0x0000' bus='0x0a' slot='0x00' function='0x0'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <device>
+    <name>pci_0000_0a_00_1</name>
+    <path>/sys/devices/pci0000:00/0000:00:08.1/0000:0a:00.1</path>
+    <parent>pci_0000_00_08_1</parent>
+    <driver>
+      <name>snd_hda_intel</name>
+    </driver>
+    <capability type='pci'>
+      <class>0x040300</class>
+      <domain>0</domain>
+      <bus>10</bus>
+      <slot>0</slot>
+      <function>1</function>
+      <product id='0x1637'>Renoir/Cezanne HDMI/DP Audio Controller</product>
+      <vendor id='0x1002'>Advanced Micro Devices, Inc. [AMD/ATI]</vendor>
+      <iommuGroup number='6'>
+        <address domain='0x0000' bus='0x0a' slot='0x00' function='0x1'/>
+      </iommuGroup>
+    </capability>
+  </device>
+
+  <network>
+    <name>default</name>
+    <uuid>b1e0c000-0000-4000-8000-000000000001</uuid>
+    <forward mode='nat'/>
+    <bridge name='virbr0' stp='on' delay='0'/>
+    <ip address='192.168.122.1' netmask='255.255.255.0'>
+      <dhcp>
+        <range start='192.168.122.2' end='192.168.122.254'/>
+      </dhcp>
+    </ip>
+  </network>
+
+  <!-- Inactive in tests: wizard_conn() stops it -->
+  <network>
+    <name>isolated</name>
+    <uuid>b1e0c000-0000-4000-8000-000000000002</uuid>
+    <bridge name='virbr9' stp='on' delay='0'/>
+    <ip address='192.168.200.1' netmask='255.255.255.0'/>
+  </network>
+
+  <!-- 100 GiB available: the volumes allocate nothing -->
+  <pool type='dir'>
+    <name>default</name>
+    <uuid>b1e0b000-0000-4000-8000-000000000001</uuid>
+    <source/>
+    <target>
+      <path>/bluevm-images</path>
+    </target>
+    <volume type='file'>
+      <name>Win11_24H2_x64.iso</name>
+      <capacity unit='bytes'>5819484160</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='iso'/>
+      </target>
+    </volume>
+    <volume type='file'>
+      <name>virtio-win.iso</name>
+      <capacity unit='bytes'>754950144</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='iso'/>
+      </target>
+    </volume>
+    <volume type='file'>
+      <name>existing.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+    <!-- The disk of plain-vm -->
+    <volume type='file'>
+      <name>used.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+    <!-- The disk of the running busy-vm -->
+    <volume type='file'>
+      <name>busy.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+    <!-- The disk of clone-vm -->
+    <volume type='file'>
+      <name>shared.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+    <!-- The backing file of overlay.qcow2 -->
+    <volume type='file'>
+      <name>base.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+    </volume>
+    <volume type='file'>
+      <name>overlay.qcow2</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='qcow2'/>
+      </target>
+      <backingStore>
+        <path>/bluevm-images/base.qcow2</path>
+        <format type='qcow2'/>
+      </backingStore>
+    </volume>
+  </pool>
+
+  <!-- 50 GiB available: filler.img allocates the other 50 GiB -->
+  <pool type='dir'>
+    <name>small</name>
+    <uuid>b1e0b000-0000-4000-8000-000000000002</uuid>
+    <source/>
+    <target>
+      <path>/bluevm-small</path>
+    </target>
+    <volume type='file'>
+      <name>filler.img</name>
+      <capacity unit='GiB'>50</capacity>
+      <allocation unit='GiB'>50</allocation>
+      <target>
+        <format type='raw'/>
+      </target>
+    </volume>
+  </pool>
+
+  <pool type='dir'>
+    <name>isos</name>
+    <uuid>b1e0b000-0000-4000-8000-000000000003</uuid>
+    <source/>
+    <target>
+      <path>/bluevm-isos</path>
+    </target>
+    <volume type='file'>
+      <name>other.iso</name>
+      <capacity unit='bytes'>4294967296</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <format type='iso'/>
+      </target>
+    </volume>
+  </pool>
+
+  <!-- Inactive in tests: wizard_conn() stops it -->
+  <pool type='dir'>
+    <name>offline</name>
+    <uuid>b1e0b000-0000-4000-8000-000000000004</uuid>
+    <source/>
+    <target>
+      <path>/bluevm-offline</path>
+    </target>
+  </pool>
+
+  <pool type='logical'>
+    <name>blockpool</name>
+    <uuid>b1e0b000-0000-4000-8000-000000000005</uuid>
+    <source>
+      <name>bluevm-vg</name>
+    </source>
+    <target>
+      <path>/dev/bluevm-vg</path>
+    </target>
+    <volume type='block'>
+      <name>winpart</name>
+      <capacity unit='GiB'>100</capacity>
+      <allocation unit='bytes'>0</allocation>
+      <target>
+        <path>/dev/bluevm-vg/winpart</path>
+        <format type='none'/>
+      </target>
+    </volume>
+  </pool>
+
+<!-- No marker; its disk is used.qcow2 -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>plain-vm</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000001</uuid>
+  <memory unit='KiB'>4194304</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='i686'>hvm</type>
+  </os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-images/used.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices>
+</domain>
+
+<!-- No marker; running; its disk is busy.qcow2 -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <name>busy-vm</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000002</uuid>
+  <memory unit='KiB'>4194304</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='i686'>hvm</type>
+  </os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-images/busy.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices>
+</domain>
+
+<!-- No marker; its disk is shared.qcow2 -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>clone-vm</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000003</uuid>
+  <memory unit='KiB'>4194304</memory>
+  <vcpu>2</vcpu>
+  <os>
+    <type arch='i686'>hvm</type>
+  </os>
+  <devices>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-images/shared.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+    </disk>
+  </devices>
+</domain>
+
+<!-- Marker v1, a valid record v1 at the stage drivers -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-recorded</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000011</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="1" profile="default"/>
+    <bluevmprov:provisioning xmlns:bluevmprov="urn:bluevm:libvirt:provisioning:1.0" version="1" uuid="b1e0a000-0000-4000-8000-000000000011" created="2026-12-21T09:00:00Z" updated="2026-12-21T09:40:00Z">
+      <bluevmprov:install setup-video="vga">
+        <bluevmprov:media role="windows" bus="sata" target="sda" source="/bluevm-images/Win11_24H2_x64.iso"/>
+        <bluevmprov:media role="virtio-win" bus="sata" target="sdb" source="/bluevm-images/virtio-win.iso"/>
+      </bluevmprov:install>
+      <bluevmprov:step id="start-install" value="done" at="2026-12-21T09:01:40Z"/>
+      <bluevmprov:step id="boot-from-dvd" value="done" at="2026-12-21T09:03:02Z"/>
+      <bluevmprov:step id="storage-driver" value="done" at="2026-12-21T09:10:00Z"/>
+      <bluevmprov:step id="windows-installed" value="done" at="2026-12-21T09:40:00Z"/>
+    </bluevmprov:provisioning>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-recorded.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+<!-- Marker version 2, from a newer blueVM -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-newer</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000012</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="2" profile="default"/>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-newer.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+<!-- Marker v1 without a setup record -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-norecord</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000013</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="1" profile="default"/>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-norecord.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+<!-- Marker v1 and an invalid record: setup-video qxl -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-badrecord</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000014</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="1" profile="default"/>
+    <bluevmprov:provisioning xmlns:bluevmprov="urn:bluevm:libvirt:provisioning:1.0" version="1" uuid="b1e0a000-0000-4000-8000-000000000014" created="2026-12-21T09:00:00Z" updated="2026-12-21T09:40:00Z">
+      <bluevmprov:install setup-video="qxl"/>
+    </bluevmprov:provisioning>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-badrecord.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+<!-- Marker v1 and a record of version 2, from a newer blueVM -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-futurerecord</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000015</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="1" profile="default"/>
+    <bluevmprov:provisioning xmlns:bluevmprov="urn:bluevm:libvirt:provisioning:1.0" version="2" uuid="b1e0a000-0000-4000-8000-000000000015" created="2026-12-21T09:00:00Z" updated="2026-12-21T09:40:00Z">
+      <bluevmprov:install setup-video="vga"/>
+      <bluevmprov:checkpoint id="later"/>
+    </bluevmprov:provisioning>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-futurerecord.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+<!-- Marker v1 and the record of win11-recorded, as a clone copies it -->
+<domain type='test' xmlns:test='http://libvirt.org/schemas/domain/test/1.0'>
+  <test:runstate>5</test:runstate>
+  <name>win11-mismatch</name>
+  <uuid>b1e0a000-0000-4000-8000-000000000016</uuid>
+  <metadata>
+    <libosinfo:libosinfo xmlns:libosinfo="http://libosinfo.org/xmlns/libvirt/domain/1.0">
+      <libosinfo:os id="http://microsoft.com/win/11"/>
+    </libosinfo:libosinfo>
+    <bluevm:vm xmlns:bluevm="urn:bluevm:libvirt:domain:1.0" version="1" profile="default"/>
+    <bluevmprov:provisioning xmlns:bluevmprov="urn:bluevm:libvirt:provisioning:1.0" version="1" uuid="b1e0a000-0000-4000-8000-000000000011" created="2026-12-21T09:00:00Z" updated="2026-12-21T09:40:00Z">
+      <bluevmprov:install setup-video="vga">
+        <bluevmprov:media role="windows" bus="sata" target="sda" source="/bluevm-images/Win11_24H2_x64.iso"/>
+        <bluevmprov:media role="virtio-win" bus="sata" target="sdb" source="/bluevm-images/virtio-win.iso"/>
+      </bluevmprov:install>
+      <bluevmprov:step id="start-install" value="done" at="2026-12-21T09:01:40Z"/>
+      <bluevmprov:step id="boot-from-dvd" value="done" at="2026-12-21T09:03:02Z"/>
+      <bluevmprov:step id="storage-driver" value="done" at="2026-12-21T09:10:00Z"/>
+      <bluevmprov:step id="windows-installed" value="done" at="2026-12-21T09:40:00Z"/>
+    </bluevmprov:provisioning>
+  </metadata>
+  <memory unit='KiB'>25165824</memory>
+  <currentMemory unit='KiB'>25165824</currentMemory>
+  <memoryBacking>
+    <hugepages/>
+  </memoryBacking>
+  <vcpu placement='static'>10</vcpu>
+  <cputune>
+    <vcpupin vcpu='0' cpuset='1'/>
+    <vcpupin vcpu='1' cpuset='7'/>
+    <vcpupin vcpu='2' cpuset='2'/>
+    <vcpupin vcpu='3' cpuset='8'/>
+    <vcpupin vcpu='4' cpuset='3'/>
+    <vcpupin vcpu='5' cpuset='9'/>
+    <vcpupin vcpu='6' cpuset='4'/>
+    <vcpupin vcpu='7' cpuset='10'/>
+    <vcpupin vcpu='8' cpuset='5'/>
+    <vcpupin vcpu='9' cpuset='11'/>
+    <emulatorpin cpuset='0,6'/>
+  </cputune>
+  <os firmware='efi'>
+    <type arch='i686'>hvm</type>
+    <firmware>
+      <feature enabled='yes' name='enrolled-keys'/>
+      <feature enabled='yes' name='secure-boot'/>
+    </firmware>
+  </os>
+  <features>
+    <acpi/>
+    <apic/>
+    <hyperv mode='custom'>
+      <relaxed state='on'/>
+      <vapic state='on'/>
+      <spinlocks state='on' retries='8191'/>
+      <vpindex state='on'/>
+      <runtime state='on'/>
+      <synic state='on'/>
+      <stimer state='on'/>
+      <frequencies state='on'/>
+      <tlbflush state='on'/>
+      <ipi state='on'/>
+      <evmcs state='on'/>
+      <avic state='on'/>
+    </hyperv>
+    <vmport state='off'/>
+    <smm state='on'/>
+  </features>
+  <cpu mode='host-passthrough' check='none'>
+    <topology sockets='1' dies='1' clusters='1' cores='5' threads='2'/>
+  </cpu>
+  <clock offset='localtime'>
+    <timer name='rtc' tickpolicy='catchup'/>
+    <timer name='pit' tickpolicy='delay'/>
+    <timer name='hpet' present='no'/>
+    <timer name='hypervclock' present='yes'/>
+  </clock>
+  <on_poweroff>destroy</on_poweroff>
+  <on_reboot>restart</on_reboot>
+  <on_crash>destroy</on_crash>
+  <pm>
+    <suspend-to-mem enabled='no'/>
+    <suspend-to-disk enabled='no'/>
+  </pm>
+  <devices>
+    <emulator>/usr/bin/qemu-system-x86_64</emulator>
+    <disk type='file' device='disk'>
+      <driver name='qemu' type='qcow2'/>
+      <source file='/bluevm-vms/win11-mismatch.qcow2'/>
+      <target dev='vda' bus='virtio'/>
+      <boot order='1'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/Win11_24H2_x64.iso'/>
+      <target dev='sda' bus='sata'/>
+      <readonly/>
+      <boot order='2'/>
+      <address type='drive' controller='0' bus='0' target='0' unit='0'/>
+    </disk>
+    <disk type='file' device='cdrom'>
+      <driver name='qemu' type='raw'/>
+      <source file='/bluevm-images/virtio-win.iso'/>
+      <target dev='sdb' bus='sata'/>
+      <readonly/>
+      <address type='drive' controller='0' bus='0' target='0' unit='1'/>
+    </disk>
+    <controller type='usb' index='0' model='qemu-xhci' ports='15'/>
+    <controller type='pci' index='0' model='pcie-root'/>
+    <controller type='pci' index='1' model='pcie-root-port'/>
+    <controller type='pci' index='2' model='pcie-root-port'/>
+    <controller type='pci' index='3' model='pcie-root-port'/>
+    <controller type='pci' index='4' model='pcie-root-port'/>
+    <controller type='pci' index='5' model='pcie-root-port'/>
+    <controller type='pci' index='6' model='pcie-root-port'/>
+    <controller type='pci' index='7' model='pcie-root-port'/>
+    <controller type='pci' index='8' model='pcie-root-port'/>
+    <controller type='pci' index='9' model='pcie-root-port'/>
+    <controller type='pci' index='10' model='pcie-root-port'/>
+    <controller type='pci' index='11' model='pcie-root-port'/>
+    <controller type='pci' index='12' model='pcie-root-port'/>
+    <controller type='pci' index='13' model='pcie-root-port'/>
+    <controller type='pci' index='14' model='pcie-root-port'/>
+    <controller type='sata' index='0'/>
+    <controller type='virtio-serial' index='0'/>
+    <interface type='network'>
+      <mac address='00:11:22:33:44:55'/>
+      <source network='default'/>
+      <target dev='testnet0'/>
+      <model type='virtio'/>
+    </interface>
+    <channel type='spicevmc'>
+      <target type='virtio' name='com.redhat.spice.0'/>
+    </channel>
+    <input type='mouse' bus='virtio'/>
+    <input type='keyboard' bus='virtio'/>
+    <tpm model='tpm-crb'>
+      <backend type='emulator' version='2.0'/>
+    </tpm>
+    <graphics type='spice' autoport='yes'>
+      <listen type='address'/>
+      <image compression='off'/>
+    </graphics>
+    <sound model='ich9'>
+      <audio id='1'/>
+    </sound>
+    <audio id='1' type='spice'/>
+    <video>
+      <model type='vga' vram='16384' heads='1' primary='yes'/>
+    </video>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x0'/>
+      </source>
+    </hostdev>
+    <hostdev mode='subsystem' type='pci' managed='yes'>
+      <source>
+        <address domain='0x0000' bus='0x01' slot='0x00' function='0x1'/>
+      </source>
+    </hostdev>
+    <memballoon model='none'/>
+    <shmem name='looking-glass'>
+      <model type='ivshmem-plain'/>
+      <size unit='M'>32</size>
+    </shmem>
+  </devices>
+</domain>
+
+</node>
