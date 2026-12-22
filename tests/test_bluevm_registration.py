@@ -428,6 +428,22 @@ def test_bluevm_registration_spec():
         assert lines.count(line) == 1
 
 
+def test_bluevm_registration_spec_epoch():
+    # Fedora ships a package of the same name with a higher release. Without the
+    # epoch the next "dnf upgrade" replaces blueVM's with it.
+    lines = _read("virt-manager.spec.in").splitlines()
+    epoch = lines.index("Epoch: 1")
+    assert [line for line in lines if line.startswith("Epoch:")] == ["Epoch: 1"]
+    assert lines[epoch - 1].startswith("# blueVM:")
+    assert "%" not in lines[epoch - 1]
+    # rpm knows %{epoch} only after the tag
+    assert epoch < lines.index("%global verrel %{epoch}:%{version}-%{release}")
+    # A requirement without the epoch means epoch 0, which no blueVM package has
+    own = [line for line in lines if line.startswith("Requires: virt-manager-common")]
+    assert len(own) == 2
+    assert set(own) == {"Requires: virt-manager-common = %{verrel}"}
+
+
 ######################
 # Entry points       #
 ######################

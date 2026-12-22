@@ -8,9 +8,11 @@
 # End local config
 
 Name: virt-manager
+# blueVM: outrank the distribution's package of the same name, which dnf would put back
+Epoch: 1
 Version: @VERSION@
 Release: 1%{?dist}
-%global verrel %{version}-%{release}
+%global verrel %{epoch}:%{version}-%{release}
 
 Summary: Desktop tool for managing virtual machines via libvirt
 License: GPL-2.0-or-later
