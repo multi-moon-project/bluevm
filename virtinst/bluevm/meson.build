@@ -8,11 +8,14 @@ virtinst_bluevm_sources = files(
   'hostfs.py',
   'hostinspect.py',
   'hostrun.py',
+  'hostwrite.py',
   'plan.py',
   'profile.py',
   'provisioning.py',
   'setupcheck.py',
   'topology.py',
+  'txn.py',
+  'txncmd.py',
   'wizard.py',
 )
 

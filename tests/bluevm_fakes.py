@@ -22,8 +22,10 @@ plan, profile, provisioning and ui do not import it yet.
 import builtins
 import contextlib
 import datetime
+import errno
 import fnmatch
 import functools
+import glob
 import hashlib
 import inspect
 import io
@@ -36,6 +38,7 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import types
 
 import pytest
@@ -43,7 +46,7 @@ import pytest
 import tests
 from tests import utils
 from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
-from virtinst.bluevm import hostcli, hostfs, hostrun
+from virtinst.bluevm import hostcli, hostfs, hostrun, hostwrite, txn
 from virtinst.bluevm.hostfs import HostFS
 
 FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
@@ -2478,3 +2481,462 @@ def _simulate_kernel_update(self, kver):
 
 SysfsBuilder.default_entry = _default_entry
 SysfsBuilder.simulate_kernel_update = _simulate_kernel_update
+
+
+
+
+##########################################
+# S3: safe writes and the transactions   #
+##########################################
+
+
+class FakeRestorecon:
+    """
+    restorecon <path> and restorecon -n -v <path>. mislabel(env, path)
+    gives a path the label WRONG: "-n -v" prints "Would relabel" for it,
+    plain restorecon corrects it, unless it is ``sticky``. fail(env, path)
+    makes every call for a path exit 1. Only a change saves the state, so
+    "-n -v" stays read-only.
+    """
+
+    WRONG = "system_u:object_r:tmp_t:s0"
+    DEFAULT = {"wrong": [], "sticky": [], "fail": [], "labels": {}}
+    # (host path pattern, type of the policy); anything else is etc_t
+    POLICY = (
+        ("/etc/modprobe.d/*", "modules_conf_t"),
+        ("/etc/libvirt/hooks", "virt_hook_t"),
+        ("/etc/libvirt/hooks/*", "virt_hook_t"),
+        ("/boot/*", "boot_t"),
+        ("/var/lib/bluevm*", "var_lib_t"),
+        ("/run/bluevm*", "var_run_t"),
+    )
+
+    def __init__(self, env):
+        self.env = env
+        self.state = _FakeState(env, "restorecon", self.DEFAULT)
+
+    @classmethod
+    def mislabel(cls, env, hostpath, sticky=False):
+        fake = cls(env)
+        data = fake.state.load()
+        data["sticky" if sticky else "wrong"].append(hostpath)
+        data["labels"][hostpath] = cls.WRONG
+        fake.state.save(data)
+
+    @classmethod
+    def fail(cls, env, hostpath, failing=True):
+        fake = cls(env)
+        data = fake.state.load()
+        data["fail"] = [item for item in data["fail"] if item != hostpath]
+        if failing:
+            data["fail"].append(hostpath)
+        fake.state.save(data)
+
+    @classmethod
+    def policy_label(cls, hostpath):
+        for pattern, name in cls.POLICY:
+            if fnmatch.fnmatchcase(hostpath, pattern):
+                return "system_u:object_r:%s:s0" % name
+        return "system_u:object_r:etc_t:s0"
+
+    def __call__(self, argv, input_bytes):
+        data = self.state.load()
+        dry = argv[1:3] == ["-n", "-v"]
+        paths = argv[3:] if dry else argv[1:]
+        if len(paths) != 1 or not paths[0].startswith("/"):
+            return command_result(argv, 1, "", "Unknown fake restorecon call: %s\n" % argv[1:])
+        hostpath = paths[0]
+        if not os.path.lexists(os.path.join(self.env.root, hostpath[1:])):
+            return command_result(argv, 255, "", "restorecon: lstat(%s) failed\n" % hostpath)
+        if hostpath in data["fail"]:
+            return command_result(argv, 1, "", "restorecon: cannot relabel %s\n" % hostpath)
+        wanted = self.policy_label(hostpath)
+        if dry:
+            wrong = hostpath in data["wrong"] + data["sticky"]
+            text = "Would relabel %s from %s to %s\n" % (hostpath, self.WRONG, wanted)
+            return command_result(argv, 0, text if wrong else "")
+        if data["labels"].get(hostpath) != wanted and hostpath not in data["sticky"]:
+            data["wrong"] = [item for item in data["wrong"] if item != hostpath]
+            data["labels"][hostpath] = wanted
+            self.state.save(data)
+        return command_result(argv)
+
+
+class FakeXattrs:
+    """
+    The getxattr() of the fake SELinuxLabeler: the labels that
+    FakeRestorecon gave, and ENODATA for a file it never labelled
+    """
+
+    def __init__(self, env):
+        self.env = env
+        self.state = _FakeState(env, "restorecon", FakeRestorecon.DEFAULT)
+
+    def __call__(self, path, name, follow_symlinks=True):
+        assert (name, follow_symlinks) == ("security.selinux", False)
+        hostpath = "/" + os.path.relpath(path, self.env.root)
+        label = self.state.load()["labels"].get(hostpath)
+        if label is None:
+            raise OSError(errno.ENODATA, os.strerror(errno.ENODATA), path)
+        return label.encode("ascii") + b"\0"
+
+
+SIMULATORS["restorecon"] = FakeRestorecon
+# Without ``faults``, the writer follows the FaultPlan of its env
+ENV_SEAMS["writer"] = hostwrite.HostWriter
+ENV_SEAMS["labeler"] = lambda env: hostwrite.SELinuxLabeler(env, getxattr=FakeXattrs(env))
+
+
+def _on_host_root(factory):
+    # A stub env, so only the constructor under test can refuse
+    return lambda _tmp_path: lambda: factory(types.SimpleNamespace(root="/"))
+
+
+HOST_DEFAULTS += [
+    ("HostWriter on root /", _on_host_root(hostwrite.HostWriter)),
+    ("SELinuxLabeler on root /", _on_host_root(hostwrite.SELinuxLabeler)),
+    ("TxStore on root /", _on_host_root(txn.TxStore)),
+]
+
+
+# Step kind -> the JSON of such a step in a record, without its index. Each
+# line of txn.STEP_KINDS needs one here: a test reads them all in a process
+# that imports nothing but txn (T-07).
+STEP_SAMPLES = {
+    "dir": {
+        "kind": "dir",
+        "status": "applied",
+        "path": "/etc/libvirt/hooks/qemu.d",
+        "remove": False,
+        "mode": 0o755,
+        "created": True,
+        "before": {"exists": False},
+        "after": None,
+    },
+    "file": {
+        "kind": "file",
+        "status": "applied",
+        "path": "/etc/modprobe.d/bluevm-vfio.conf",
+        "remove": False,
+        "content_sha256": "0" * 64,
+        "mode": 0o644,
+        "marker": "# Managed by bluevm-host",
+        "backup": None,
+        "before": {"exists": False},
+        "after": None,
+    },
+}
+
+
+def journal_states(env):
+    """{txid: state} of the journal on disk, {} without one"""
+    path = os.path.join(env.root, txn.JOURNAL[1:])
+    if not os.path.exists(path):
+        return {}
+    with open(path, encoding="utf-8") as f:
+        return {entry["txid"]: entry["state"] for entry in json.load(f)["transactions"]}
+
+
+def record_state(root, txid):
+    """The state in the record.json of ``txid``, or None without one"""
+    path = os.path.join(root, txn.TxStore.txdir(txid)[1:], txn.RECORD_NAME)
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)["state"]
+
+
+def txid_dirs(root):
+    """The transaction directories below the fake root ``root``"""
+    path = os.path.join(root, txn.TRANSACTIONS[1:])
+    return sorted(os.listdir(path)) if os.path.isdir(path) else []
+
+
+class CrashPoint:
+    """
+    A fault point that a recorded run passed. ``window`` is what a crash
+    there leaves of the transaction: "pre-txid" (no directory), "none" (no
+    record), "open" or "closed" (the record's state). ``step`` is the index
+    of the active step, ``failure`` the CrashPoint where the run failed.
+    """
+
+    def __init__(self, passed, window, failure=None):
+        self.point = passed["point"]
+        self.path = passed["path"]
+        self.nth = passed["nth"]
+        self.window = window
+        self.step = getattr(passed["active_step"], "index", None)
+        self.phase = passed["phase"]
+        self.failure = failure
+
+    def __repr__(self):
+        return "<CrashPoint %s of %s, nth %d, %s>" % (self.point, self.path, self.nth, self.window)
+
+    def key(self):
+        return (self.point, self.path, self.nth)
+
+    def arguments(self):
+        """The arguments of FaultPlan.at() for exactly this point"""
+        return (self.point, self.nth, None if self.path is None else glob.escape(self.path))
+
+    def faults(self):
+        """A FaultPlan that crashes here, after the failure of the recorded run"""
+        plan = FaultPlan().at(*self.arguments(), crash=True)
+        if self.failure is not None:
+            plan.at(*self.failure.arguments())
+        return plan
+
+
+class _WindowRecorder(FaultPlan):
+    """A FaultPlan that records a CrashPoint for every point it passes"""
+
+    def __init__(self, env, argv, failure):
+        super().__init__(record=True)
+        self.points = []
+        self.failure = failure
+        self.known = txid_dirs(env.root)
+        self.txid = next((arg for arg in argv if txn.is_txid(arg)), None)
+        if failure is not None:
+            self.at(*failure.arguments())
+
+    def _window(self, root):
+        # From the files, never from the record in memory: transition()
+        # sets the state before it writes it
+        txids = [name for name in txid_dirs(root) if name not in self.known]
+        txid = self.txid or (txids[0] if txids else None)
+        if txid is None:
+            return "pre-txid"
+        state = record_state(root, txid)
+        if state is None:
+            return "none"
+        return "open" if state in txn.OPEN_STATES else "closed"
+
+    def hit(self, point, path, env):
+        window = self._window(env.root)
+        try:
+            super().hit(point, path, env)
+        finally:
+            self.points.append(CrashPoint(self.passed[-1], window, self.failure))
+
+
+def _recorded_points(make, argv, wanted, failure=None):
+    env = make()
+    env.faults = recorder = _WindowRecorder(env, argv, failure)
+    code, out, err = run_cli(env, argv)
+    assert code == wanted, out + err
+    return recorder.points
+
+
+def crash_points(make, argv, fail=None):
+    """
+    Every point where the command ``argv`` can crash, as CrashPoints, from
+    a recorded run on the fresh env of make() (section 12.2). With
+    fail="last" the run fails at the last point that its last step passes,
+    and only the points of the restore after it are returned.
+    """
+    points = _recorded_points(make, argv, hostcli.EXIT_OK)
+    if fail is None:
+        return points
+    assert fail == "last"
+    steps = [point for point in points if point.phase == "apply" and point.step is not None]
+    failure = [point for point in steps if point.step == steps[-1].step][-1]
+    points = _recorded_points(make, argv, hostcli.EXIT_FAILED_RESTORED, failure)
+    return points[[point.key() for point in points].index(failure.key()) + 1 :]
+
+
+class CrashMatrix:
+    """
+    The generated crash tests of one changing command (section 12.2).
+    make() gives a fresh env, each time in a directory of its own, whose
+    host is ready for ``argv``; ``argv`` has --yes. ``other`` is a command
+    that changes something else and works beside any closed record.
+    ``seams`` are fields of the envs that look at the frozen copy.
+    """
+
+    RUNS = ("apply", "restore", "rollback")
+
+    def __init__(self, make, argv, other, **seams):
+        self.make = make
+        self.argv = list(argv)
+        self.other = list(other)
+        self.seams = seams
+        env = make()
+        self.start = host_tree(env.root)
+        known = txid_dirs(env.root)
+        code, out, err = run_cli(env, self.argv)
+        assert code == hostcli.EXIT_OK, out + err
+        [self.txid] = [name for name in txid_dirs(env.root) if name not in known]
+        self.undo = ["rollback", self.txid, "--yes"]
+        self._applied = freeze(env)
+        # (run, window, digest of the frozen tree) of the crashes so far
+        self._checked = set()
+
+    def make_applied(self):
+        """A fresh env whose host has the change of ``argv``, for the rollback run"""
+        path = tempfile.mkdtemp(dir=os.path.dirname(self._applied))
+        root = os.path.join(path, "root")
+        shutil.copytree(self._applied, root, symlinks=True)
+        return recover(root, **self.seams)
+
+    def _run(self, run):
+        """(make, argv) of one of the three recorded runs"""
+        return (self.make_applied, self.undo) if run == "rollback" else (self.make, self.argv)
+
+    def points(self, run):
+        make, argv = self._run(run)
+        return crash_points(make, argv, fail="last" if run == "restore" else None)
+
+    def check(self, run, point):
+        """
+        Crash at ``point`` of the run and check what section 12.2 promises
+        for its window. A tree that an earlier crash left too, down to the
+        fake time, is not checked again: nothing else survives a crash.
+        """
+        make, argv = self._run(run)
+        env = make()
+        env.faults = point.faults()
+        run_cli(env, argv, expect_crash=True)
+        root = env.faults.frozen
+        tree = json.dumps(tree_snapshot(root), sort_keys=True).encode("ascii")
+        key = (run, point.window, hashlib.sha256(tree).hexdigest())
+        if key not in self._checked:
+            crash = _Crash(self, root, point)
+            if run == "rollback":
+                crash.check_rollback()
+            else:
+                getattr(crash, "check_" + point.window.replace("-", "_"))()
+            self._checked.add(key)
+        # Hundreds of points, each with two trees of small files, would use
+        # up the inodes of a tmpfs
+        for path in (env.root, root):
+            shutil.rmtree(path)
+
+
+class _Crash:
+    """The frozen copy of one crash, and the checks of its window"""
+
+    def __init__(self, matrix, root, point):
+        self.matrix = matrix
+        self.root = root
+        self.point = point
+        self.txid = matrix.txid
+        self.state = record_state(root, self.txid)
+        self.lagging = journal_states(self.env())
+
+    def env(self, euid=0):
+        return recover(self.root, euid=euid, **self.matrix.seams)
+
+    def run(self, env, argv, wanted=hostcli.EXIT_OK):
+        code, out, err = run_cli(env, argv)
+        assert code == wanted, "%s after %r: exit %s, not %s\n%s%s" % (
+            argv,
+            self.point,
+            code,
+            wanted,
+            out,
+            err,
+        )
+        return out
+
+    def same(self, found, wanted):
+        assert found == wanted, "%r: %r, not %r" % (self.point, found, wanted)
+
+    def at_start(self):
+        self.same(host_tree(self.root), self.matrix.start)
+
+    def errors(self, euid=0, wanted=None):
+        """
+        The errors of the check "setup-transactions" that name the txid;
+        ``wanted`` is the exit status that "check" must have
+        """
+        code, out, _err = run_cli(self.env(euid), ["check", "--setup-only", "--json"])
+        assert wanted in (None, code), "%r: check exits %s" % (self.point, code)
+        return [
+            result
+            for result in json.loads(out)["results"]
+            if result["id"] == "setup-transactions"
+            and result["status"] == "error"
+            and self.txid in result["title"]
+        ]
+
+    def listed(self, euid=0):
+        """The state that "history" shows for the txid, or None"""
+        out = self.run(self.env(euid), ["history", "--json"])
+        states = {item["txid"]: item["state"] for item in json.loads(out)["transactions"]}
+        return states.get(self.txid)
+
+    def check_pre_txid(self):
+        self.at_start()
+        assert self.txid not in txid_dirs(self.root), self.point
+        assert self.txid not in self.lagging, self.point
+        for euid in (0, 1000):
+            self.same(self.errors(euid), [])
+        env = self.env()
+        self.run(env, self.matrix.argv)
+        for path, mode in ((txn.STATE_DIR, 0o755), (txn.TRANSACTIONS, 0o700), (txn.RUN_DIR, 0o755)):
+            self.same(stat.S_IMODE(os.stat(os.path.join(self.root, path[1:])).st_mode), mode)
+            if env.labeler.enabled():
+                self.same(env.labeler.context(path), FakeRestorecon.policy_label(path))
+
+    def check_none(self):
+        self.at_start()
+        self.same(self.errors(), [])
+        self.same(self.listed(), "interrupted")
+        # Without root only the journal can tell, and it does not know yet
+        listed = self.lagging.get(self.txid)
+        assert listed in (None, "applying"), self.point
+        self.same(self.listed(1000), listed)
+        for result in self.errors(1000):
+            assert "until the next command that changes the host" in result["detail"], self.point
+        env = self.env()
+        self.run(env, self.matrix.argv)
+        assert self.txid not in txid_dirs(self.root), self.point
+        self.same(journal_states(env)[self.txid], "interrupted")
+
+    def check_open(self):
+        for euid in (0, 1000):
+            self.same(len(self.errors(euid, hostcli.EXIT_CHECK_ERRORS)), 1)
+        self.same(self.listed(), self.state)
+        assert self.listed(1000) in txn.OPEN_STATES, self.point
+        self.run(self.env(), self.matrix.argv, hostcli.EXIT_REFUSED)
+        self.rolled_back()
+
+    def rolled_back(self):
+        """The rollback gives the start tree, and everybody sees it"""
+        self.run(self.env(), self.matrix.undo)
+        self.at_start()
+        for euid in (0, 1000):
+            self.same(self.errors(euid), [])
+            self.same(self.listed(euid), "rolled-back")
+
+    def check_closed(self):
+        assert self.state in ("applied", "failed-restored"), self.point
+        if self.state == "failed-restored":
+            self.at_start()
+        self.same(self.errors(), [])
+        self.same(self.listed(), self.state)
+        self.run(self.env(), self.matrix.other)
+        self.same(self.listed(1000), self.state)
+        if self.state == "failed-restored":
+            self.no_images()
+
+    def no_images(self):
+        """After a finished undo nobody needs the image backups"""
+        images = os.path.join(self.root, txn.TxStore.txdir(self.txid)[1:], "initramfs")
+        assert not (os.path.isdir(images) and os.listdir(images)), self.point
+
+    def check_rollback(self):
+        if self.state != "rolled-back":
+            unfinished = self.point.window == "open"
+            errors = self.errors(wanted=hostcli.EXIT_CHECK_ERRORS if unfinished else None)
+            self.same(len(errors), int(unfinished))
+            self.same(self.listed(), self.state)
+            self.rolled_back()
+            return
+        self.at_start()
+        self.same(self.errors(), [])
+        self.same(self.listed(), "rolled-back")
+        self.run(self.env(), self.matrix.other)
+        self.no_images()
+        self.same(self.listed(1000), "rolled-back")
+        assert "Nothing to do" in self.run(self.env(), self.matrix.undo), self.point

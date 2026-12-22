@@ -709,7 +709,8 @@ def test_bluevm_fakes_signals_at_points(tmp_path):
 ############
 
 
-def test_bluevm_fakes_make_env_defaults(tmp_path):
+def test_bluevm_fakes_make_env_defaults(tmp_path, monkeypatch):
+    monkeypatch.setattr(fakes, "ENV_SEAMS", {})
     env = fakes.make_env(tmp_path)
     assert env.root == os.path.join(tmp_path, "root")
     assert env.hostfs.root == env.root
@@ -1047,6 +1048,7 @@ def test_bluevm_fakes_tool_cannot_start(tmp_path):
 def test_bluevm_fakes_violations_caught(tmp_path, monkeypatch):
     # Each violation is recorded even when the code under test catches it
     # (R2-tests-NF-C)
+    monkeypatch.setattr(fakes, "ENV_SEAMS", {})
     env, builder = _reference_env(tmp_path, euid=1000)
     builder.mkdir("/etc/libvirt", 0o700)
     systemctl = hostrun.resolve_tool(env, "systemctl")

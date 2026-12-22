@@ -53,6 +53,8 @@ JSON_FORMAT = 1
 # parser is built; function() returns the command's Operation.
 SUBCOMMANDS = {
     "check": ("virtinst.bluevm.hostcli", "check_operation"),
+    "history": ("virtinst.bluevm.txncmd", "history_operation"),
+    "rollback": ("virtinst.bluevm.txncmd", "rollback_operation"),
 }
 
 # The setup checks of "check" (coordinator-owned registry, one line per
@@ -60,6 +62,7 @@ SUBCOMMANDS = {
 # function(env, conn) returns a list of hostcheck.CheckResult. conn is None
 # with --setup-only or when libvirt cannot be reached.
 CHECK_PROVIDERS = [
+    ("virtinst.bluevm.txncmd", "check_transactions"),
     ("virtinst.bluevm.setupcheck", "check_container"),
     ("virtinst.bluevm.setupcheck", "check_boot_backend"),
     ("virtinst.bluevm.setupcheck", "check_iommu_params"),
@@ -631,6 +634,12 @@ def run_operation(env, args, op, out, argv):
 
     apply = op.apply or _apply_transaction
     result = apply(env, op, argv, plan, replan)
+    fresh = getattr(result, "plan", None)
+    if fresh is not None:
+        # Made under the lock: refused there, or not the confirmed one
+        obj["plan"] = plan_json(fresh)
+        for line in plan_lines(fresh):
+            out.line(line)
     obj["result"] = result_json(result)
     for message in result.messages:
         out.line(printable(message))

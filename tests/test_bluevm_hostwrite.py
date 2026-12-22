@@ -1,0 +1,1035 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+Tests of virtinst/bluevm/hostwrite.py: the path allowlist, the atomic
+write with a fault at every point, directories, labels and the checks of
+every path component (section 5.2 of docs/rancangan/FASE4-BLUEVM-HOST.md).
+"""
+
+# "== []" also fails for None, and pytest shows what was there instead
+# pylint: disable=use-implicit-booleaness-not-comparison
+
+import contextlib
+import errno
+import hashlib
+import os
+import stat
+import types
+
+import pytest
+
+from tests import bluevm_fakes as fakes
+from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
+from virtinst.bluevm import hostrun, hostwrite, txn
+from virtinst.bluevm.hostwrite import FileState, HostWriteError
+
+VFIO = "/etc/modprobe.d/bluevm-vfio.conf"
+HOOKS = "/etc/libvirt/hooks"
+QEMU_D = HOOKS + "/qemu.d"
+HOOK = QEMU_D + "/bluevm"
+IMAGE = "/boot/initramfs-6.18.1-300.fc45.x86_64.img"
+TXDIR = "/var/lib/bluevm/transactions/20261221T101500Z-test-files-0001"
+BACKUP = TXDIR + "/backup/0-0.bin"
+
+OLD = b"old content\n"
+NEW = b"new content\n"
+
+# Every fault point of an atomic write on a labelled path, in order
+POINTS = (
+    "open-parent",
+    "st-dev",
+    "create-temp",
+    "write",
+    "fsync",
+    "chown",
+    "chmod",
+    "rename",
+    "fsync-dir",
+    "label",
+    "verify",
+)
+# From here on the new file is in place
+RENAMED = ("fsync-dir", "label", "verify")
+
+
+def _env(tmp_path, selinux="enforcing", **kwargs):
+    """(env, builder): the directories that bluevm-host writes to, with restorecon"""
+    build = fakes.SysfsBuilder(tmp_path / "root")
+    # An empty code directory: make_env() need not copy the code
+    build.mkdir(fakes.CODE_DIR)
+    for path in ("/etc/modprobe.d", "/etc/dracut.conf.d", "/etc/kernel", "/boot", QEMU_D):
+        build.mkdir(path)
+    build.mkdir("/etc/libvirt", 0o700)
+    for path in ("/var/lib/bluevm", "/run/bluevm"):
+        build.mkdir(path)
+    for path in (os.path.dirname(TXDIR), TXDIR, os.path.dirname(BACKUP)):
+        build.mkdir(path, 0o700)
+    build.tool("restorecon")
+    if selinux != "disabled":
+        build.selinux(selinux)
+    env = fakes.make_env(tmp_path, **kwargs)
+    env.active_step = "a step"
+    return env, build
+
+
+def _read(build, hostpath):
+    with open(build.local(hostpath), "rb") as f:
+        return f.read()
+
+
+def _names(build, hostpath):
+    return sorted(os.listdir(build.local(hostpath)))
+
+
+def _mode(build, hostpath):
+    return stat.S_IMODE(os.lstat(build.local(hostpath)).st_mode)
+
+
+def _temp_files(root):
+    found = []
+    for dirpath, _dirs, names in os.walk(root):
+        found += [os.path.join(dirpath, name) for name in names if name.startswith(".bluevm-")]
+    return found
+
+
+@contextlib.contextmanager
+def _refused(reason, hostpath=None):
+    """The block must raise HostWriteError with this reason"""
+    with pytest.raises(HostWriteError) as caught:
+        yield caught
+    assert caught.value.reason == reason, caught.value
+    if hostpath is not None:
+        assert caught.value.hostpath == hostpath
+    assert str(caught.value)
+
+
+@contextlib.contextmanager
+def _umask(mask):
+    saved = os.umask(mask)
+    try:
+        yield
+    finally:
+        os.umask(saved)
+
+
+###############
+# Path checks #
+###############
+
+
+@pytest.mark.parametrize(
+    ("path", "wanted"),
+    [
+        (VFIO, {"write", "remove"}),
+        ("/etc/modprobe.d//./bluevm-vfio.conf", {"write", "remove"}),
+        ("/etc/modprobe.d/x/../bluevm-vfio.conf", {"write", "remove"}),
+        ("/etc/dracut.conf.d/bluevm-vfio.conf", {"write", "remove"}),
+        ("/etc/modprobe.d/other.conf", set()),
+        ("/etc/modprobe.d/sub/bluevm-vfio.conf", set()),
+        ("/etc/modprobe.d", set()),
+        ("/etc/modprobe.d/.bluevm-bluevm-vfio.conf.00000001.tmp", {"remove"}),
+        ("/etc/modprobe.d/.bluevm-other.conf.00000001.tmp", set()),
+        ("/etc/dracut.conf.d/.bluevm-bluevm-vfio.conf.00000001.tmp", {"remove"}),
+        (HOOKS, {"mkdir", "rmdir"}),
+        (QEMU_D, {"mkdir", "rmdir"}),
+        (HOOK, {"write", "remove"}),
+        (QEMU_D + "/other", set()),
+        (QEMU_D + "/.bluevm-bluevm.00000001.tmp", {"remove"}),
+        (HOOKS + "/.bluevm-bluevm.00000001.tmp", {"remove"}),
+        (HOOKS + "/qemu", set()),
+        ("/etc/kernel/cmdline", {"remove"}),
+        ("/etc/default/grub", set()),
+        (IMAGE, {"write", "remove"}),
+        (IMAGE + ".tmp", {"remove"}),
+        ("/boot/.bluevm-initramfs-1.img.00000001.tmp", {"remove"}),
+        ("/boot/x/initramfs-1.img", set()),
+        ("/boot/vmlinuz-1", set()),
+        ("/var/lib/bluevm", {"mkdir"}),
+        ("/var/lib/bluevm/journal.json", {"write", "remove", "mkdir", "rmdir"}),
+        (BACKUP, {"write", "remove", "mkdir", "rmdir"}),
+        ("/var/lib/bluevmx", set()),
+        ("/run/bluevm", {"mkdir"}),
+        ("/run/bluevm/setup.lock", {"write", "remove", "mkdir"}),
+        ("/", set()),
+        ("//etc/modprobe.d/bluevm-vfio.conf", {"write", "remove"}),
+    ],
+)
+def test_bluevm_hostwrite_allowed_operations(path, wanted):
+    assert hostwrite.allowed_operations(path) == wanted
+
+
+def test_bluevm_hostwrite_allowlist_is_fixed():
+    # Each entry was reviewed; a new one needs a look at section 5.2 first
+    assert len(hostwrite.WRITE_ALLOWLIST) == 17
+    for pattern, operations in hostwrite.WRITE_ALLOWLIST:
+        assert pattern == hostwrite.normalize(pattern)
+        assert operations <= {"write", "remove", "mkdir", "rmdir"}
+        assert "**" not in pattern[:-2]
+        # Only the store may hold names that blueVM did not choose
+        assert not pattern.endswith("**") or hostwrite.is_store_path(pattern)
+
+
+@pytest.mark.parametrize("path", ["etc/x", "", None, 5, "/etc/\0x", "../etc", b"/etc"])
+def test_bluevm_hostwrite_normalize_refused(path):
+    with _refused("not-allowed"):
+        hostwrite.normalize(path)
+
+
+@pytest.mark.parametrize(
+    ("path", "wanted"),
+    [
+        ("/var/lib/bluevm", True),
+        ("/var/lib/bluevm/transactions/x", True),
+        ("/run/bluevm/setup.lock", True),
+        ("/var/lib/bluevm/../x", False),
+        ("/var/lib/bluevm-other", False),
+        ("/run", False),
+        (VFIO, False),
+    ],
+)
+def test_bluevm_hostwrite_is_store_path(path, wanted):
+    assert hostwrite.is_store_path(path) is wanted
+
+
+################
+# atomic_write #
+################
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o002])
+def test_bluevm_hostwrite_create_and_replace(tmp_path, mask):
+    env, build = _env(tmp_path)
+    with _umask(mask):
+        state = env.writer.atomic_write(VFIO, NEW, 0o644)
+        assert _read(build, VFIO) == NEW
+        assert _mode(build, VFIO) == 0o644
+        assert state.key() == (
+            True,
+            "file",
+            hashlib.sha256(NEW).hexdigest(),
+            0o644,
+            os.getuid(),
+            os.getgid(),
+        )
+        assert state.size == len(NEW)
+        assert state.context == "system_u:object_r:modules_conf_t:s0"
+        assert env.writer.state(VFIO).same_as(state)
+        # Replacing gives the new mode too, and works for a read-only file
+        env.writer.atomic_write(VFIO, OLD, 0o444)
+        assert (_read(build, VFIO), _mode(build, VFIO)) == (OLD, 0o444)
+        env.writer.atomic_write(VFIO, b"", 0o600)
+        assert (_read(build, VFIO), _mode(build, VFIO)) == (b"", 0o600)
+    assert _names(build, "/etc/modprobe.d") == ["bluevm-vfio.conf"]
+
+
+def test_bluevm_hostwrite_owner(tmp_path, monkeypatch):
+    # The earlier owner of a restored file, by default the trusted one. The
+    # test user cannot give files away, so only the call is checked.
+    env, _build = _env(tmp_path)
+    calls = []
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: calls.append((uid, gid)))
+    me = (os.getuid(), os.getgid())
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    with _refused("verify", VFIO):
+        env.writer.atomic_write(VFIO, NEW, 0o644, owner=(4242, 4343))
+    assert calls == [me, (4242, 4343)]
+
+
+def test_bluevm_hostwrite_not_allowed(tmp_path):
+    env, build = _env(tmp_path)
+    build.write("/etc/kernel/cmdline", "quiet\n")
+    before = fakes.tree_snapshot(env.root)
+    for path in (
+        "/etc/passwd",
+        "/etc/kernel/cmdline",
+        "/boot/x/initramfs-1.img",
+        "/etc/modprobe.d/sub/bluevm-vfio.conf",
+        QEMU_D + "/.bluevm-bluevm.00000001.tmp",
+        QEMU_D,
+        "/var/lib/bluevm",
+    ):
+        with _refused("not-allowed", path):
+            env.writer.atomic_write(path, NEW, 0o644)
+        with _refused("not-allowed", path):
+            env.writer.atomic_copy_in(BACKUP, path, 0o644)
+    for path in ("/etc/passwd", "/etc", "/etc/modprobe.d", "/etc/libvirt", "/var/lib/bluevm"):
+        with _refused("not-allowed"):
+            env.writer.remove(path)
+        with _refused("not-allowed"):
+            env.writer.remove_dir_if_empty(path)
+    for path in ("/etc/modprobe.d", "/etc/libvirt", "/boot/loader", VFIO):
+        with _refused("not-allowed"):
+            env.writer.make_dir(path, 0o755)
+    # A backup never leaves the store
+    for path in ("/etc/x", VFIO, "/tmp/backup"):
+        with _refused("not-allowed"):
+            env.writer.copy_out("/etc/kernel/cmdline", path)
+    assert fakes.tree_snapshot(env.root) == before
+
+
+def _everything_refused(env, reason):
+    """Every operation on VFIO is refused with ``reason`` and changes nothing"""
+    before = fakes.tree_snapshot(env.root)
+    for change in (
+        lambda: env.writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: env.writer.atomic_copy_in(BACKUP, VFIO, 0o644),
+        lambda: env.writer.remove(VFIO),
+        lambda: env.writer.state(VFIO),
+        lambda: env.writer.read(VFIO),
+        lambda: env.writer.remove_temp_files(VFIO),
+    ):
+        with _refused(reason):
+            change()
+    assert fakes.tree_snapshot(env.root) == before
+
+
+@pytest.mark.parametrize("mode", [0o775, 0o757, 0o1777, 0o770])
+def test_bluevm_hostwrite_writable_parent(tmp_path, mode):
+    # The group and the other write bit are each enough (T-19)
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    build.write(BACKUP, OLD, 0o600)
+    build.mkdir("/etc/modprobe.d", mode)
+    _everything_refused(env, "unsafe-path")
+    build.mkdir("/etc/modprobe.d")
+    # Also for a directory further up
+    build.mkdir("/etc", mode)
+    _everything_refused(env, "unsafe-path")
+
+
+def test_bluevm_hostwrite_symlinked_parent(tmp_path):
+    env, build = _env(tmp_path)
+    build.write("/srv/real/bluevm-vfio.conf", OLD)
+    build.write(BACKUP, OLD, 0o600)
+    os.rmdir(build.local("/etc/modprobe.d"))
+    build.symlink("/etc/modprobe.d", "/srv/real")
+    _everything_refused(env, "unsafe-path")
+    assert _names(build, "/srv/real") == ["bluevm-vfio.conf"]
+    # A file in the place of a directory
+    os.unlink(build.local("/etc/modprobe.d"))
+    build.write("/etc/modprobe.d", "not a directory\n")
+    _everything_refused(env, "unsafe-path")
+
+
+def test_bluevm_hostwrite_wrong_owner(tmp_path):
+    # Without SELinux, because restorecon itself would not be trusted
+    env, build = _env(tmp_path, selinux="disabled")
+    build.write(VFIO, OLD)
+    build.write(BACKUP, OLD, 0o600)
+    env.trusted_uid += 1
+    _everything_refused(env, "unsafe-path")
+
+
+def test_bluevm_hostwrite_symlinked_target(tmp_path):
+    env, build = _env(tmp_path)
+    build.write("/srv/victim", OLD)
+    build.symlink(VFIO, "/srv/victim")
+    with _refused("unsafe-path", VFIO):
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+    with _refused("unsafe-path", VFIO):
+        env.writer.read(VFIO)
+    with _refused("unsafe-path", VFIO):
+        env.writer.copy_out(VFIO, BACKUP)
+    assert _read(build, "/srv/victim") == OLD
+    assert _temp_files(env.root) == []
+    assert env.writer.state(VFIO).ftype == "symlink"
+    # remove() takes the symlink away, never its target
+    env.writer.remove(VFIO)
+    assert not os.path.lexists(build.local(VFIO))
+    assert _read(build, "/srv/victim") == OLD
+
+
+def test_bluevm_hostwrite_other_target_types(tmp_path):
+    env, build = _env(tmp_path)
+    build.mkdir(VFIO)
+    assert env.writer.state(VFIO).ftype == "dir"
+    for change in (
+        lambda: env.writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: env.writer.read(VFIO),
+        lambda: env.writer.remove(VFIO),
+    ):
+        with _refused("unsafe-path", VFIO):
+            change()
+    os.rmdir(build.local(VFIO))
+    # A FIFO must not block the reader
+    os.mkfifo(build.local(VFIO), 0o644)
+    state = env.writer.state(VFIO)
+    assert (state.exists, state.ftype, state.sha256) == (True, "other", None)
+    with _refused("unsafe-path", VFIO):
+        env.writer.read(VFIO)
+    with _refused("unsafe-path", VFIO):
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+
+
+def test_bluevm_hostwrite_other_filesystem(tmp_path, monkeypatch):
+    env, build = _env(tmp_path)
+    build.write(HOOK, OLD, 0o755)
+    hooks = os.stat(build.local(HOOKS)).st_ino
+
+    def fstat(fd):
+        st = os.fstat(fd)
+        return types.SimpleNamespace(st_dev=st.st_dev + (st.st_ino == hooks))
+
+    monkeypatch.setattr(env.writer, "_fstat", fstat)
+    with _refused("other-filesystem", HOOK):
+        env.writer.atomic_write(HOOK, NEW, 0o755)
+    assert _read(build, HOOK) == OLD
+    assert _temp_files(env.root) == []
+    # A target that is staged next to itself has only one directory
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+
+
+def test_bluevm_hostwrite_missing_parent(tmp_path):
+    env, build = _env(tmp_path)
+    os.rmdir(build.local("/etc/modprobe.d"))
+    assert env.writer.state(VFIO).exists is False
+    assert env.writer.remove_temp_files(VFIO) == []
+    for change in (
+        lambda: env.writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: env.writer.read(VFIO),
+        lambda: env.writer.remove(VFIO),
+        lambda: env.writer.list_dir("/etc/modprobe.d"),
+    ):
+        with _refused("missing", "/etc/modprobe.d") as caught:
+            change()
+        assert caught.value.errno == errno.ENOENT
+
+
+#############
+# Step rule #
+#############
+
+
+def test_bluevm_hostwrite_step_rule(tmp_path):
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    env.active_step = None
+    before = fakes.tree_snapshot(env.root)
+    for change in (
+        lambda: env.writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: env.writer.atomic_copy_in(BACKUP, VFIO, 0o644),
+        lambda: env.writer.remove(VFIO),
+        lambda: env.writer.remove_temp_files(VFIO),
+        lambda: env.writer.make_dir(QEMU_D, 0o755),
+        lambda: env.writer.remove_dir_if_empty(QEMU_D),
+    ):
+        with pytest.raises(hostrun.HostChangeOutsideStep):
+            change()
+    assert fakes.tree_snapshot(env.root) == before
+    # The store is bookkeeping: no step, and never a label
+    env.writer.atomic_write(BACKUP, NEW, 0o600)
+    env.writer.copy_out(VFIO, TXDIR + "/backup/0-1.bin")
+    env.writer.make_dir("/run/bluevm/hugepages", 0o700)
+    env.writer.remove(BACKUP)
+    assert env.writer.remove_dir_if_empty("/var/lib/bluevm/transactions/x") is True
+    assert env.runner.calls == []
+
+
+################
+# Fault points #
+################
+
+
+def _change(env, path, copy):
+    """Write NEW to ``path``, from memory or from a store file"""
+    if copy:
+        return env.writer.atomic_copy_in(BACKUP, path, 0o755)
+    return env.writer.atomic_write(path, NEW, 0o755)
+
+
+def test_bluevm_hostwrite_fault_points(tmp_path):
+    # Every write passes the points of the design, each with its target
+    env, build = _env(tmp_path)
+    build.write(BACKUP, NEW, 0o600)
+    for selinux in ("enforcing", "disabled"):
+        build.selinux(selinux)
+        for copy in (False, True):
+            env.faults.record = True
+            env.faults.passed.clear()
+            _change(env, HOOK, copy)
+            passed = [item for item in env.faults.passed if not item["point"].startswith("runner")]
+            wanted = [name for name in POINTS if selinux == "enforcing" or name != "label"]
+            assert [item["point"] for item in passed] == wanted
+            assert {item["path"] for item in passed} == {HOOK}
+            assert {item["active_step"] for item in passed} == {"a step"}
+
+
+def _in_the_way(build):
+    """Another writer's temp file, which nothing here may touch"""
+    other = "/etc/modprobe.d/.bluevm-other.conf.00000001.tmp"
+    build.write(other, "someone else's\n")
+    return build.local(other)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("path", [VFIO, HOOK])
+def test_bluevm_hostwrite_fault(tmp_path, path, point, copy):
+    # An exception at any point: no temp file, and either the old file or
+    # the new one, which the undo of the step replaces by the old one
+    env, build = _env(tmp_path)
+    build.write(path, OLD, 0o600)
+    other = _in_the_way(build)
+    step = txn.FileStep(path, NEW, 0o755)
+    txn.Transaction(txn.TxStore(env), {"txid": os.path.basename(TXDIR)}, [step])
+    step.snapshot(env, TXDIR)
+    build.write(BACKUP, NEW, 0o600)
+    env.faults.at(point, path=path)
+    with pytest.raises(fakes.FaultInjected):
+        _change(env, path, copy)
+    assert _temp_files(env.root) == [other]
+    done = point in RENAMED
+    assert _read(build, path) == (NEW if done else OLD)
+    assert _mode(build, path) == (0o755 if done else 0o600)
+    build.write(BACKUP, OLD, 0o600)
+    step.undo(env, TXDIR)
+    assert step.verify_undone(env) == []
+    assert (_read(build, path), _mode(build, path)) == (OLD, 0o600)
+    assert _temp_files(env.root) == [other]
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("point", POINTS)
+@pytest.mark.parametrize("path", [VFIO, HOOK])
+def test_bluevm_hostwrite_crash(tmp_path, path, point, copy):
+    # A crash at any point: the undo in the frozen copy gives the old file
+    # and removes the temp file that the crash left
+    env, build = _env(tmp_path)
+    build.write(path, OLD, 0o600)
+    step = txn.FileStep(path, NEW, 0o755)
+    txn.Transaction(txn.TxStore(env), {"txid": os.path.basename(TXDIR)}, [step])
+    step.snapshot(env, TXDIR)
+    build.write(BACKUP, NEW, 0o600)
+    env.faults.at(point, path=path, crash=True)
+    with pytest.raises(fakes.SimulatedCrash):
+        _change(env, path, copy)
+    frozen = fakes.recover(env.faults.frozen)
+    frozen.active_step = "a step"
+    there = fakes.SysfsBuilder(frozen.root)
+    names = [os.path.relpath(name, frozen.root) for name in _temp_files(frozen.root)]
+    has_temp = point in ("write", "fsync", "chown", "chmod", "rename")
+    assert len(names) == has_temp
+    # libvirt runs what is in qemu.d: a temp file is never there
+    assert [name for name in names if "qemu.d" in name] == []
+    assert _read(there, path) == (NEW if point in RENAMED else OLD)
+    there.write(BACKUP, OLD, 0o600)
+    step.undo(frozen, TXDIR)
+    assert step.verify_undone(frozen) == []
+    assert _temp_files(frozen.root) == []
+    assert (_read(there, path), _mode(there, path)) == (OLD, 0o600)
+
+
+class _LookingPlan(fakes.FaultPlan):
+    """A FaultPlan that lists qemu.d at every point"""
+
+    def __init__(self, build):
+        super().__init__(record=True)
+        self.build = build
+        self.seen = []
+
+    def hit(self, point, path, env):
+        self.seen.append((point, _names(self.build, QEMU_D)))
+        super().hit(point, path, env)
+
+
+@pytest.mark.parametrize("copy", [False, True])
+@pytest.mark.parametrize("exists", [False, True])
+def test_bluevm_hostwrite_staging(tmp_path, copy, exists):
+    # A hook is made in the directory above, so qemu.d holds nothing but
+    # the final file at any moment (SEC-13)
+    env, build = _env(tmp_path)
+    build.write(BACKUP, NEW, 0o600)
+    if exists:
+        build.write(HOOK, OLD, 0o755)
+    env.faults = plan = _LookingPlan(build)
+    _change(env, HOOK, copy)
+    points = [point for point, _seen in plan.seen if not point.startswith("runner")]
+    assert points == list(POINTS)
+    for point, names in plan.seen:
+        there = exists or point in RENAMED or point.startswith("runner")
+        assert names == (["bluevm"] if there else []), point
+    assert _names(build, HOOKS) == ["qemu.d"]
+    assert hostwrite.staging_dir(HOOK) == HOOKS
+    assert hostwrite.staging_dir(VFIO) == "/etc/modprobe.d"
+
+
+def test_bluevm_hostwrite_injected_faults(tmp_path):
+    # HostWriter takes its own plan too, and then not the one of its env
+    env, build = _env(tmp_path)
+    plan = fakes.FaultPlan().at("rename")
+    writer = hostwrite.HostWriter(env, faults=plan)
+    with pytest.raises(fakes.FaultInjected):
+        writer.atomic_write(VFIO, NEW, 0o644)
+    env.writer.atomic_write(VFIO, OLD, 0o644)
+    assert _read(build, VFIO) == OLD
+
+
+@pytest.mark.parametrize("function", ["write", "fsync", "fchown", "fchmod", "replace"])
+def test_bluevm_hostwrite_system_errors(tmp_path, monkeypatch, function):
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+
+    def full(*_args, **_kwargs):
+        raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+    monkeypatch.setattr(os, function, full)
+    with _refused("io", VFIO) as caught:
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+    monkeypatch.undo()
+    assert caught.value.errno == errno.ENOSPC
+    assert "No space left on device" in str(caught.value)
+    assert (_read(build, VFIO), _temp_files(env.root)) == (OLD, [])
+
+
+def test_bluevm_hostwrite_short_writes(tmp_path, monkeypatch):
+    env, build = _env(tmp_path)
+    write = os.write
+    monkeypatch.setattr(os, "write", lambda fd, data: write(fd, bytes(data)[:3]))
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    assert _read(build, VFIO) == NEW
+
+
+def test_bluevm_hostwrite_durable(tmp_path, monkeypatch):
+    # Content, owner and mode are on disk before the rename, and both
+    # directories after it
+    env, build = _env(tmp_path)
+    calls = []
+
+    def record(name):
+        original = getattr(os, name)
+
+        def call(*args, **kwargs):
+            detail = None
+            if name == "fsync":
+                detail = os.path.basename(os.readlink("/proc/self/fd/%d" % args[0]))
+            calls.append((name, detail))
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(os, name, call)
+
+    for name in ("write", "fsync", "fchown", "fchmod", "replace"):
+        record(name)
+    env.writer.atomic_write(HOOK, NEW, 0o755)
+    monkeypatch.undo()
+    assert _read(build, HOOK) == NEW
+    temp = ".bluevm-bluevm.00000001.tmp"
+    assert calls == [
+        ("write", None),
+        ("fsync", temp),
+        ("fchown", None),
+        ("fchmod", None),
+        ("fsync", temp),
+        ("replace", None),
+        ("fsync", "qemu.d"),
+        ("fsync", "hooks"),
+    ]
+
+
+def test_bluevm_hostwrite_verify(tmp_path, monkeypatch):
+    # What another program did between the rename and the read-back
+    env, build = _env(tmp_path)
+
+    def meddle(change):
+        def hit(point, _path, _env):
+            if point == "verify":
+                change()
+
+        monkeypatch.setattr(env.faults, "hit", hit)
+
+    for change in (
+        lambda: build.write(VFIO, OLD),
+        lambda: os.chmod(build.local(VFIO), 0o666),
+        lambda: os.unlink(build.local(VFIO)),
+    ):
+        meddle(change)
+        with _refused("verify", VFIO):
+            env.writer.atomic_write(VFIO, NEW, 0o644)
+
+
+##########
+# Labels #
+##########
+
+
+def test_bluevm_hostwrite_labels(tmp_path):
+    env, _build = _env(tmp_path)
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    tool = "/usr/bin/restorecon"
+    assert env.runner.calls == [[tool, VFIO], [tool, "-n", "-v", VFIO]]
+    assert env.labeler.context(VFIO) == "system_u:object_r:modules_conf_t:s0"
+    assert env.labeler.check(VFIO)
+    # A label that restorecon cannot correct fails the write
+    fakes.FakeRestorecon.mislabel(env, HOOK, sticky=True)
+    with _refused("label", HOOK):
+        env.writer.atomic_write(HOOK, NEW, 0o755)
+    # An error of restorecon never counts as a good label
+    fakes.FakeRestorecon.fail(env, VFIO)
+    with pytest.raises(hostrun.CommandError):
+        env.labeler.check(VFIO)
+    with pytest.raises(hostrun.CommandError):
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+
+
+def test_bluevm_hostwrite_label_warning(tmp_path):
+    # restorecon that exits 0 but says something did not check the label
+    env, _build = _env(tmp_path)
+
+    def warns(argv, _input):
+        return fakes.command_result(argv, 0, "", "restorecon: SELinux: Could not get context\n")
+
+    env.runner.handlers["restorecon"] = warns
+    assert env.labeler.check(VFIO) is False
+
+
+def test_bluevm_hostwrite_without_selinux(tmp_path):
+    env, build = _env(tmp_path, selinux="disabled")
+    build.remove("/usr/bin/restorecon")
+    assert env.labeler.enabled() is False
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    os.rmdir(build.local(QEMU_D))
+    assert env.writer.make_dir(QEMU_D, 0o755)
+    assert env.writer.state(VFIO).context is None
+    assert env.runner.calls == []
+
+
+def test_bluevm_hostwrite_no_restorecon(tmp_path):
+    # Without the tool a labelled write fails before it changes anything
+    env, build = _env(tmp_path)
+    build.remove("/usr/bin/restorecon")
+    os.rmdir(build.local(QEMU_D))
+    before = fakes.tree_snapshot(env.root)
+    with pytest.raises(hostrun.ToolMissing):
+        env.writer.atomic_write(VFIO, NEW, 0o644)
+    with pytest.raises(hostrun.ToolMissing):
+        env.writer.make_dir(QEMU_D, 0o755)
+    assert fakes.tree_snapshot(env.root) == before
+    env.writer.atomic_write(BACKUP, NEW, 0o600)
+
+
+def test_bluevm_hostwrite_xattr(tmp_path):
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    values = {VFIO: b"system_u:object_r:etc_t:s0\0"}
+    seen = []
+
+    def getxattr(path, name, follow_symlinks=True):
+        seen.append((name, follow_symlinks))
+        hostpath = "/" + os.path.relpath(path, env.root)
+        if hostpath not in values:
+            raise OSError(errno.ENODATA, "none")
+        return values[hostpath]
+
+    labeler = hostwrite.SELinuxLabeler(env, getxattr=getxattr)
+    assert labeler.context(VFIO) == "system_u:object_r:etc_t:s0"
+    assert labeler.context(HOOK) is None
+    assert seen == [("security.selinux", False)] * 2
+
+
+####################
+# Reading and hash #
+####################
+
+
+def test_bluevm_hostwrite_state(tmp_path):
+    env, build = _env(tmp_path)
+    assert env.writer.state(VFIO).to_json() == {"exists": False}
+    build.write(VFIO, OLD, 0o640)
+    state = env.writer.state(VFIO)
+    data = state.to_json()
+    assert data == {
+        "exists": True,
+        "ftype": "file",
+        "sha256": hashlib.sha256(OLD).hexdigest(),
+        "size": len(OLD),
+        "mode": 0o640,
+        "uid": os.getuid(),
+        "gid": os.getgid(),
+        "context": None,
+    }
+    loaded = FileState.from_json(data)
+    assert loaded.same_as(state)
+    assert state.same_as(loaded)
+    assert loaded.size == len(OLD)
+    # The size and the label do not decide whether two states are the same
+    data.update(size=1, context="x")
+    assert FileState.from_json(data).same_as(state)
+    for name, value in (("sha256", "0" * 64), ("mode", 0o644), ("uid", 4242), ("gid", 4242)):
+        assert not FileState.from_json(dict(data, **{name: value})).same_as(state), name
+    assert not FileState(False).same_as(state)
+    assert not state.same_as(None)
+    assert FileState.from_json({"exists": False}).same_as(FileState(False))
+    assert "file" in repr(state)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"exists": None},
+        {"exists": 1},
+        {"ftype": "socket"},
+        {"ftype": None},
+        {"mode": "0644"},
+        {"mode": True},
+        {"uid": None},
+        {"gid": 1.5},
+        {"sha256": None},
+    ],
+)
+def test_bluevm_hostwrite_state_invalid(change):
+    data = {"exists": True, "ftype": "file", "sha256": "0" * 64, "mode": 1, "uid": 0, "gid": 0}
+    assert FileState.from_json(data).exists
+    with pytest.raises(ValueError, match="."):
+        FileState.from_json(dict(data, **change))
+    with pytest.raises(ValueError, match="."):
+        FileState.from_json([data])
+
+
+def test_bluevm_hostwrite_read(tmp_path):
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    assert env.writer.read(VFIO) == OLD
+    assert env.writer.read(VFIO, limit=len(OLD)) == OLD
+    with _refused("too-large", VFIO):
+        env.writer.read(VFIO, limit=len(OLD) - 1)
+    with _refused("missing", HOOK):
+        env.writer.read(HOOK)
+    build.write("/etc/modprobe.d/b.conf", "")
+    assert env.writer.list_dir("/etc/modprobe.d") == ["b.conf", "bluevm-vfio.conf"]
+    # A missing directory above gives its own path
+    with _refused("missing", "/srv"):
+        env.writer.read("/srv/x/y")
+
+
+def test_bluevm_hostwrite_untrusted_store_file(tmp_path):
+    # The content of a store file counts only when no one else can change it
+    env, build = _env(tmp_path)
+    build.write(BACKUP, OLD, 0o600)
+    assert env.writer.read(BACKUP) == OLD
+    for mode in (0o620, 0o602):
+        build.write(BACKUP, OLD, mode)
+        with _refused("unsafe-path", BACKUP):
+            env.writer.read(BACKUP)
+        with _refused("unsafe-path", BACKUP):
+            env.writer.atomic_copy_in(BACKUP, VFIO, 0o644)
+        assert not os.path.lexists(build.local(VFIO))
+        # It can still be looked at, and saved for a repair by hand
+        assert env.writer.state(BACKUP).mode == mode
+        copy = env.writer.copy_out(BACKUP, TXDIR + "/record.json.invalid")
+        assert (copy.mode, copy.sha256) == (0o600, hashlib.sha256(OLD).hexdigest())
+    # A host file may be readable and writable as its owner wants
+    build.write(VFIO, OLD, 0o666)
+    assert env.writer.read(VFIO) == OLD
+
+
+def test_bluevm_hostwrite_unprivileged(tmp_path):
+    # What root alone can read is not reported as missing
+    env, build = _env(tmp_path, euid=1000)
+    build.write(HOOK, OLD, 0o755)
+    build.write("/var/lib/bluevm/journal.json", "{}")
+    for look in (
+        lambda: env.writer.state(HOOK),
+        lambda: env.writer.read(HOOK),
+        lambda: env.writer.list_dir(HOOKS),
+        lambda: env.writer.list_dir("/var/lib/bluevm/transactions"),
+        lambda: env.labeler.context(HOOK),
+    ):
+        with pytest.raises(PermissionError):
+            look()
+    assert env.writer.read("/var/lib/bluevm/journal.json") == b"{}"
+
+
+@pytest.mark.parametrize("path", [VFIO, HOOK])
+def test_bluevm_hostwrite_copies(tmp_path, path):
+    # 3 MiB in both directions, in pieces
+    env, build = _env(tmp_path)
+    data = bytes(range(256)) * (3 << 12)
+    assert len(data) == 3 << 20
+    digest = hashlib.sha256(data).hexdigest()
+    build.write(path, data, 0o644)
+    reads = []
+    read = os.read
+    os.read = lambda fd, size: reads.append(size) or read(fd, size)
+    try:
+        saved = env.writer.copy_out(path, BACKUP)
+        build.write(path, OLD)
+        back = env.writer.atomic_copy_in(BACKUP, path, 0o640)
+    finally:
+        os.read = read
+    assert max(reads) == 1 << 20
+    assert (saved.sha256, saved.size, saved.mode) == (digest, len(data), 0o600)
+    assert (back.sha256, back.size, back.mode) == (digest, len(data), 0o640)
+    assert _read(build, path) == data
+    assert _mode(build, BACKUP) == 0o600
+
+
+##########
+# Remove #
+##########
+
+
+def test_bluevm_hostwrite_remove(tmp_path):
+    env, build = _env(tmp_path)
+    build.write(VFIO, OLD)
+    state = env.writer.state(VFIO)
+    for change in (
+        lambda: build.write(VFIO, NEW),
+        lambda: build.write(VFIO, OLD, 0o600),
+    ):
+        change()
+        with _refused("changed", VFIO):
+            env.writer.remove(VFIO, expect=state)
+        assert os.path.exists(build.local(VFIO))
+    build.write(VFIO, OLD)
+    env.writer.remove(VFIO, expect=state)
+    assert not os.path.lexists(build.local(VFIO))
+    with _refused("missing", VFIO):
+        env.writer.remove(VFIO)
+    for point in ("open-parent", "fsync-dir"):
+        build.write(VFIO, OLD)
+        env.faults = fakes.FaultPlan().at(point, path=VFIO)
+        with pytest.raises(fakes.FaultInjected):
+            env.writer.remove(VFIO)
+        assert os.path.exists(build.local(VFIO)) is (point == "open-parent")
+
+
+def test_bluevm_hostwrite_remove_temp_files(tmp_path):
+    env, build = _env(tmp_path)
+    ours = [
+        HOOKS + "/.bluevm-bluevm.0123abcd.tmp",
+        QEMU_D + "/.bluevm-bluevm.00000002.tmp",
+    ]
+    others = [
+        HOOKS + "/.bluevm-other.0123abcd.tmp",
+        HOOKS + "/.bluevm-bluevm.0123abcd.tmp.txt",
+        HOOKS + "/.bluevm-bluevm.0123ABCD.tmp",
+        HOOKS + "/.bluevm-bluevm.123.tmp",
+        QEMU_D + "/.bluevm-bluevm-old.0123abcd.tmp",
+        "/etc/modprobe.d/.bluevm-bluevm-vfio.conf.0123abcd.tmp",
+        HOOK,
+    ]
+    for path in ours + others:
+        build.write(path, NEW)
+    assert env.writer.remove_temp_files(HOOK) == sorted(ours)
+    assert [path for path in ours if os.path.lexists(build.local(path))] == []
+    assert [path for path in others if not os.path.lexists(build.local(path))] == []
+    assert env.writer.remove_temp_files(HOOK) == []
+    assert env.writer.remove_temp_files(VFIO) == [others[5]]
+    # The point of the ".": "bluevm" is not a pattern
+    build.write("/boot/.bluevm-initramfs-6x18.1-300.fc45.x86_64.img.0123abcd.tmp", NEW)
+    assert env.writer.remove_temp_files(IMAGE) == []
+
+
+###############
+# Directories #
+###############
+
+
+@pytest.mark.parametrize("mask", [0o077, 0o002])
+def test_bluevm_hostwrite_make_dir(tmp_path, mask):
+    env, build = _env(tmp_path)
+    os.rmdir(build.local(QEMU_D))
+    os.rmdir(build.local(HOOKS))
+    with _umask(mask):
+        assert env.writer.make_dir(HOOKS, 0o755) is True
+        assert env.writer.make_dir(QEMU_D, 0o750) is True
+        assert env.writer.make_dir("/run/bluevm/hugepages", 0o700) is True
+    assert (_mode(build, HOOKS), _mode(build, QEMU_D)) == (0o755, 0o750)
+    assert _mode(build, "/run/bluevm/hugepages") == 0o700
+    # The label comes after the mode, and never for the store
+    tool = "/usr/bin/restorecon"
+    assert env.runner.calls == [[tool, HOOKS], [tool, QEMU_D]]
+
+
+def test_bluevm_hostwrite_make_dir_exists(tmp_path):
+    env, build = _env(tmp_path)
+    build.mkdir(HOOKS, 0o700)
+    assert env.writer.make_dir(HOOKS, 0o755) is False
+    assert _mode(build, HOOKS) == 0o700
+    assert env.runner.calls == []
+    # A crash right after the mkdir leaves a store directory at 0700
+    build.mkdir("/run/bluevm", 0o700)
+    assert env.writer.make_dir("/run/bluevm", 0o755) is False
+    assert _mode(build, "/run/bluevm") == 0o755
+    # Something else in its place
+    build.remove(QEMU_D)
+    build.write(QEMU_D, "a file\n")
+    with _refused("unsafe-path", QEMU_D):
+        env.writer.make_dir(QEMU_D, 0o755)
+    build.remove(QEMU_D)
+    build.symlink(QEMU_D, "/srv")
+    with _refused("unsafe-path", QEMU_D):
+        env.writer.make_dir(QEMU_D, 0o755)
+    # A store directory of someone else is not ours to correct
+    build.mkdir("/run/bluevm", 0o700)
+    env.trusted_uid += 1
+    with _refused("unsafe-path"):
+        env.writer.make_dir("/run/bluevm", 0o755)
+
+
+@pytest.mark.parametrize("point", ["open-parent", "chown", "chmod", "fsync-dir", "label"])
+def test_bluevm_hostwrite_make_dir_faults(tmp_path, point):
+    env, build = _env(tmp_path)
+    os.rmdir(build.local(QEMU_D))
+    env.faults = fakes.FaultPlan(record=True).at(point, path=QEMU_D)
+    with pytest.raises(fakes.FaultInjected):
+        env.writer.make_dir(QEMU_D, 0o755)
+    assert os.path.isdir(build.local(QEMU_D)) is (point != "open-parent")
+    passed = [item["point"] for item in env.faults.passed]
+    wanted = ["open-parent", "chown", "chmod", "fsync-dir", "label"]
+    assert passed == wanted[: wanted.index(point) + 1]
+    assert env.writer.remove_dir_if_empty(QEMU_D) is True
+
+
+def test_bluevm_hostwrite_remove_dir_if_empty(tmp_path):
+    env, build = _env(tmp_path)
+    build.write(QEMU_D + "/other", OLD)
+    assert env.writer.remove_dir_if_empty(QEMU_D) is False
+    assert _names(build, QEMU_D) == ["other"]
+    build.remove(QEMU_D + "/other")
+    assert env.writer.remove_dir_if_empty(QEMU_D) is True
+    assert not os.path.lexists(build.local(QEMU_D))
+    # Gone already, also together with the directory above it
+    assert env.writer.remove_dir_if_empty(QEMU_D) is True
+    assert env.writer.remove_dir_if_empty(HOOKS) is True
+    assert env.writer.remove_dir_if_empty(QEMU_D) is True
+    build.write(HOOKS, "a file\n")
+    with _refused("unsafe-path", HOOKS):
+        env.writer.remove_dir_if_empty(HOOKS)
+    build.remove(HOOKS)
+    build.symlink(HOOKS, "/srv")
+    with _refused("unsafe-path", HOOKS):
+        env.writer.remove_dir_if_empty(HOOKS)
+
+
+############
+# Tripwire #
+############
+
+
+def test_bluevm_hostwrite_tripwire(tmp_path):
+    env, _build = _env(tmp_path)
+    writer, labeler = env.writer, env.labeler
+    stub = types.SimpleNamespace(root="/")
+    with fakes.expect_violations("HostAccessForbidden"):
+        with pytest.raises(hostrun.HostAccessForbidden):
+            hostwrite.HostWriter(stub)
+        with pytest.raises(hostrun.HostAccessForbidden):
+            hostwrite.SELinuxLabeler(stub)
+    # An env whose root changes later is caught at every call
+    env.root = "/"
+    for change in (
+        lambda: writer.atomic_write(VFIO, NEW, 0o644),
+        lambda: writer.remove(VFIO),
+        lambda: writer.make_dir(HOOKS, 0o755),
+        lambda: writer.state(VFIO),
+        lambda: writer.read(VFIO),
+        lambda: writer.list_dir("/etc"),
+        lambda: labeler.context(VFIO),
+    ):
+        with fakes.expect_violations("HostAccessForbidden"), pytest.raises(
+            hostrun.HostAccessForbidden
+        ):
+            change()

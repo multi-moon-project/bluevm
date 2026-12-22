@@ -182,11 +182,14 @@ virtinst/bluevm/hostcheck.py
 virtinst/bluevm/hostcli.py
 virtinst/bluevm/hostinspect.py
 virtinst/bluevm/hostrun.py
+virtinst/bluevm/hostwrite.py
 virtinst/bluevm/plan.py
 virtinst/bluevm/profile.py
 virtinst/bluevm/provisioning.py
 virtinst/bluevm/setupcheck.py
 virtinst/bluevm/topology.py
+virtinst/bluevm/txn.py
+virtinst/bluevm/txncmd.py
 virtinst/bluevm/wizard.py
 virtManager/bluevm/hostcheck.py
 virtManager/bluevm/menu.py
