@@ -1000,7 +1000,7 @@ def test_bluevm_wizard_ui_host_results(make):
     ]
     ui.open()
     assert ui.text("host-summary") == (
-        "1 check failed. 2 checks have warnings. 1 check could not be completed."
+        "1 check failed. 2 checks have warnings. 1 check could not be completed: Title of info."
     )
     assert _last(ui.widget("host-summary-icon"), "set_from_icon_name")[0] == "dialog-error"
     assert ui.rows("host-list") == [

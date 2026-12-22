@@ -965,17 +965,19 @@ def summarize(results):
     (status, text) that sums up a list of CheckResult, for example for the
     status line of the Host Check page. The status is the worst one:
     STATUS_ERROR, STATUS_WARNING, then STATUS_INFO when a check could not
-    be completed (it was not run, or its value is unknown). STATUS_OK and
-    "No problems found." only when every check passed or is a note.
+    be completed (it was not run, or its value is unknown); the text names
+    these checks. STATUS_OK and "No problems found." only when every check
+    passed or is a note.
     """
-    errors = warnings = incomplete = 0
+    errors = warnings = 0
+    incomplete = []
     for res in results:
         if res.status == STATUS_ERROR:
             errors += 1
         elif res.status == STATUS_WARNING:
             warnings += 1
         elif res.status != STATUS_OK and not res.note:
-            incomplete += 1
+            incomplete.append(res.title)
 
     sentences = []
     if errors:
@@ -989,26 +991,27 @@ def summarize(results):
             % {"count": warnings}
         )
 
+    unknown = {"count": len(incomplete), "checks": ", ".join(incomplete)}
     if errors or warnings:
         status = STATUS_ERROR if errors else STATUS_WARNING
         if incomplete:
             sentences.append(
                 ngettext(
-                    "%(count)d check could not be completed.",
-                    "%(count)d checks could not be completed.",
-                    incomplete,
+                    "%(count)d check could not be completed: %(checks)s.",
+                    "%(count)d checks could not be completed: %(checks)s.",
+                    len(incomplete),
                 )
-                % {"count": incomplete}
+                % unknown
             )
     elif incomplete:
         status = STATUS_INFO
         sentences.append(
             ngettext(
-                "No problems found, but %(count)d check could not be completed.",
-                "No problems found, but %(count)d checks could not be completed.",
-                incomplete,
+                "No problems found, but %(count)d check could not be completed: %(checks)s.",
+                "No problems found, but %(count)d checks could not be completed: %(checks)s.",
+                len(incomplete),
             )
-            % {"count": incomplete}
+            % unknown
         )
     else:
         status = STATUS_OK

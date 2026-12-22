@@ -454,7 +454,7 @@ def check_lines(results):
         for text in (result.detail, hostcheck.advice_text(result)):
             for line in text_lines(text):
                 lines.append("     " + printable(line))
-    lines.append(hostcheck.summarize(results)[1])
+    lines.append(printable(hostcheck.summarize(results)[1]))
     return lines
 
 

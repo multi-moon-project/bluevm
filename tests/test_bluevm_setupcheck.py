@@ -1906,7 +1906,7 @@ def test_bluevm_setupcheck_summary(tmp_path, monkeypatch, selinux):
     env = fakes.make_env(tmp_path, euid=1000)
     code, out, err = fakes.assert_read_only(env, ["check", "--setup-only"])
     assert (code, err) == (0, "")
-    last = "No problems found, but 1 check could not be completed."
+    last = "No problems found, but 1 check could not be completed: Boot configuration."
     assert out.splitlines()[-1] == last
 
 

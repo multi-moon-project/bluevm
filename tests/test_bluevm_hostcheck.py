@@ -322,8 +322,11 @@ def test_advice_text(monkeypatch):
 
 
 def _summary_of(*statuses, notes=0):
-    results = [hostcheck.CheckResult("check", status, "Title", "Detail.") for status in statuses]
-    results += [hostcheck.CheckResult("check", INFO, "Title", "A fact.", note=True)] * notes
+    results = [
+        hostcheck.CheckResult("check", status, "Title %d" % number, "Detail.")
+        for number, status in enumerate(statuses, 1)
+    ]
+    results += [hostcheck.CheckResult("check", INFO, "Note", "A fact.", note=True)] * notes
     return hostcheck.summarize(results)
 
 
@@ -335,29 +338,31 @@ def test_status_text():
 
 def test_summarize():
     assert _summary_of(OK, OK) == (OK, "No problems found.")
-    # Checks that could not be completed are not a pass (HC-UI-1)
+    # Checks that could not be completed are not a pass (HC-UI-1), and the
+    # text names them
     assert _summary_of(OK, INFO) == (
         INFO,
-        "No problems found, but 1 check could not be completed.",
+        "No problems found, but 1 check could not be completed: Title 2.",
     )
     assert _summary_of(INFO, OK, INFO) == (
         INFO,
-        "No problems found, but 2 checks could not be completed.",
+        "No problems found, but 2 checks could not be completed: Title 1, Title 3.",
     )
     assert _summary_of(OK, WARNING) == (WARNING, "1 check has a warning.")
     assert _summary_of(WARNING, INFO, WARNING) == (
         WARNING,
-        "2 checks have warnings. 1 check could not be completed.",
+        "2 checks have warnings. 1 check could not be completed: Title 2.",
     )
     assert _summary_of(ERROR) == (ERROR, "1 check failed.")
     assert _summary_of(ERROR, WARNING, INFO, OK, INFO, ERROR) == (
         ERROR,
-        "2 checks failed. 1 check has a warning. 2 checks could not be completed.",
+        "2 checks failed. 1 check has a warning. "
+        "2 checks could not be completed: Title 3, Title 5.",
     )
     # An unknown status is not a pass either
     assert _summary_of(OK, "bogus") == (
         INFO,
-        "No problems found, but 1 check could not be completed.",
+        "No problems found, but 1 check could not be completed: Title 2.",
     )
     assert _summary_of() == (OK, "No problems found.")
 
@@ -388,18 +393,20 @@ def test_summarize_checks_not_run(tmp_path):
     remote = _kvm_conn(path, fakeuri=_REMOTE)
     results = hostcheck.run_host_checks(remote)
     assert [r.check_id for r in results if r.status != OK] == ["nested", "vfio"]
+    titles = ", ".join(r.title for r in results if r.status != OK)
     assert hostcheck.summarize(results) == (
         INFO,
-        "No problems found, but 2 checks could not be completed.",
+        "No problems found, but 2 checks could not be completed: %s." % titles,
     )
 
     # Not a QEMU connection either: no KVM, firmware, TPM or SPICE checks
     results = hostcheck.run_host_checks(_plain_conn(path))
     not_run = ["kvm", "nested", "vfio", "firmware", "tpm", "spice"]
     assert [r.check_id for r in results if r.status != OK] == not_run
+    titles = ", ".join(r.title for r in results if r.status != OK)
     assert hostcheck.summarize(results) == (
         INFO,
-        "No problems found, but 6 checks could not be completed.",
+        "No problems found, but 6 checks could not be completed: %s." % titles,
     )
 
 

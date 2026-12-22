@@ -843,7 +843,11 @@ def test_bluevm_hostcli_check_providers(tmp_path, monkeypatch):
     assert "[Information] Demo provider \\x1b[31m" in out.splitlines()
     assert "     A detail line\n     and a second one\n" in out
     assert "\x1b" not in out
-    assert out.splitlines()[-1] == "2 checks have warnings. 2 checks could not be completed."
+    # The last line names the checks that are not complete, cleaned as well
+    assert out.splitlines()[-1] == (
+        "2 checks have warnings. 2 checks could not be completed: "
+        "Demo provider \\x1b[31m, Demo provider \\x1b[31m."
+    )
 
 
 def test_bluevm_hostcli_check_provider_interrupt(tmp_path, monkeypatch):
