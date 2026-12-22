@@ -149,6 +149,11 @@ def _translatable_py(relpath):
     return _translatable_tree(_tree(relpath))
 
 
+def _translatable_ui(source):
+    """True when an element of the .ui text ``source`` is marked translatable"""
+    return any(node.get("translatable") == "yes" for node in ET.fromstring(source).iter())
+
+
 def _registry(name):
     """The literal value of the registry ``name`` in hostcli.py"""
     for node in _tree("virtinst/bluevm/hostcli.py").body:
@@ -237,15 +242,15 @@ def test_bluevm_registration_potfiles():
     assert block == sorted(block, key=str.lower)
     assert len(set(block)) == len(block)
     # Both directions: every blueVM module that calls _() or ngettext() and
-    # every ui/bluevm-*.ui (wizard section 6.7) is listed, and nothing else
-    modules = [relpath for relpath in _bluevm_modules() if _translatable_py(relpath)]
-    expected = modules + _relpaths("ui/bluevm-*.ui")
+    # every ui/bluevm-*.ui with translatable text is listed, and nothing else
+    expected = [relpath for relpath in _bluevm_modules() if _translatable_py(relpath)]
+    expected += [
+        relpath for relpath in _relpaths("ui/bluevm-*.ui") if _translatable_ui(_read(relpath))
+    ]
     assert sorted(block) == sorted(expected)
     for relpath in block:
         assert os.path.isfile(os.path.join(TOPDIR, relpath)), relpath
-    # Section 12.3: a listed .ui file has translatable text too
-    for relpath in _relpaths("ui/bluevm-*.ui"):
-        assert 'translatable="yes"' in _read(relpath), relpath
+    assert "ui/bluevm-window.ui" in block
     # The S1 modules among them
     for relpath in ("virtinst/bluevm/hostcli.py", "virtinst/bluevm/hostrun.py"):
         assert relpath in block
@@ -276,6 +281,14 @@ def test_bluevm_registration_translatable_scan():
     }
     for source, expected in cases.items():
         assert _translatable_tree(ast.parse(source)) is expected, source
+    # A .ui file counts by its attributes, not by its comments
+    for source, expected in {
+        '<interface><property name="label" translatable="yes">x</property></interface>': True,
+        "<interface><property name='label' translatable='yes'>x</property></interface>": True,
+        '<interface><property name="label" translatable="no">x</property></interface>': False,
+        '<interface><!-- translatable="yes" --><object class="GtkBox"/></interface>': False,
+    }.items():
+        assert _translatable_ui(source) is expected, source
 
 
 ##############################

@@ -237,6 +237,28 @@ def _kind(step_id):
     raise KeyError(step_id)
 
 
+# What start_over_confirmation() says where Start Over is allowed, and where
+# it is not; neither claims that no Windows data is lost (RV-4)
+_NOT_SHOWN = (
+    "The setup steps do not show that Windows is installed. If it is, what Windows keeps "
+    "there is lost too, for example the TPM keys of BitLocker and Windows Hello."
+)
+_MAY_BE_INSTALLED = (
+    "If Windows is installed in this VM, what Windows keeps there is lost too, for example "
+    "the TPM keys of BitLocker and Windows Hello."
+)
+
+
+def _assert_start_over_text(guest, record, expected):
+    """The confirmation has ``expected``, not the other sentence, and promises nothing"""
+    text = _all_text(start_over_confirmation(guest, record))
+    assert expected in text
+    assert (_NOT_SHOWN in text) + (_MAY_BE_INSTALLED in text) == 1
+    assert "its firmware variables (NVRAM) and its TPM state" in text
+    for claim in ("not installed yet", "no Windows data"):
+        assert claim not in text
+
+
 def _answered(record, step_ids):
     """``record`` with each step answered as working"""
     for step_id in step_ids:
@@ -1345,8 +1367,7 @@ def test_bluevm_provisioning_start_over_later_answers():
     action = evaluate(guest, allowed, STATE_SHUTOFF, False).actions[ACTION_START_OVER]
     assert action.visible
     assert action.enabled
-    text = _all_text(start_over_confirmation(guest, allowed))
-    assert "Windows is not installed yet, so no Windows data is lost." in text
+    _assert_start_over_text(guest, allowed, _NOT_SHOWN)
 
     later = {
         definition.step_id
@@ -1372,9 +1393,16 @@ def test_bluevm_provisioning_start_over_later_answers():
         assert not action.visible
         assert not action.enabled
         assert "Delete in the virt-manager main window" in action.reason
-        text = _all_text(start_over_confirmation(guest, entry))
-        assert "Windows is not installed yet" not in text
-        assert "If Windows is installed in this VM" in text
+        _assert_start_over_text(guest, entry, _MAY_BE_INSTALLED)
+
+    # RV-4: with every later answer unticked too, the record is as before
+    # the installation and Start Over is back, but Windows may well be
+    # there: the confirmation says so
+    for step_id in (STEP_WINDOWS_INSTALLED, "guest-tools", "nvidia-driver"):
+        unticked = unticked.without_step(step_id)
+    assert unticked.steps == allowed.steps
+    assert evaluate(guest, unticked, STATE_SHUTOFF, False).actions[ACTION_START_OVER].visible
+    _assert_start_over_text(guest, unticked, _NOT_SHOWN)
 
 
 def test_bluevm_provisioning_evaluate_restore_display():
@@ -2628,8 +2656,7 @@ def test_bluevm_provisioning_discard_refused_after_install(case, delete_volume):
         assert view.current_stage == STAGE_INSTALL
         assert not view.actions[ACTION_START_OVER].visible
         assert "Delete in the virt-manager main window" in view.actions[ACTION_START_OVER].reason
-        text = _all_text(start_over_confirmation(guest, record))
-        assert "Windows is not installed yet" not in text
+        _assert_start_over_text(guest, record, _MAY_BE_INSTALLED)
     assert record.created_volume == created
     before = state_snapshot(conn)
     wrapped = RecordingDomain(vm.dom)
@@ -2788,10 +2815,7 @@ def _assert_start_over_refused(conn, dom, guest, record, delete_volume):
     assert not action.enabled
     assert "Delete in the virt-manager main window" in action.reason
     assert not start_over_allowed(guest, record)
-    # The confirmation never claims that no Windows data is lost
-    text = _all_text(start_over_confirmation(guest, record))
-    assert "Windows is not installed yet" not in text
-    assert "If Windows is installed in this VM" in text
+    _assert_start_over_text(guest, record, _MAY_BE_INSTALLED)
     before = state_snapshot(conn)
     wrapped = RecordingDomain(dom)
     with pytest.raises(ActionError) as error:
@@ -3915,17 +3939,12 @@ def test_bluevm_provisioning_confirmations():
 
     confirmation = start_over_confirmation(guest, record)
     assert confirmation.text == "Delete the VM 'win11-nvidia'?"
-    assert "its firmware variables (NVRAM) and its TPM state" in _all_text(confirmation)
-    assert "Windows is not installed yet, so no Windows data is lost." in _all_text(confirmation)
+    _assert_start_over_text(guest, record, _NOT_SHOWN)
     assert "blueVM never deletes disk images you chose yourself." in confirmation.details
     assert confirmation.checkbox is None
-    # "No Windows data is lost" only where the record shows it (O-W19)
     installed = _answered(record, _steps_before(STAGE_DRIVERS))
     for other in (adopt_record(guest, now=NOW), installed, None):
-        text = _all_text(start_over_confirmation(guest, other))
-        assert "Windows is not installed yet" not in text
-        assert "its firmware variables (NVRAM) and its TPM state" in text
-        assert "If Windows is installed in this VM, what Windows keeps there is lost too" in text
+        _assert_start_over_text(guest, other, _MAY_BE_INSTALLED)
     created = dataclasses.replace(record, created_volume=_created(conn, EXISTING_DISK))
     confirmation = start_over_confirmation(guest, created)
     assert confirmation.checkbox == (

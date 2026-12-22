@@ -3315,13 +3315,16 @@ def reset_record_confirmation(guest, record_state):
 
 def start_over_confirmation(guest, record):
     """
-    The Start Over confirmation. It says that no Windows data is lost only
-    when the record shows that Windows is not installed (start_over_allowed).
+    The Start Over confirmation. It never says that no Windows data is
+    lost, also where start_over_allowed() holds: the record has the user's
+    answers, and "Windows finished installing" may never have been ticked,
+    or have been unticked again after everything later (RV-4).
     """
     if start_over_allowed(guest, record):
         effect = _(
             "This deletes its definition, its firmware variables (NVRAM) and its TPM state. "
-            "Windows is not installed yet, so no Windows data is lost."
+            "The setup steps do not show that Windows is installed. If it is, what Windows "
+            "keeps there is lost too, for example the TPM keys of BitLocker and Windows Hello."
         )
     else:
         effect = _(
