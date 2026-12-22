@@ -50,7 +50,8 @@ _IOMMU_ADDED = {
     "intel": ("intel_iommu=on", "intel_iommu=on,igfx_off", "iommu=pt"),
 }
 
-# The variable in /etc/default/grub that grubby changes when it has a value
+_GRUB_DEFAULTS = "/etc/default/grub"
+# The variable in it that grubby changes when it has a value
 _GRUB_ARGS = "GRUB_CMDLINE_LINUX"
 
 # libvirt runs the hook scripts in /etc/libvirt/hooks/qemu.d since 6.5.0
@@ -478,11 +479,12 @@ def check_iommu_params(env, _conn):
     """
     title = _("IOMMU kernel parameters")
     state = hostinspect.iommu_state(env.hostfs)
+    defaults = hostinspect.grub_cmdline(env.hostfs)
     places = {
         "/proc/cmdline": hostinspect.kernel_cmdline(env.hostfs),
         "/etc/kernel/cmdline": hostinspect.etc_cmdline(env.hostfs),
         # grubby changes no empty value, so that is no place of an argument
-        _GRUB_ARGS: hostinspect.grub_cmdline(env.hostfs) or None,
+        _GRUB_ARGS: defaults or None,
     }
     places = {place: args for place, args in places.items() if args is not None}
     boot = advice = action = lost = None
@@ -492,7 +494,10 @@ def check_iommu_params(env, _conn):
             detail = _("The IOMMU is on. No kernel parameter is needed.")
         else:
             detail = _("The IOMMU is on. The kernel parameters need no change.")
-        lost = bootargs.lost_at_restart(env)
+        # With a file that a shell cannot read nobody knows it, and every
+        # other read of that file prints one more warning
+        if defaults is not None or not env.hostfs.exists(_GRUB_DEFAULTS):
+            lost = bootargs.lost_at_restart(env)
         if lost:
             status = STATUS_WARNING
             detail, advice = lost
@@ -502,8 +507,11 @@ def check_iommu_params(env, _conn):
         boot = hostinspect.boot_snapshot(env)
         params = _Parameters(places, boot, bootargs.boot_problems(env, boot))
         status, detail, advice, action = rules(state, params)
-        refusals = bootargs.setup_refusals(env)
-        if not action and not bootargs.general_refusals(env):
+        general = bootargs.general_refusals(env)
+        refusals = []
+        if action or general or params.default_entry is not None:
+            refusals = bootargs.setup_refusals(env)
+        if not action and not general:
             # The rules have a text of their own for the others
             refusals = [each for each in refusals if each.code == bootargs.RESCUE_DEFAULT]
         if refusals:

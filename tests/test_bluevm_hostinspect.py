@@ -310,10 +310,8 @@ def test_bluevm_hostinspect_cmdline_files(tmp_path, caplog):
     assert hostinspect.mkconfig_cmdline(env.hostfs) == ["rhgb", "quiet", "x=1"]
     assert _warnings(caplog) == []
     _grub_defaults(builder, 'GRUB_CMDLINE_LINUX="no end\n')
-    with caplog.at_level(logging.INFO, logger="virtinst"):
-        assert hostinspect.grub_cmdline(env.hostfs) is None
-    assert "Could not parse /etc/default/grub: No closing quotation" in caplog.messages
-    assert _warnings(caplog) == []
+    assert hostinspect.grub_cmdline(env.hostfs) is None
+    assert _warnings(caplog) == ["Could not parse /etc/default/grub: No closing quotation"]
     assert hostinspect.mkconfig_cmdline(env.hostfs) == []
     builder.remove("/etc/default/grub")
     assert hostinspect.grub_cmdline(env.hostfs) is None

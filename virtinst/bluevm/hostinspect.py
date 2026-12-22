@@ -301,9 +301,7 @@ def _shell_variables(hostfs, hostpath):
     try:
         words = shlex.split(text.replace("\\\n", ""), comments=True)
     except ValueError as e:
-        # No warning: a check reads the file several times, and check
-        # "boot-backend" and the refusals of the commands name the repair
-        log.info("Could not parse %s: %s", hostpath, e)
+        log.warning("Could not parse %s: %s", hostpath, e)
         return None
     variables = {}
     for word in words:

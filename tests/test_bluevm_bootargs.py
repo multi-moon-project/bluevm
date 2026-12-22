@@ -20,6 +20,7 @@ import errno
 import hashlib
 import itertools
 import json
+import logging
 import os
 import random
 import re
@@ -1373,8 +1374,9 @@ def test_bluevm_bootargs_broken_defaults(hosts):
         backend = checks._one(each, "boot-backend")
         assert (backend.status, backend.advice) == (checks.WARNING, advice)
         assert message in backend.detail.split("\n")
-        # The refusal says it, and nothing repeats it on stderr
-        assert "/etc/default/grub" not in fakes.run_cli(each, SETUP)[2]
+        # Every read of the file prints this
+        warnings = fakes.run_cli(each, SETUP)[2]
+        assert warnings.count("Could not parse /etc/default/grub") == 1
     # With another reason a repair would not be enough
     builder.write("/run/ostree-booted", "")
     for each in (env, _as_user(env)):
@@ -1388,6 +1390,22 @@ def test_bluevm_bootargs_broken_defaults(hosts):
     builder.remove(GRUB_DEFAULTS)
     assert _problems(env) == []
     assert checks._one(env, "iommu-params").action == "setup-iommu"
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_bluevm_bootargs_broken_defaults_in_the_check(hosts, caplog, active):
+    # The check does not repeat that warning: it reads the file once, and
+    # once more for the boot backend when the IOMMU is off
+    env, builder = hosts(cmdline="")
+    _break_defaults(env)
+    if active:
+        builder.iommu_group(0, [])
+    for each in (env, _as_user(env)):
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="virtinst"):
+            checks._one(each, "iommu-params")
+        reads = [record.getMessage().partition(": ")[0] for record in caplog.records]
+        assert reads == ["Could not parse /etc/default/grub"] * (1 if active else 2)
 
 
 NO_ROOT = (
@@ -1946,6 +1964,9 @@ def test_bluevm_bootargs_entry_refusals(hosts, name, args, options, extra, code)
     assert obj["result"] is None
     assert _updates(env) == []
     assert fakes.host_tree(env.root) == start
+    # Also when nobody knows which entry starts next
+    fakes.FakeGrubby(env).script(fail=["default-index"])
+    assert _agreed(env)[0] == (None if options else code)
 
 
 @pytest.mark.parametrize(

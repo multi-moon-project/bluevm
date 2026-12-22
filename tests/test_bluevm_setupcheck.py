@@ -1564,20 +1564,17 @@ def test_bluevm_setupcheck_iommu_last_grub_argument(tmp_path, args):
 @pytest.mark.parametrize("groups", [True, False])
 @pytest.mark.parametrize("booted", ["", "iommu=pt"])
 def test_bluevm_setupcheck_iommu_broken_grub_file(tmp_path, caplog, booted, groups):
-    # The checks read such a file several times, but only the result of
-    # "boot-backend" speaks about it, nothing on stderr. The boot backend is
-    # not known then, so nothing is said about grub2-mkconfig.
+    # Every read of such a file prints a warning on stderr, so the check
+    # reads it once, and once more only when it needs the boot backend. That
+    # is not known then, so nothing is said about grub2-mkconfig.
     env, builder = _host(tmp_path, _iommu_fixture("amd", booted=booted, groups=groups))
     builder.write("/etc/default/grub", 'GRUB_CMDLINE_LINUX="rhgb\n')
     with caplog.at_level(logging.WARNING, logger="virtinst"):
         detail = _one(env, "iommu-params").detail
-        backend = _one(env, "boot-backend")
-    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    reads = 1 if groups and not booted else 2
+    assert warnings == ["Could not parse /etc/default/grub: No closing quotation"] * reads
     assert "grub2-mkconfig" not in detail
-    assert backend.detail.endswith(
-        "A shell cannot read /etc/default/grub, for example because a quotation mark is missing."
-    )
-    assert backend.advice == "Repair /etc/default/grub."
 
 
 def test_bluevm_setupcheck_iommu_firmware(tmp_path):
