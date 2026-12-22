@@ -4,6 +4,7 @@
 # See the COPYING file in the top-level directory.
 
 import errno
+import functools
 import inspect
 import os
 import socket
@@ -210,6 +211,14 @@ def test_bluevm_hostfs_paths(tmp_path, monkeypatch):
     assert HostFS(tmp_path / "fake").root == os.path.join(root, "fake")
 
 
+def _attribute_and_rights(hostfs):
+    """getxattr() and may_open() of ``hostfs`` as methods that take only a host path"""
+    return [
+        functools.partial(hostfs.getxattr, name="user.bluevm"),
+        functools.partial(hostfs.may_open, mode=os.R_OK),
+    ]
+
+
 def test_bluevm_hostfs_path_outside_root(tmp_path):
     (tmp_path / "root" / "sys").mkdir(parents=True)
     (tmp_path / "root2").mkdir()
@@ -235,6 +244,7 @@ def test_bluevm_hostfs_path_outside_root(tmp_path):
         hostfs.resolve,
         hostfs.walk,
     ]
+    methods += _attribute_and_rights(hostfs)
     for method in methods:
         with pytest.raises(ValueError, match="leaves the HostFS root"):
             method("/../secret")
@@ -374,9 +384,9 @@ def _guard_symlink_loops(patch):
 def _record_fs_calls(patch):
     """
     With the monkeypatch context ``patch``, record the paths passed to
-    os.lstat, os.stat, os.readlink, os.listdir, os.open and the hostfs
-    module's open(), and fail when the hostfs module calls
-    os.path.realpath(). Return the list that the paths go to.
+    os.lstat, os.stat, os.readlink, os.listdir, os.getxattr, os.access,
+    os.open and the hostfs module's open(), and fail when the hostfs module
+    calls os.path.realpath(). Return the list that the paths go to.
     """
     calls = []
 
@@ -387,7 +397,7 @@ def _record_fs_calls(patch):
 
         return record
 
-    for name in ("lstat", "stat", "readlink", "listdir", "open"):
+    for name in ("lstat", "stat", "readlink", "listdir", "getxattr", "access", "open"):
         patch.setattr(os, name, recorder(getattr(os, name)))
     patch.setattr(hostfsmod, "open", recorder(open), raising=False)
     _forbid_realpath(patch)
@@ -779,9 +789,9 @@ def test_bluevm_hostfs_symlink_hop_limit(tmp_path, monkeypatch):
 
 
 def test_bluevm_hostfs_outside_untouched(tmp_path, monkeypatch):
-    # Below a fake root, the read methods open, list, stat, lstat and
-    # readlink only the resolved root and paths below it, also on the way
-    # to a ValueError: each step is checked before it is taken
+    # Below a fake root, the read methods open, list, stat, lstat, readlink,
+    # getxattr and access only the resolved root and paths below it, also on
+    # the way to a ValueError: each step is checked before it is taken
     root, outside = _root_and_outside(tmp_path)
     (root / "data").mkdir()
     (root / "data" / "file").write_text("inside\n")
@@ -822,6 +832,7 @@ def test_bluevm_hostfs_outside_untouched(tmp_path, monkeypatch):
         # The strict methods raise the read errors instead
         methods += [hostfs.read_bytes, hostfs.lstat, hostfs.readlink]
         methods += [hostfs.listdir_strict, hostfs.resolve, hostfs.walk]
+        methods += _attribute_and_rights(hostfs)
         with monkeypatch.context() as patch:
             calls = _record_fs_calls(patch)
             for hostpath in hostpaths:
@@ -1212,7 +1223,8 @@ def test_bluevm_hostfs_unusable_names(tmp_path, monkeypatch):
                 calls = _record_fs_calls(patch)
                 assert not hostfs.exists(hostpath)
                 assert not hostfs.isdir(hostpath)
-                for method in (hostfs.read_text, hostfs.listdir, hostfs.readlink_basename):
+                methods = [hostfs.read_text, hostfs.listdir, hostfs.readlink_basename]
+                for method in methods + _attribute_and_rights(hostfs):
                     with pytest.raises(type(opened.value)) as error:
                         method(hostpath)
                     assert str(error.value).split(":")[-1] == str(opened.value).split(":")[-1]
@@ -1371,17 +1383,26 @@ def _root_only(method, hostpath):
             method(hostpath)
 
 
+def _name_as_attribute(path, _name, follow_symlinks=True):
+    """An os.getxattr() that gives the last name of the path it is asked about"""
+    assert not follow_symlinks
+    return os.fsencode(os.path.basename(path))
+
+
 def test_bluevm_hostfs_deny_kinds(tmp_path):
     # The denying HostFS of an unprivileged HostEnv (T-NF-02): each kind
     # takes away what Fedora gives root only, at each step of the walk and
     # through symlinks too. A denied strict method raises PermissionError
     # like the host; a denied lenient method raises RootOnlyRead, because
-    # it would turn "denied" into "missing".
+    # it would turn "denied" into "missing". For may_open() it is a no.
     root = _deny_tree(tmp_path)
-    hostfs = HostFS(str(root), deny=hostrun.ROOT_ONLY_PATHS)
+    hostfs = HostFS(str(root), deny=hostrun.ROOT_ONLY_PATHS, getxattr=_name_as_attribute)
     follow = [hostfs.read_bytes, hostfs.listdir_strict, hostfs.resolve, hostfs.walk]
     lenient = [hostfs.exists, hostfs.isdir, hostfs.read_text, hostfs.listdir]
+    getxattr, may_open = _attribute_and_rights(hostfs)
     assert stat.S_ISDIR(hostfs.lstat("/").st_mode)
+    assert getxattr("/") == b"root"
+    assert may_open("/")
     assert hostfs.resolve("/") == "/"
 
     # "dir": the directory itself can be looked at, not listed
@@ -1392,18 +1413,22 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
     assert hostfs.resolve(entries) == entries
     assert hostfs.isdir("/links/entries")
     assert hostfs.listdir("/boot/loader") == ["entries"]
+    assert may_open("/boot/loader")
     for hostpath in (entries, "/links/entries", "/proc/42/fd"):
         _denied(hostfs.listdir_strict, hostpath)
         _root_only(hostfs.listdir, hostpath)
+        assert getxattr(hostpath) == os.fsencode(os.path.basename(hostpath))
+        assert may_open(hostpath) is False
     assert hostfs.isdir("/proc/42/fd")
     # Nothing below it is reached, a missing name and ".." included
     below = [entries + name for name in ("/a.conf", "/sub", "/sub/b.conf", "/missing")]
     below += ["/proc/42/fd/0"]
     for hostpath in below:
-        for method in follow + [hostfs.lstat, hostfs.readlink]:
+        for method in follow + [hostfs.lstat, hostfs.readlink, getxattr]:
             _denied(method, hostpath)
         for method in lenient + [hostfs.readlink_basename]:
             _root_only(method, hostpath)
+        assert may_open(hostpath) is False
     for hostpath in ("/links/conf", "/links/up"):
         for method in follow:
             _denied(method, hostpath)
@@ -1412,6 +1437,7 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
         # The link itself is not denied
         assert stat.S_ISLNK(hostfs.lstat(hostpath).st_mode)
         assert hostfs.readlink(hostpath).startswith("../boot/loader/entries/")
+        assert getxattr(hostpath) == os.fsencode(os.path.basename(hostpath))
 
     # "file": looked at, not read; "*" never crosses "/"
     for hostpath in ("/boot/initramfs-6.1.img", "/links/image", "/proc/1/environ"):
@@ -1419,15 +1445,21 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
         assert not hostfs.isdir(hostpath)
         _denied(hostfs.read_bytes, hostpath)
         _root_only(hostfs.read_text, hostpath)
+        assert getxattr(hostpath) == os.fsencode(os.path.basename(hostpath))
+        assert may_open(hostpath) is False
     assert stat.S_ISREG(hostfs.lstat("/boot/initramfs-6.1.img").st_mode)
     assert hostfs.resolve("/links/image") == "/boot/initramfs-6.1.img"
     assert hostfs.read_bytes("/boot/vmlinuz-6.1") == b"kernel"
     assert hostfs.read_bytes("/boot/sub/initramfs-6.1.img") == b"nested"
     assert hostfs.read_bytes("/proc/42/environ") == b"A=1\0"
+    for hostpath in ("/boot/vmlinuz-6.1", "/boot/sub/initramfs-6.1.img", "/proc/42/environ"):
+        assert may_open(hostpath) is True
 
     # "link": looked at, not read or followed
     exe = "/proc/42/exe"
     assert stat.S_ISLNK(hostfs.lstat(exe).st_mode)
+    assert getxattr(exe) == b"exe"
+    assert may_open(exe) is False
     for hostpath in (exe, "/links/exe"):
         for method in follow:
             _denied(method, hostpath)
@@ -1445,6 +1477,8 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
     assert plain.read_bytes("/links/image") == b"image"
     assert plain.readlink_basename(exe) == "bash"
     assert plain.read_text(entries + "/sub/b.conf") == "title B"
+    for hostpath in (entries, entries + "/a.conf", "/boot/initramfs-6.1.img"):
+        assert plain.may_open(hostpath, os.R_OK) is True
     assert not fakes.violations()
 
 
@@ -1617,6 +1651,148 @@ def test_bluevm_hostfs_walk(tmp_path):
     for hostpath in ("/missing", "/usr/bin/setfiles/x"):
         with pytest.raises(OSError):
             hostfs.walk(hostpath)
+
+
+def test_bluevm_hostfs_getxattr_no_follow(tmp_path, monkeypatch):
+    # The attribute belongs to the last name itself, never to the target of
+    # a link; the directories above it are followed, inside the root only
+    root, outside = _root_and_outside(tmp_path)
+    (root / "shm").mkdir()
+    (root / "shm" / "file").write_text("inside\n")
+    links = {
+        "shm/link": "file",
+        "shm/dangling": "missing",
+        "shm/out": outside / "secret",
+        "dir": "shm",
+        "esc": "../outside",
+        "loop": "loop",
+    }
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+
+    # The real one. The kernel gives "user" attributes only to files and
+    # directories, so the links have none, whatever their targets have.
+    hostfs = HostFS(str(root))
+    without = ["/shm/link", "/shm/dangling", "/shm/out"]
+    try:
+        os.setxattr(root / "shm" / "file", "user.bluevm", b"value\0")
+    except OSError:
+        # This filesystem has no such attributes at all
+        without += ["/shm/file", "/dir/file"]
+    else:
+        assert hostfs.getxattr("/shm/file", "user.bluevm") == b"value\0"
+        assert hostfs.getxattr("/dir/file", "user.bluevm") == b"value\0"
+    codes = [(hostpath, (errno.ENODATA, errno.ENOTSUP)) for hostpath in without]
+    codes += [("/shm/missing", (errno.ENOENT,)), ("/shm/file/x", (errno.ENOTDIR,))]
+    for hostpath, expected in codes:
+        with pytest.raises(OSError) as error:
+            hostfs.getxattr(hostpath, "user.bluevm")
+        assert error.value.errno in expected, hostpath
+
+    asked = []
+
+    def recorder(source):
+        def getxattr(path, name, follow_symlinks=True):
+            asked.append((source, path, name, follow_symlinks))
+            if name == "user.none":
+                raise OSError(errno.ENODATA, os.strerror(errno.ENODATA), path)
+            return b"label\0"
+
+        return getxattr
+
+    # A stand-in for tests, else os.getxattr() as it is at the time of the call
+    replaced = HostFS(str(root), getxattr=recorder("given"))
+    monkeypatch.setattr(os, "getxattr", recorder("os"))
+    shm = os.path.join(os.path.realpath(root), "shm")
+    for source, view in (("os", hostfs), ("given", replaced)):
+        for hostpath in ("/shm/file", "/shm/link", "/shm/dangling", "/shm/out", "/dir/link"):
+            assert view.getxattr(hostpath, "security.selinux") == b"label\0"
+            path = os.path.join(shm, os.path.basename(hostpath))
+            assert asked.pop() == (source, path, "security.selinux", False)
+        with pytest.raises(OSError) as error:
+            view.getxattr("/shm/file", "user.none")
+        assert error.value.errno == errno.ENODATA
+        asked.clear()
+        # The read errors of the walk, and the way out of the root
+        for hostpath, code in [("/missing/x", errno.ENOENT), ("/loop/x", errno.ELOOP)]:
+            with pytest.raises(OSError) as error:
+                view.getxattr(hostpath, "security.selinux")
+            assert error.value.errno == code
+        with pytest.raises(ValueError, match="leaves the HostFS root"):
+            view.getxattr("/esc/secret", "security.selinux")
+        assert not asked
+
+
+def test_bluevm_hostfs_may_open(tmp_path, monkeypatch):
+    # The answer that open() would give this user, who may be root, without
+    # opening anything
+    root, outside = _root_and_outside(tmp_path)
+    path = root / "file"
+    path.write_text("inside\n")
+    os.mkfifo(root / "fifo")
+    links = {
+        "link": "file",
+        "dangling": "missing",
+        "out": outside / "secret",
+        "dir": ".",
+        "esc": "../outside",
+        "loop": "loop",
+    }
+    for name, target in links.items():
+        (root / name).symlink_to(target)
+    both = os.R_OK | os.W_OK
+    flags = {os.R_OK: os.O_RDONLY, os.W_OK: os.O_WRONLY, both: os.O_RDWR}
+    answers = []
+    for mode in (0o600, 0o400, 0o200, 0o000):
+        path.chmod(mode)
+        for rights, flag in flags.items():
+            try:
+                os.close(os.open(path, flag))
+                answers.append((mode, rights, True))
+            except PermissionError:
+                answers.append((mode, rights, False))
+    assert (0o600, both, True) in answers
+
+    def opened(name, *_args, **_kwargs):
+        raise AssertionError("%s was opened" % (name,))
+
+    hostfs = HostFS(str(root))
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", opened)
+        patch.setattr(hostfsmod, "open", opened, raising=False)
+        for mode, rights, allowed in answers:
+            path.chmod(mode)
+            assert hostfs.may_open("/file", rights) is allowed, (oct(mode), rights)
+        path.chmod(0o600)
+        assert hostfs.may_open("/dir/file", both) is True
+        # Opening a FIFO could block
+        assert hostfs.may_open("/fifo", both) is True
+        # A link is not followed, and its own rights mean nothing
+        for hostpath in ("/link", "/dangling", "/out", "/loop", "/dir/link"):
+            assert hostfs.may_open(hostpath, os.R_OK) is False, hostpath
+        for hostpath in ("/missing", "/missing/x", "/file/x", "/loop/x"):
+            assert hostfs.may_open(hostpath, os.R_OK) is False, hostpath
+        with pytest.raises(ValueError, match="leaves the HostFS root"):
+            hostfs.may_open("/esc/secret", os.R_OK)
+        # os.O_RDONLY is os.F_OK, which every file has
+        for mode in (os.O_RDONLY, os.X_OK, os.R_OK | os.X_OK, both | os.X_OK, 8, None):
+            with pytest.raises(ValueError, match="Unknown mode"):
+                hostfs.may_open("/file", mode)
+
+    # os.access() itself does not follow a link either: when the file becomes
+    # one in between, nothing outside the root is asked about
+    asked = []
+    for answer in (True, False):
+
+        def access(name, mode, answer=answer, **kwargs):
+            asked.append((name, mode, kwargs))
+            return answer
+
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "access", access)
+            assert hostfs.may_open("/dir/file", both) is answer
+    local = os.path.join(os.path.realpath(root), "file")
+    assert asked == [(local, both, {"follow_symlinks": False})] * 2
 
 
 #####################

@@ -1001,6 +1001,7 @@ def test_bluevm_hostrun_recorder_covers(tmp_path, monkeypatch):
         ("os.scandir", lambda: os.scandir(tmp_path)),
         ("os.readlink", lambda: os.readlink(tmp_path / "link")),
         ("os.getxattr", lambda: os.getxattr(path, "user.bluevm")),
+        ("os.access", lambda: os.access(path, os.R_OK)),
         ("os.chdir", lambda: os.chdir(cwd)),
         ("pwd.getpwuid", lambda: pwd.getpwuid(0)),
         ("pwd.getpwnam", lambda: pwd.getpwnam("root")),

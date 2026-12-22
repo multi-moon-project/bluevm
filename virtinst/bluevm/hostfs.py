@@ -135,10 +135,11 @@ class HostFS:
     The lenient read methods, exists(), isdir(), read_text(), listdir()
     and readlink_basename(), never raise for a read error: each returns
     its documented fallback value instead. The strict read methods,
-    read_bytes(), lstat(), readlink(), listdir_strict() and resolve(),
-    raise that OSError. A host path with a NUL byte or a name that cannot
-    be encoded names no file, also where normalizing would drop that name:
-    exists() and isdir() give False, and the other read methods raise
+    read_bytes(), lstat(), readlink(), getxattr(), listdir_strict() and
+    resolve(), raise that OSError. For may_open() every such error is an
+    answer, "denied" too: False. A host path with a NUL byte or a name that
+    cannot be encoded names no file, also where normalizing would drop that
+    name: exists() and isdir() give False, and the other read methods raise
     ValueError like open().
 
     A host path that leads outside the root raises ValueError. path()
@@ -154,8 +155,9 @@ class HostFS:
     follows at most 40 symlinks, and a loop, a missing name or a name that
     is not a directory is a read error. exists(), isdir(), read_text(),
     read_bytes(), listdir(), listdir_strict() and resolve() follow every
-    symlink on the way; readlink_basename(), readlink() and lstat() look
-    at the last name itself and only follow the directories above it.
+    symlink on the way; readlink_basename(), readlink(), lstat(),
+    getxattr() and may_open() look at the last name itself and only follow
+    the directories above it.
 
     Creating a HostFS resolves the root path once, the way the kernel looks
     it up, so the result does not depend on the Python version. A root the
@@ -177,11 +179,12 @@ class HostFS:
     view.
 
     So, as long as the tree does not change while a method runs, the read
-    methods open, list, stat(), lstat() and readlink() only the resolved
-    root and paths below it. Only creating a HostFS looks outside, to
-    resolve the root path. No path can leave the real root "/", so there
-    paths are used as they are, without resolving symlinks or checking the
-    root; only resolve() walks them, and there "/.." is "/".
+    methods open, list, stat(), lstat(), readlink(), getxattr() and
+    access() only the resolved root and paths below it. Only creating a
+    HostFS looks outside, to resolve the root path. No path can leave the
+    real root "/", so there paths are used as they are, without resolving
+    symlinks or checking the root; only resolve() walks them, and there
+    "/.." is "/".
 
     The directories above the root are checked only through the root. Only
     creating a HostFS resolves them and checks where they lead, the
@@ -209,24 +212,30 @@ class HostFS:
     are the permissions that Fedora gives root only:
 
     - "dir", a 0700 directory: the directory itself can be looked at
-      (lstat(), exists(), isdir()), but listing it and every access below
-      it are denied, ".." included.
-    - "file", a 0600 file in a readable directory: lstat(), exists() and
-      isdir() work, opening and reading it is denied.
-    - "link", like /proc/<pid>/exe of another user's process: lstat()
-      works, reading or following the link is denied (readlink(),
+      (lstat(), getxattr(), exists(), isdir()), but listing it and every
+      access below it are denied, ".." included.
+    - "file", a 0600 file in a readable directory: lstat(), getxattr(),
+      exists() and isdir() work, opening and reading it is denied.
+    - "link", like /proc/<pid>/exe of another user's process: lstat() and
+      getxattr() work, reading or following the link is denied (readlink(),
       readlink_basename(), exists() and every method that follows it).
 
     The walk applies them at each step, also to symlinks that lead into a
     denied directory. A denied strict method raises PermissionError
     (EACCES) like the real host; a denied lenient method raises
     RootOnlyRead, because code must never read a root-only path leniently.
+    may_open() gives False below a "dir" entry and for any entry itself.
     check_access() applies the same set for code that reads host files
     without this HostFS. A deny set needs a fake root.
+
+    ``getxattr`` (tests only) stands in for os.getxattr(), so that files
+    have SELinux labels without SELinux; None looks os.getxattr() up at
+    call time.
     """
 
-    def __init__(self, root="/", deny=None):
+    def __init__(self, root="/", deny=None, getxattr=None):
         self._deny = _parse_deny(deny)
+        self._getxattr = getxattr
         given = os.fspath(root)
         # A NUL byte or a name that cannot be encoded raises like os.stat(),
         # wherever it is: also after a missing name, never looked up here
@@ -481,20 +490,23 @@ class HostFS:
     def _check_use(self, hostpath, use):
         """
         With a deny set, raise _Denied when it takes away what ``use``
-        needs at the end of the walk to ``hostpath``: "stat" or "readlink"
-        look the last name up in its directory, "readlink" also reads that
-        link, "list" lists the directory the path leads to and "read" opens
-        the file it leads to. The steps on the way are checked by the walk
+        needs at the end of the walk to ``hostpath``: "stat", "readlink" or
+        "access" look the last name up in its directory, "readlink" also
+        reads that link and "access" also asks for the rights on that file,
+        "list" lists the directory the path leads to and "read" opens the
+        file it leads to. The steps on the way are checked by the walk
         itself. Without a deny set this does nothing.
         """
         if not self._deny:
             return
-        if use in ("stat", "readlink"):
+        if use in ("stat", "readlink", "access"):
             local = self._follow(hostpath, last=False)
             if local != self._realroot:
                 self._refuse(hostpath, os.path.dirname(local), (DENY_DIR,))
             if use == "readlink":
                 self._refuse(hostpath, local, (DENY_LINK,))
+            elif use == "access":
+                self._refuse(hostpath, local, _DENY_KINDS)
             return
         # The walk refused a "link" entry on the way, the last name included
         kinds = (DENY_DIR, DENY_FILE) if use == "read" else (DENY_DIR,)
@@ -589,6 +601,26 @@ class HostFS:
             return None
         return os.path.basename(target.rstrip("/")) or None
 
+    def may_open(self, hostpath, mode):
+        """
+        True when this user has the rights to open ``hostpath`` for
+        ``mode``: os.R_OK, os.W_OK or both. This is os.access(), so ACLs
+        count and nothing is opened. False when the file is missing or
+        denied, and for a symlink, which is not followed.
+        """
+        if mode not in (os.R_OK, os.W_OK, os.R_OK | os.W_OK):
+            # os.O_RDONLY too: for os.access() it only means "exists"
+            raise ValueError("Unknown mode %r" % (mode,))
+        try:
+            self._check_use(hostpath, "access")
+            local = self._follow(hostpath, last=False)
+            # Asked about a symlink itself, os.access() always says yes
+            if stat.S_ISLNK(os.lstat(local).st_mode):
+                return False
+            return os.access(local, mode, follow_symlinks=False)
+        except OSError:
+            return False
+
     #########################
     # Strict read methods   #
     #########################
@@ -609,6 +641,20 @@ class HostFS:
         """
         self._check_use(hostpath, "stat")
         return os.lstat(self._follow(hostpath, last=False))
+
+    def getxattr(self, hostpath, name):
+        """
+        os.getxattr() of ``hostpath``: the bytes of the extended attribute
+        ``name``. The last name is not followed: a symlink gives its own
+        attributes, not those of its target. Raise OSError when it cannot
+        be read: ENODATA when the file has no such attribute, ENOTSUP when
+        its kind of file or its filesystem cannot have one. An attribute of
+        the "user" class also needs the right to read the file, which a deny
+        set does not model.
+        """
+        self._check_use(hostpath, "stat")
+        getxattr = self._getxattr or os.getxattr
+        return getxattr(self._follow(hostpath, last=False), name, follow_symlinks=False)
 
     def readlink(self, hostpath):
         """

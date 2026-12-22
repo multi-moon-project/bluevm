@@ -51,6 +51,7 @@ from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
 from virtinst.bluevm import hostcli, hostfs, hostrun, hostwrite, txn
 from virtinst.bluevm import qemuhook
 from virtinst.bluevm import hostclient
+from virtinst.bluevm import lgshm
 from virtinst.bluevm.hostfs import HostFS
 
 FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
@@ -1980,6 +1981,7 @@ class HostAccessRecorder:
             (os, "scandir"),
             (os, "readlink"),
             (os, "getxattr"),
+            (os, "access"),
             (os, "chdir"),
             (socket, "socket"),
             (libvirt, "open"),
@@ -4356,3 +4358,13 @@ def b550_env(path, **kwargs):
     kwargs.setdefault("selinux_access", fedora_access)
     kwargs.setdefault("disk_free", FakeDiskFree(B550.DISK_FREE))
     return make_env(path, **kwargs)
+
+
+####################################
+# Slice L1: the shared memory file #
+####################################
+
+HOST_DEFAULTS += [
+    ("lgshm local_ids", lambda _tmp_path: lambda: lgshm.local_ids((None, None))),
+    ("lgshm owner_name", lambda _tmp_path: lambda: lgshm.owner_name(0)),
+]
