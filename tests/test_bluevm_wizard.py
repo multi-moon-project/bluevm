@@ -332,13 +332,18 @@ def _define_plain(conn, name):
     )
 
 
-def _only_vm(monkeypatch, conn, devices="", boot=""):
-    """Let libvirt list one VM, the running "busy-vm", with this XML"""
+def _listed_vm(conn, name, devices="", boot="", metadata=""):
+    """The VM ``name`` with this XML, as libvirt would list it"""
     xml = (
-        "<domain type='test'><name>busy-vm</name><os><type>hvm</type>%s</os>"
-        "<devices>%s</devices></domain>" % (boot, devices)
+        "<domain type='test'><name>%s</name>%s<os><type>hvm</type>%s</os>"
+        "<devices>%s</devices></domain>" % (name, metadata, boot, devices)
     )
-    guest = Guest(conn, parsexml=xml)
+    return Guest(conn, parsexml=xml)
+
+
+def _only_vm(monkeypatch, conn, devices="", boot="", metadata=""):
+    """Let libvirt list one VM, the running "busy-vm", with this XML"""
+    guest = _listed_vm(conn, "busy-vm", devices, boot, metadata)
     monkeypatch.setattr(conn, "fetch_all_domains", lambda: [guest])
 
 
@@ -1366,7 +1371,6 @@ def test_bluevm_wizard_disk_users_links(tmp_path, monkeypatch):
     disk = DeviceDisk(conn)
     disk.set_source_path(str(link))
     guest.devices.add_child(disk)
-    monkeypatch.setattr(conn, "fetch_all_domains", lambda: [guest])
     # A VM that has the image twice is one user
     second = DeviceDisk(conn)
     second.set_source_path(str(hardlink))
@@ -1375,6 +1379,9 @@ def test_bluevm_wizard_disk_users_links(tmp_path, monkeypatch):
     drive = DeviceDisk(conn)
     drive.device = "cdrom"
     guest.devices.add_child(drive)
+    # As libvirt would list it: get_xml() of a disk that was only added can be empty
+    guest = Guest(conn, parsexml=guest.get_xml())
+    monkeypatch.setattr(conn, "fetch_all_domains", lambda: [guest])
     for path in (image, link, hardlink):
         assert disk_users(conn, str(path)) == DiskUsers(["busy-vm"], ["busy-vm"], False)
     other = tmp_path / "other.qcow2"
@@ -1391,6 +1398,29 @@ def test_bluevm_wizard_disk_users_links(tmp_path, monkeypatch):
     for chosen, named in ((image, link), (link, image)):
         _overlay_on(monkeypatch, conn, named)
         assert disk_users(conn, str(chosen)) == DiskUsers([], [], True)
+
+
+def test_bluevm_wizard_disk_users_several_links(tmp_path, monkeypatch):
+    """SAF-08: two VMs name the image, each through a link of its own"""
+    session = _Session()
+    image = tmp_path / "image.qcow2"
+    image.write_bytes(b"data")
+    guests = []
+    for number, name in enumerate(("plain-vm", "busy-vm")):
+        link = tmp_path / ("link%d" % number)
+        link.symlink_to(image)
+        guests.append(_listed_vm(session.conn, name, _disk_xml(link)))
+    monkeypatch.setattr(session.conn, "fetch_all_domains", lambda: guests)
+    users = disk_users(session.conn, str(image))
+    assert users == DiskUsers(["plain-vm", "busy-vm"], ["busy-vm"], False)
+
+    # The tick covers plain-vm, but never the running VM
+    preview = session.preview(session.existing(str(image), disk_shared_ack=True))
+    assert not preview.can_create
+    assert _errors(preview.problems) == [
+        "The VM 'busy-vm' is running and uses %s. Writing Windows onto that disk would corrupt "
+        "it. Shut the VM down or choose another disk." % image
+    ]
 
 
 def _disk_xml(path, inside="", after=""):
@@ -1440,6 +1470,10 @@ def test_bluevm_wizard_disk_users_boot_files(tmp_path, monkeypatch, tag):
 
 
 _BACKING = "<backingStore type='file'><format type='qcow2'/><source file='%s'/>%s</backingStore>"
+_BACKING_VOLUME = (
+    "<backingStore type='volume'><format type='qcow2'/><source pool='%s' volume='%s'/>"
+    "</backingStore>"
+)
 _TOP = "/outside/top.qcow2"
 
 
@@ -1452,6 +1486,11 @@ _TOP = "/outside/top.qcow2"
         # The data file of a qcow2 image, and the target of a running copy
         _disk_xml(_TOP, "<dataStore type='file'><source file='%s'/></dataStore>" % EXISTING_DISK),
         _disk_xml(_TOP, after="<mirror type='file'><source file='%s'/></mirror>" % EXISTING_DISK),
+        # libvirt keeps the pool and the volume when the XML names them
+        _disk_xml(_TOP, after=_BACKING_VOLUME % ("default", "existing.qcow2")),
+        _disk_xml(
+            _TOP, after=_BACKING % ("/outside/a", _BACKING_VOLUME % ("default", "existing.qcow2"))
+        ),
     ],
 )
 def test_bluevm_wizard_disk_users_running_chain(monkeypatch, disk):
@@ -1471,23 +1510,65 @@ def test_bluevm_wizard_disk_users_running_chain(monkeypatch, disk):
     ]
 
 
+def test_bluevm_wizard_disk_users_backing_volume(monkeypatch):
+    """Only the pool and the volume together name a file behind a disk"""
+    conn = wizard_conn()
+    for pool, volume in (("default", "old.qcow2"), ("offline", "existing.qcow2"), ("gone", "x")):
+        _only_vm(monkeypatch, conn, _disk_xml(_TOP, after=_BACKING_VOLUME % (pool, volume)))
+        assert disk_users(conn, EXISTING_DISK) == DiskUsers([], [], False)
+    # The pool need not be active
+    _only_vm(monkeypatch, conn, _disk_xml(_TOP, after=_BACKING_VOLUME % ("offline", "old.qcow2")))
+    assert not conn.storagePoolLookupByName("offline").isActive()
+    assert disk_users(conn, "/bluevm-offline/old.qcow2") == DiskUsers([], [], True)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_wizard_disk_users_foreign_metadata(monkeypatch, variant):
+    """
+    The etree backend writes xmlns="unraid" as invalid XML. A VM with that
+    metadata of another program must not stop the media page or Create, and
+    the search still sees its disks
+    """
+    session = _Session(variant=variant)
+    template = "<metadata><vmtemplate xmlns='unraid' name='Windows 11' icon='w.png'/></metadata>"
+    disk = _disk_xml(USED_DISK, after=_BACKING % (SHARED_DISK, ""))
+    _only_vm(monkeypatch, session.conn, disk, metadata=template)
+    [guest] = session.conn.fetch_all_domains()
+    assert "unraid" in guest.get_xml()
+    assert disk_users(session.conn, USED_DISK) == DiskUsers(["busy-vm"], ["busy-vm"], False)
+    assert disk_users(session.conn, SHARED_DISK) == DiskUsers([], [], True)
+    for choices in (session.existing(), session.choices()):
+        assert not _errors(session.check(PAGE_MEDIA, choices))
+    assert _create(session, session.preview(session.choices())).volume.name == NEW_VOLUME
+
+
+_OFFLINE_NAMES = [
+    "/bluevm-offline/old.qcow2",
+    "/bluevm-offline//old.qcow2",
+    "//bluevm-offline/old.qcow2",
+]
+
+
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
 @pytest.mark.parametrize(
-    ("pool", "folder"), [("default", IMAGES), ("offline", "/bluevm-offline/"), ("gone", None)]
+    ("pool", "found"),
+    [("default", [IMAGES + "old.qcow2"]), ("offline", _OFFLINE_NAMES), ("gone", [])],
 )
-def test_bluevm_wizard_disk_users_volume_disk(monkeypatch, pool, folder):
+def test_bluevm_wizard_disk_users_volume_disk(monkeypatch, variant, pool, found):
     """
     A VM can name its disk by pool and volume. That disk has no path while
     the volume is missing or the pool is stopped
     """
-    conn = wizard_conn()
+    conn = wizard_conn(variant)
     disk = (
         "<disk type='volume' device='disk'><source pool='%s' volume='old.qcow2'/>"
         "<target dev='vda'/></disk>" % pool
     )
     _only_vm(monkeypatch, conn, disk)
     assert conn.fetch_all_domains()[0].devices.disk[0].get_source_path() is None
-    for path in (IMAGES + "old.qcow2", "/bluevm-offline/old.qcow2", IMAGES + "other.qcow2"):
-        users = ["busy-vm"] if folder and path == folder + "old.qcow2" else []
+    for path in [IMAGES + "old.qcow2", IMAGES + "other.qcow2"] + _OFFLINE_NAMES:
+        users = ["busy-vm"] if path in found else []
         assert disk_users(conn, path) == DiskUsers(users, users, False)
 
 
@@ -1624,6 +1705,29 @@ def test_bluevm_wizard_page_media_pool_changed_since():
         "The storage pool 'small' is not the one you chose: its UUID changed. Choose the pool "
         "again."
     ]
+
+
+def test_bluevm_wizard_page_media_pool_moved(monkeypatch):
+    """W2R-4: the pool got another folder since the facts, so the new disk has another path"""
+    session = _Session()
+    pool = session.pool("isos")
+    xml = pool.XMLDesc(0)
+    pool.destroy()
+    pool.undefine()
+    moved = session.conn.storagePoolDefineXML(xml.replace("/bluevm-isos", "/bluevm-moved"), 0)
+    moved.create(0)
+    assert moved.UUIDString() == session.facts.pool("isos").uuid
+    assert session.facts.pool("isos").target_path == "/bluevm-isos"
+    choices = session.choices(pool_name="isos")
+    # The users of the new path count, not those of the old one
+    _only_vm(monkeypatch, session.conn, _disk_xml("/bluevm-moved/" + NEW_VOLUME))
+    [message] = _errors(session.check(PAGE_MEDIA, choices))
+    assert message.startswith("The VM 'busy-vm' already uses /bluevm-moved/" + NEW_VOLUME)
+    _only_vm(monkeypatch, session.conn, _disk_xml("/bluevm-isos/" + NEW_VOLUME))
+    assert not _errors(session.check(PAGE_MEDIA, choices))
+    preview = session.preview(choices)
+    assert preview.new_volume.path == "/bluevm-moved/" + NEW_VOLUME
+    assert _create(session, preview).volume.path == preview.new_volume.path
 
 
 def test_bluevm_wizard_page_media_volume_name():

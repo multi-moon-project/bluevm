@@ -14,6 +14,7 @@ import dataclasses
 import logging
 import os
 import re
+import stat
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -32,6 +33,7 @@ from tests.bluevm_testutil import (
     OTHER_ISO,
     SHARED_DISK,
     STATIC_UUIDS,
+    VARIANT_MAIN,
     VARIANT_NONQEMU,
     VARIANT_REMOTE,
     VARIANT_SESSION,
@@ -51,7 +53,7 @@ from tests.bluevm_testutil import (
 )
 from tests.bluevm_testutil import xml_backend_fixture  # noqa: F401  # pylint: disable=unused-import
 
-from virtinst import DeviceDisk, Guest
+from virtinst import DeviceDisk, Guest, StoragePool, StorageVolume
 from virtinst.bluevm import hostcheck, provisioning
 from virtinst.bluevm.detect import PCIAddress
 from virtinst.bluevm.hostcheck import (
@@ -188,6 +190,8 @@ COPY_UUID_2 = "b1e0a000-0000-4000-8000-0000000000a2"
 COPY_UUID_3 = "b1e0a000-0000-4000-8000-0000000000a3"
 BASE_DISK = IMAGES + "base.qcow2"
 NVRAM_PATH = "/bluevm-nvram/win11-nvidia_VARS.fd"
+# A VM whose name contains the one of _define_vm()
+OTHER_VM = "win11-nvidia-2"
 GPU = "0000:01:00.0"
 GPU_AUDIO = "0000:01:00.1"
 IGPU = "0000:0a:00.0"
@@ -604,6 +608,50 @@ class _NameTakenOnUndefine(RecordingDomain):
             return result
 
         return undefine_then_define
+
+
+class _FailsAfterUndefine(RecordingDomain):
+    """
+    Lists the libvirt calls after the undefine in ``calls_after``, and lets
+    the call ``number`` of them raise an error. ``patch`` undoes it.
+    """
+
+    _CLASSES = (
+        libvirt.virConnect,
+        libvirt.virDomain,
+        libvirt.virStoragePool,
+        libvirt.virStorageVol,
+    )
+
+    def __init__(self, dom, patch, number):
+        RecordingDomain.__init__(self, dom)
+        self.patch = patch
+        self.number = number
+        self.calls_after = []
+
+    def __getattr__(self, name):
+        call = RecordingDomain.__getattr__(self, name)
+        if name != "undefineFlags":
+            return call
+
+        def undefine_then_count(*args):
+            result = call(*args)
+            for cls in self._CLASSES:
+                for method, original in list(vars(cls).items()):
+                    if callable(original) and not method.startswith("_"):
+                        self.patch.setattr(cls, method, self._counted(method, original))
+            return result
+
+        return undefine_then_count
+
+    def _counted(self, method, original):
+        def counted(*args, **kwargs):
+            self.calls_after.append(method)
+            if len(self.calls_after) == self.number:
+                raise libvirt_error()
+            return original(*args, **kwargs)
+
+        return counted
 
 
 ##########
@@ -1755,6 +1803,56 @@ def test_bluevm_provisioning_gate_media(tmp_path):
     assert _item(gate.items, "start-media:sda").status == STATUS_OK
 
 
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_provisioning_media_names(tmp_path, variant):
+    """
+    A drive holds the recorded ISO under any of its names: when Create makes
+    the record, at the start gate and in the finalization
+    """
+    image = tmp_path / "images" / "win.iso"
+    image.parent.mkdir()
+    image.write_bytes(b"data")
+    link = tmp_path / "link.iso"
+    link.symlink_to(image)
+    other = tmp_path / "other.iso"
+    other.write_bytes(b"data")
+    conn = wizard_conn(variant)
+    xml = _install_xml(conn)
+    dom = conn.defineXML(xml)
+
+    def holding(path):
+        """The install build with ``path`` in the Windows drive sda"""
+        return parse_guest(conn, _replace_once(xml, 'file="%s"' % WINDOWS_ISO, 'file="%s"' % path))
+
+    def check(first, second, same):
+        targets = ["sda", "sdb"] if same else ["sdb"]
+        # The user chose ``first``, and the drive holds ``second``
+        guest = holding(second)
+        record = new_record(guest, reference_options(install_iso=str(first)), now=NOW)
+        assert [medium.target for medium in record.media] == targets
+        # The record names ``first``, and the drive holds ``second`` now
+        record = new_record(holding(first), now=NOW)
+        assert [medium.target for medium in record.media] == ["sda", "sdb"]
+        items = evaluate_start_gate(conn, dom, guest, record, []).items
+        found = [item.check_id for item in items if item.check_id.startswith("start-media:")]
+        assert found == ["start-media:" + target for target in targets]
+        plan = plan_finalization(guest, record)
+        removals = [change for change in plan.changes if change.kind == CHANGE_REMOVE_CDROM]
+        assert [change.device.target for change in removals] == targets
+        kept = [text for text in plan.notices if "not the ISO blueVM attached" in text]
+        assert len(kept) == (0 if same else 1)
+
+    for name in (WINDOWS_ISO, "/" + WINDOWS_ISO, IMAGES + "/Win11_24H2_x64.iso"):
+        check(WINDOWS_ISO, name, True)
+        check(name, WINDOWS_ISO, True)
+    check(WINDOWS_ISO, OTHER_ISO, False)
+    check(image, other, False)
+    # The links of this computer say nothing about a remote host
+    check(image, link, variant == VARIANT_MAIN)
+    check(link, image, variant == VARIANT_MAIN)
+
+
 def _pci_case(case_id, functions, check_id, status):
     return pytest.param(functions, check_id, status, id=case_id)
 
@@ -2095,6 +2193,44 @@ def test_bluevm_provisioning_gate_disks(monkeypatch, tmp_path):
         "start-disk:vdb",
         "start-disk:vdc",
     ]
+
+
+def _start_disk_errors(conn, devices):
+    """The targets of the disks that keep the VM from starting"""
+    items = readiness_items(conn, _mini_guest(conn, devices), [])
+    items = [item for item in items if item.check_id.startswith("start-disk:")]
+    assert all(item.status == STATUS_ERROR for item in items)
+    return [item.check_id.partition(":")[2] for item in items]
+
+
+@pytest.mark.usefixtures("xml_backend")
+def test_bluevm_provisioning_gate_disk_spellings(tmp_path, monkeypatch):
+    """SAF-01: a device is one under any name, and another path is not"""
+    link = tmp_path / "disk.img"
+    link.symlink_to("/dev/bluevm-no-such-disk")
+    folder = tmp_path / "devices"
+    folder.symlink_to("/dev")
+    image = tmp_path / "image.qcow2"
+    image.write_bytes(b"data")
+    for conn in (wizard_conn(), wizard_conn(VARIANT_REMOTE)):
+        for path in ("/dev", "//dev/sdz9", "/dev//sdz9", "/dev/./sdz9", "/x/../dev/sdz9"):
+            assert _start_disk_errors(conn, _disk_xml(path)) == ["vda"], path
+        for path in ("/devel/x.img", "/images/dev/sdz9", "/dev/../images/x.img", image):
+            assert _start_disk_errors(conn, _disk_xml(path)) == [], path
+        # The links of this computer say nothing about a remote host
+        expected = [] if conn.is_remote() else ["vda"]
+        for path in (link, folder / "bluevm-no-such-disk"):
+            assert _start_disk_errors(conn, _disk_xml(path)) == expected, path
+        # A disk without a path is no device yet
+        empty = "<disk type='file' device='disk'><target dev='vda' bus='virtio'/></disk>"
+        assert _start_disk_errors(conn, empty) == []
+
+    # A device node outside /dev; making a real one needs root
+    for kind in ("S_ISBLK", "S_ISCHR"):
+        with monkeypatch.context() as patch:
+            patch.setattr(stat, kind, stat.S_ISREG)
+            assert _start_disk_errors(wizard_conn(), _disk_xml(image)) == ["vda"]
+            assert _start_disk_errors(wizard_conn(VARIANT_REMOTE), _disk_xml(image)) == []
 
 
 @pytest.mark.parametrize(
@@ -2546,7 +2682,9 @@ def test_bluevm_provisioning_discard_user_storage():
     assert _volume_exists(conn, VIRTIO_WIN_ISO)
 
 
-@pytest.mark.parametrize("case", ["in-use", "key-mismatch", "disk-elsewhere", "not-found"])
+@pytest.mark.parametrize(
+    "case", ["in-use", "key-mismatch", "path-mismatch", "disk-elsewhere", "not-found"]
+)
 def test_bluevm_provisioning_discard_keeps_volume(case):
     """T-15: the created volume is deleted only when every condition holds"""
     conn = wizard_conn()
@@ -2557,6 +2695,13 @@ def test_bluevm_provisioning_discard_keeps_volume(case):
     elif case == "key-mismatch":
         path = EXISTING_DISK
         created = dataclasses.replace(_created(conn, EXISTING_DISK), key="/bluevm-images/old")
+        vm = _define_vm(conn, created_volume=created)
+        reason = "it is not the volume blueVM created."
+    elif case == "path-mismatch":
+        # The pool, name and key are those of clone-vm's disk, so a search
+        # for the users of the path finds none
+        path = EXISTING_DISK
+        created = dataclasses.replace(_created(conn, SHARED_DISK), path=EXISTING_DISK)
         vm = _define_vm(conn, created_volume=created)
         reason = "it is not the volume blueVM created."
     elif case == "disk-elsewhere":
@@ -2573,6 +2718,7 @@ def test_bluevm_provisioning_discard_keeps_volume(case):
     assert not result.volume_deleted
     assert result.notices == ["blueVM kept the volume %s: %s" % (path, reason)]
     assert _volume_exists(conn, path)
+    assert _volume_exists(conn, SHARED_DISK)
     assert _gone(conn, vm.uuid)
 
 
@@ -2591,6 +2737,419 @@ def test_bluevm_provisioning_discard_delete_fails(monkeypatch):
         "blueVM could not delete the volume %s: synthetic delete failure" % EXISTING_DISK
     ]
     assert _gone(conn, vm.uuid)
+
+
+def _disk_xml(path, after="", target="vda"):
+    return (
+        "<disk type='file' device='disk'><source file='%s'/>%s<target dev='%s' bus='virtio'/>"
+        "</disk>" % (path, after, target)
+    )
+
+
+def _volume_disk_xml(pool, volume, target="vda"):
+    return (
+        "<disk type='volume' device='disk'><source pool='%s' volume='%s'/>"
+        "<target dev='%s' bus='virtio'/></disk>" % (pool, volume, target)
+    )
+
+
+def _backing_xml(path):
+    return "<backingStore type='file'><format type='qcow2'/><source file='%s'/></backingStore>" % (
+        path
+    )
+
+
+_BACKING_VOLUME = (
+    "<backingStore type='volume'><format type='qcow2'/>"
+    "<source pool='default' volume='existing.qcow2'/></backingStore>"
+)
+_OUTSIDE = "/outside/top.qcow2"
+# Metadata that virtinst's etree backend writes as invalid XML
+_UNRAID = "<metadata><vmtemplate xmlns='unraid' name='Windows 11' icon='w.png'/></metadata>"
+
+
+def _other_vm_xml(devices, name=OTHER_VM, metadata=""):
+    return (
+        "<domain type='test'><name>%s</name><uuid>%s</uuid>%s<memory>1048576</memory>"
+        "<os><type>hvm</type></os><devices>%s</devices></domain>"
+        % (name, OTHER_UUID, metadata, devices)
+    )
+
+
+def _define_other_vm(conn, devices, name=OTHER_VM, metadata="", running=False):
+    dom = conn.defineXML(_other_vm_xml(devices, name, metadata))
+    if running:
+        dom.create()
+    return dom
+
+
+def _list_also(conn, *guests):
+    """
+    Let the own list of ``conn`` have ``guests`` too, as virt-manager's list
+    of VMs can for a moment. The suite caches the lists of the fixture, so
+    what a test defines is otherwise only in the lists that libvirt has now.
+    """
+    listed = conn.fetch_all_domains() + list(guests)
+    conn.cb_fetch_all_domains = lambda: listed
+
+
+def _assert_kept(conn, vm, reason):
+    """Start Over deletes ``vm``, and keeps its created volume for this reason"""
+    path = vm.record.created_volume.path
+    result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
+    assert result.undefined
+    assert _gone(conn, vm.uuid)
+    assert not result.volume_deleted
+    assert result.notices == ["blueVM kept the volume %s: %s" % (path, reason)]
+    assert _volume_exists(conn, path)
+
+
+def _assert_deleted(conn, vm):
+    """Start Over deletes ``vm`` and its created volume, and no other volume"""
+    path = vm.record.created_volume.path
+    before = state_snapshot(conn)
+    result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
+    assert result.undefined
+    assert result.volume_deleted
+    assert result.notices == ["blueVM deleted the volume %s." % path]
+    del before["domains"][vm.uuid]
+    before["pools"][vm.record.created_volume.pool][3].remove(vm.record.created_volume.name)
+    assert state_snapshot(conn) == before
+
+
+both_connections = pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+other_vm_states = pytest.mark.parametrize("running", [False, True], ids=["shut-off", "running"])
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_connections
+@other_vm_states
+@pytest.mark.parametrize(
+    "disk",
+    [
+        pytest.param(_disk_xml(EXISTING_DISK), id="same-text"),
+        pytest.param(_disk_xml("/" + EXISTING_DISK), id="slash-first"),
+        pytest.param(_disk_xml(IMAGES + "/existing.qcow2"), id="slash-inside"),
+        pytest.param(_disk_xml("/x/.." + IMAGES + "./existing.qcow2"), id="dots"),
+        pytest.param(_volume_disk_xml("default", "existing.qcow2"), id="volume"),
+        # The pool is stopped, so libvirt has no path for the disk
+        pytest.param(_volume_disk_xml("stopped", "existing.qcow2"), id="volume-no-path"),
+    ],
+)
+def test_bluevm_provisioning_discard_other_user(variant, running, disk):
+    """W2R-1: a VM that names the created volume in any way keeps it"""
+    conn = wizard_conn(variant)
+    pool = (
+        "<pool type='dir'><name>stopped</name><target><path>//bluevm-images</path></target></pool>"
+    )
+    conn.storagePoolDefineXML(pool, 0)
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    _define_other_vm(conn, disk, metadata=_UNRAID, running=running)
+    _assert_kept(conn, vm, "the VMs '%s' use it." % OTHER_VM)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("name", [OTHER_VM, "win11", "my-win11-nvidia", "Win11-NVIDIA"])
+def test_bluevm_provisioning_discard_still_listed(name):
+    """
+    SAF-06: virt-manager can list the deleted VM for a moment. Its own name
+    does not keep the volume, but every other name does
+    """
+    conn = wizard_conn()
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    _list_also(conn, vm.guest())
+    _assert_deleted(conn, vm)
+
+    conn = wizard_conn()
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    _define_other_vm(conn, _disk_xml("/" + EXISTING_DISK), name=name)
+    _list_also(conn, vm.guest())
+    _assert_kept(conn, vm, "the VMs '%s' use it." % name)
+
+
+def _overlay_xml(backing):
+    return (
+        "<volume><name>top.qcow2</name><capacity>1024</capacity>"
+        "<target><path>/bluevm-images/top.qcow2</path><format type='qcow2'/></target>"
+        "<backingStore><path>%s</path><format type='qcow2'/></backingStore></volume>" % backing
+    )
+
+
+@pytest.mark.usefixtures("xml_backend")
+@pytest.mark.parametrize("listed", ["vm", "pool", "overlay"])
+def test_bluevm_provisioning_discard_own_lists(listed):
+    """What only the connection's own lists have keeps the volume too"""
+    conn = wizard_conn()
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    reason = "the VMs '%s' use it." % OTHER_VM
+    disk = _volume_disk_xml("other", "existing.qcow2") if listed == "pool" else None
+    guest = Guest(conn, parsexml=_other_vm_xml(disk or _disk_xml(EXISTING_DISK)))
+    if listed == "overlay":
+        reason = "it is the backing file of another disk image."
+        vols = [StorageVolume(conn, parsexml=_overlay_xml(EXISTING_DISK))]
+        conn.cb_fetch_all_vols = lambda: vols
+    else:
+        _list_also(conn, guest)
+    if listed == "pool":
+        pool = "<pool type='dir'><name>other</name><target><path>%s</path></target></pool>" % IMAGES
+        pools = [StoragePool(conn, parsexml=pool)]
+        conn.cb_fetch_all_pools = lambda: pools
+    _assert_kept(conn, vm, reason)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_connections
+@pytest.mark.parametrize(
+    "backing", [EXISTING_DISK, "/" + EXISTING_DISK, IMAGES + "/existing.qcow2"]
+)
+def test_bluevm_provisioning_discard_overlay_in_pool(variant, backing):
+    """An image in a pool is built on the volume, whether a VM uses that image or not"""
+    for user in (False, True):
+        conn = wizard_conn(variant)
+        vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+        conn.storagePoolLookupByName("default").createXML(_overlay_xml(backing), 0)
+        if user:
+            _define_other_vm(conn, _disk_xml(IMAGES + "top.qcow2"))
+        reason = "it is the backing file of another disk image."
+        _assert_kept(conn, vm, "the VMs '%s' use it." % OTHER_VM if user else reason)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_connections
+@pytest.mark.parametrize(
+    "backing",
+    [
+        pytest.param(_backing_xml(EXISTING_DISK), id="file"),
+        pytest.param(_backing_xml("/" + EXISTING_DISK), id="slash-first"),
+        pytest.param(_BACKING_VOLUME, id="volume"),
+    ],
+)
+def test_bluevm_provisioning_discard_overlay_of_vm(variant, backing):
+    """
+    An overlay outside the pools is not listed. libvirt adds its backing
+    files to the XML of a running VM, and keeps those that the XML names
+    """
+    reason = "it is the backing file of another disk image."
+    conn = wizard_conn(variant)
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    other = _define_other_vm(conn, _disk_xml(_OUTSIDE, backing), running=True)
+    conn.defineXML(_other_vm_xml(_disk_xml(_OUTSIDE)))
+    assert "existing.qcow2" in other.XMLDesc(0)
+    assert "existing.qcow2" not in other.XMLDesc(_INACTIVE)
+    _assert_kept(conn, vm, reason)
+
+    conn = wizard_conn(variant)
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    _define_other_vm(conn, _disk_xml(_OUTSIDE, backing))
+    _assert_kept(conn, vm, reason)
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_connections
+@pytest.mark.parametrize(
+    ("disk", "reason"),
+    [
+        pytest.param(_disk_xml("/" + EXISTING_DISK), "the VMs '%s' use it." % OTHER_VM, id="disk"),
+        pytest.param(
+            _volume_disk_xml("default", "existing.qcow2"),
+            "the VMs '%s' use it." % OTHER_VM,
+            id="volume",
+        ),
+        pytest.param(
+            _disk_xml(_OUTSIDE, _backing_xml(EXISTING_DISK)),
+            "it is the backing file of another disk image.",
+            id="backing",
+        ),
+    ],
+)
+def test_bluevm_provisioning_discard_next_start(variant, disk, reason):
+    """A running VM can have the volume only in its definition for the next start"""
+    conn = wizard_conn(variant)
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    other = _define_other_vm(conn, _disk_xml(_OUTSIDE), running=True)
+    conn.defineXML(_other_vm_xml(disk))
+    assert "existing.qcow2" not in other.XMLDesc(0)
+    assert "existing.qcow2" in other.XMLDesc(_INACTIVE)
+    _assert_kept(conn, vm, reason)
+
+
+def _linked_images(tmp_path):
+    """The folder "images" with win11.qcow2, a link to the folder, and one to the file"""
+    images = tmp_path / "images"
+    images.mkdir()
+    (images / "win11.qcow2").write_bytes(b"data")
+    (tmp_path / "linked").symlink_to(images)
+    (tmp_path / "alias.qcow2").symlink_to(images / "win11.qcow2")
+
+
+def _define_vm_in(conn, folder, **kwargs):
+    """A blueVM VM with a created volume win11.qcow2 in a new pool on ``folder``"""
+    pool = "<pool type='dir'><name>vms</name><target><path>%s</path></target></pool>" % folder
+    pool = conn.storagePoolDefineXML(pool, 0)
+    pool.create(0)
+    volume = "<volume><name>win11.qcow2</name><capacity>1024</capacity></volume>"
+    path = pool.createXML(volume, 0).path()
+    return _define_vm(conn, disk_path=path, created_volume=_created(conn, path), **kwargs)
+
+
+# (folder of the pool, what the other name of the volume is): the link is
+# on either side
+_LINKS = [("images", "linked/win11.qcow2"), ("linked", "images/win11.qcow2")] + [
+    (folder, "alias.qcow2") for folder in ("images", "linked")
+]
+
+
+@pytest.mark.usefixtures("xml_backend")
+@other_vm_states
+@pytest.mark.parametrize(("folder", "named"), _LINKS)
+def test_bluevm_provisioning_discard_links(tmp_path, running, folder, named):
+    """W2R-1: a VM can have the volume through a link to its folder or to the file"""
+    _linked_images(tmp_path)
+    for disk in (_disk_xml(tmp_path / named), None):
+        conn = wizard_conn()
+        vm = _define_vm_in(conn, tmp_path / folder)
+        if disk:
+            reason = "the VMs '%s' use it." % OTHER_VM
+        else:
+            # The backing file of the other VM's image
+            disk = _disk_xml(_OUTSIDE, _backing_xml(tmp_path / named))
+            reason = "it is the backing file of another disk image."
+        _define_other_vm(conn, disk, running=running)
+        _assert_kept(conn, vm, reason)
+
+
+def test_bluevm_provisioning_discard_links_remote(tmp_path, monkeypatch):
+    """The links of this computer say nothing about a remote host, and are not read"""
+    _linked_images(tmp_path)
+    conn = wizard_conn(VARIANT_REMOTE)
+    vm = _define_vm_in(conn, tmp_path / "images")
+    _define_other_vm(conn, _disk_xml(tmp_path / "linked" / "win11.qcow2"))
+
+    def fail(*args, **_kwargs):
+        pytest.fail("a path of the remote host was looked up here: %r" % (args,))
+
+    with monkeypatch.context() as patch:
+        for module, name in ((os, "stat"), (os, "lstat"), (os.path, "samefile")):
+            patch.setattr(module, name, fail)
+        patch.setattr(os.path, "realpath", fail)
+        _assert_deleted(conn, vm)
+
+
+@pytest.mark.usefixtures("xml_backend")
+def test_bluevm_provisioning_discard_own_disk_names(tmp_path):
+    """The deleted VM, too, can name its created volume in another way"""
+    for variant in (VARIANT_MAIN, VARIANT_REMOTE):
+        for name in ("/" + EXISTING_DISK, IMAGES + "/existing.qcow2"):
+            conn = wizard_conn(variant)
+            vm = _define_vm(
+                conn,
+                created_volume=_created(conn, EXISTING_DISK),
+                edit=lambda xml, name=name: _replace_once(xml, EXISTING_DISK, name),
+            )
+            assert vm.guest().devices.disk[0].get_source_path() == name
+            _list_also(conn, vm.guest())
+            _assert_deleted(conn, vm)
+
+    _linked_images(tmp_path)
+    real = str(tmp_path / "images")
+    linked = str(tmp_path / "linked")
+    for variant in (VARIANT_MAIN, VARIANT_REMOTE):
+        conn = wizard_conn(variant)
+        vm = _define_vm_in(conn, real, edit=lambda xml: _replace_once(xml, real, linked))
+        assert vm.guest().devices.disk[0].get_source_path() == linked + "/win11.qcow2"
+        if variant == VARIANT_MAIN:
+            _assert_deleted(conn, vm)
+        else:
+            _assert_kept(conn, vm, "the VM's disk was another file.")
+
+
+@pytest.mark.usefixtures("xml_backend")
+@both_connections
+def test_bluevm_provisioning_discard_unrelated_vm(variant):
+    """The plain case: names that only look alike do not keep the volume"""
+    conn = wizard_conn(variant)
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    disks = [
+        _disk_xml(EXISTING_DISK + ".bak", _backing_xml(SHARED_DISK), target="vda"),
+        _disk_xml("/other" + EXISTING_DISK, target="vdb"),
+        _volume_disk_xml("default", "existing", target="vdc"),
+        # The same volume name in another pool, and in one that is gone
+        _volume_disk_xml("offline", "existing.qcow2", target="vdd"),
+        _volume_disk_xml("gone", "existing.qcow2", target="vde"),
+        "<disk type='file' device='cdrom'><target dev='sda' bus='sata'/><readonly/></disk>",
+    ]
+    _define_other_vm(conn, "".join(disks), metadata=_UNRAID, running=True)
+    _assert_deleted(conn, vm)
+
+
+_NO_ANSWER = "it could not check whether another VM uses it: %s"
+
+
+@pytest.mark.parametrize("call", ["fetch_all_pools", "fetch_all_vols", "fetch_all_domains"])
+def test_bluevm_provisioning_discard_search_fails(monkeypatch, call):
+    """Without an answer another VM may use the volume, so it is kept"""
+    for error in (libvirt_error(), ValueError("synthetic parse failure")):
+        conn = wizard_conn()
+        vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+
+        def fail(error=error):
+            raise error
+
+        monkeypatch.setattr(conn, call, fail)
+        _assert_kept(conn, vm, _NO_ANSWER % error)
+
+
+@pytest.mark.parametrize("call", ["lookupByName", "isActive"])
+def test_bluevm_provisioning_discard_user_state_unknown(monkeypatch, call):
+    """An error about a VM that was found does not make it vanish"""
+    conn = wizard_conn()
+    vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+    _define_other_vm(conn, _disk_xml(EXISTING_DISK))
+    lookup = conn.lookupByName
+
+    class Broken:
+        def isActive(self):
+            raise libvirt_error()
+
+    def broken_lookup(name):
+        if name != OTHER_VM:
+            return lookup(name)
+        if call == "isActive":
+            return Broken()
+        raise libvirt_error()
+
+    monkeypatch.setattr(conn, "lookupByName", broken_lookup)
+    _assert_kept(conn, vm, _NO_ANSWER % "synthetic test failure")
+
+
+def test_bluevm_provisioning_discard_every_call_fails(monkeypatch):
+    """
+    Whichever libvirt call fails after the undefine, the volume is not
+    deleted. Upstream only logs an error in the calls that list the VMs, the
+    pools and the volumes, so the search makes them itself.
+    """
+
+    def discard(number):
+        conn = wizard_conn()
+        vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
+        with monkeypatch.context() as patch:
+            dom = _FailsAfterUndefine(vm.dom, patch, number)
+            result = discard_vm(conn, dom, vm.record, delete_volume=True)
+        assert result.undefined
+        assert len(result.notices) == 1
+        assert _volume_exists(conn, EXISTING_DISK) != result.volume_deleted
+        return result.volume_deleted, dom.calls_after
+
+    # Without a failure the volume goes, and these are the calls
+    deleted, calls = discard(None)
+    assert deleted
+    assert calls[-1] == "delete"
+    assert {"lookupByUUIDString", "lookupByName", "XMLDesc", "key", "path"} <= set(calls)
+    assert {"listAllDomains", "listAllStoragePools", "listAllVolumes"} <= set(calls)
+    for number in range(1, len(calls) + 1):
+        deleted, seen = discard(number)
+        assert len(seen) >= number
+        assert not deleted, (number, seen[number - 1])
 
 
 # The refusal of discard_vm() when the record passed in does not allow

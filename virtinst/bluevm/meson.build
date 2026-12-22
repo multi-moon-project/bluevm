@@ -3,6 +3,7 @@ virtinst_bluevm_sources = files(
   'artifacts.py',
   'cpulist.py',
   'detect.py',
+  'diskusers.py',
   'hostcheck.py',
   'hostcli.py',
   'hostfs.py',

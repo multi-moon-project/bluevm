@@ -162,7 +162,7 @@ tests. In particular:
 
 | ID | Decision | Why (facts) |
 |---|---|---|
-| W-D1 | **Two new GTK-free modules.** `virtinst/bluevm/wizard.py` holds the choices, host facts, page checks, preview and create. `virtinst/bluevm/provisioning.py` holds the record, stages, readiness, start gate, finalisation and lifecycle actions. W1 to W6 do not edit `profile.py`, `plan.py`, `detect.py`, `hostcheck.py` or `hostfs.py`. The only `profile.py` change is W0 (O-W17), owned by the profile owner. | profile.py and hostfs.py are under concurrent edits, and Phase 4 S1/S2 own hostcheck.py and hostfs.py. The public APIs suffice (section 3.1). |
+| W-D1 | **Two new GTK-free modules.** `virtinst/bluevm/wizard.py` holds the choices, host facts, page checks, preview and create. `virtinst/bluevm/provisioning.py` holds the record, stages, readiness, start gate, finalisation and lifecycle actions. What both need about disk images, the search for their users and the comparison of paths, is in `virtinst/bluevm/diskusers.py` (W1b). W1 to W6 do not edit `profile.py`, `plan.py`, `detect.py`, `hostcheck.py` or `hostfs.py`. The only `profile.py` change is W0 (O-W17), owned by the profile owner. | profile.py and hostfs.py are under concurrent edits, and Phase 4 S1/S2 own hostcheck.py and hostfs.py. The public APIs suffice (section 3.1). |
 | W-D2 | **Create never starts the VM.** Create may create the volume, then builds, defines and writes the record. The first start is a provisioning action behind a fresh start gate. | Upstream starts a transient VM before it defines one, so a failed start leaves nothing ([D] createvm/installer). The first blueVM start often fails before Phase 4 has prepared the host. Defining first keeps the VM and its progress so the user can retry. |
 | W-D3 | **Progress lives in domain metadata.** It is one element in its own namespace, `urn:bluevm:libvirt:provisioning:1.0`, with prefix `bluevmprov`. It is never stored in the marker namespace, in gsettings or in a file. | [V] A write in the marker namespace replaces `<bluevm:vm>`. [V] A second namespace sits beside the marker and is removed on its own. Section 6.4 tests that it survives parse and redefine under both XML backends (T-19). Metadata travels with the VM and fires METADATA_CHANGE events. |
 | W-D4 | **The marker is checked before every write.** `require_bluevm_domain()` runs on fresh inactive XML before each define, setMetadata, start, destroy, undefine and volume delete. It requires a persistent domain, a valid `<bluevm:vm>` marker of a supported version, and the UUID the record expects. A parametrised refusal matrix tests every action (section 6.4). | This is a project rule: never change a VM that is not a blueVM VM. |
@@ -174,7 +174,7 @@ tests. In particular:
 | W-D10 | **Host readiness is never stored.** It is measured before Create (W-D19), when the Start button is pressed, and again right before `dom.create()` (SAF-10). The hand-off to Phase 4 is through Host Check result ids and their advice/action text. Phase 3 never calls pkexec, `bluevm-host` or hostclient. | No dependency on Phase 4 internals. |
 | W-D11 | **UI:** a separate wizard window (`vmmBlueVMWizard`, a tabless notebook like createvm), a "Setup" tab in the blueVM window for resuming, and two new items in the blueVM menu. No hook in `createvm.py`. | Upstream stays unchanged. Resuming is possible after any restart. |
 | W-D12 | **The privileged-QEMU connection check (`qemu:///system`) belongs to the wizard.** It is not a new Host Check id. | Phase 4 S1 owns hostcheck.py. |
-| W-D13 | **Deleting is narrow.** A Create rollback deletes only the volume this run created, and only when no VM was defined or the defined VM is gone. Start Over deletes a volume only when the user opts in, the record names it, its key matches, the discarded VM used it, no other VM uses it, and the VM is gone. User-chosen storage is never deleted. | [V] safety_probe: undefining a running VM makes it transient, and `vol.delete` still succeeds (SAF-06). |
+| W-D13 | **Deleting is narrow.** A Create rollback deletes only the volume this run created, and only when no VM was defined or the defined VM is gone. Start Over deletes a volume only when the user opts in, the record names it, its key and path match, the discarded VM used it, `disk_users()` finds no other VM and no image built on it, and the VM is gone. Every doubt keeps the volume. User-chosen storage is never deleted. | [V] safety_probe: undefining a running VM makes it transient, and `vol.delete` still succeeds (SAF-06). |
 | W-D14 | **Finalisation removes the install DVD drives** instead of only ejecting them. | The final device set equals the profile's final build. |
 | W-D15 | **No install variant without huge pages, and no 1 GiB pages in the wizard.** The start gate measures the host's default huge page size. | The XML writes `<hugepages/>` with no page size ([V] profile.py). |
 | W-D16 | **Storage safety.** In v1, the disk and both ISOs must be a regular file or a volume with `info()[0] == VIR_STORAGE_VOL_FILE`. This is checked four times: on the media page, after the build (the authoritative check), right before the define, and at every start (`start-disk`). | SAF-01. On the reference host one NVMe holds native Windows, Fedora and the shared ESP. [V] A block volume gives `<disk type='block'>`. |
@@ -196,6 +196,7 @@ tests. In particular:
 | `tests/data/bluevm/compare/profile-default.xml`, `profile-install.xml` | data | W0 | Regenerated with `managed='no'` |
 | `virtinst/bluevm/provisioning.py` | new | W1 | Record model and XML, metadata store, marker check, stages, `evaluate()`, readiness and start gate, start/force-off/finalise/restore/discard/adopt, confirmations |
 | `virtinst/bluevm/wizard.py` | new | W2 | `WizardChoices`, `HostFacts`/`gather_host_facts()`, CPU options, page checks, storage safety, path access, `build_preview()`, `create_vm()` with rollback |
+| `virtinst/bluevm/diskusers.py` | new | W1b | Who uses a disk image (`disk_users()`, `DiskUsers`) and the comparison of storage paths, shared by `wizard.py` and `provisioning.py`. It imports no other blueVM module. |
 | `virtManager/bluevm/wizard.py` | new | W4 | `vmmBlueVMWizard` window (GTK) |
 | `ui/bluevm-wizard.ui` | new | W4 | Wizard window, GTK 3.22 |
 | `virtManager/bluevm/setup.py` | new | W5 | `vmmBlueVMSetup` page (Setup tab, GTK) |
@@ -203,7 +204,7 @@ tests. In particular:
 | `virtManager/bluevm/window.py` | modified-bluevm | W5 | Setup tab; `show_instance(parentobj, conn, page=None, vm_uuid=None)` |
 | `ui/bluevm-window.ui` | modified-bluevm | W5 | Second notebook page `setup-align`, tab "_Setup" |
 | `virtManager/bluevm/menu.py` | modified-bluevm | W5 | Items "_New Windows VM..." and "Continue _Setup..." |
-| `virtinst/bluevm/meson.build` | modified-bluevm | W1, W2 | Insert `provisioning.py` and `wizard.py` in sorted position inside the existing `files()` list |
+| `virtinst/bluevm/meson.build` | modified-bluevm | W1, W1b, W2 | Insert `provisioning.py`, `diskusers.py` and `wizard.py` in sorted position inside the existing `files()` list |
 | `virtManager/bluevm/meson.build` | modified-bluevm | W4, W5 | Insert `wizard.py` and `setup.py` in sorted position |
 | `ui/meson.build` | upstream-hook | W4, W5 | Insert the `.ui` files in sorted position inside the existing `# blueVM:` list `bluevm_ui_files` |
 | `po/POTFILES` | upstream-hook | W1, W2, W4, W5 | Insert the new translatable files in sorted position inside the existing `# blueVM:` block |
@@ -214,6 +215,7 @@ tests. In particular:
 | `tests/bluevm_testutil.py` | test | W1 | Shared pure test helpers: URIs, the fake host tree, the `xml_backend` fixture, connection and domain wrappers, state snapshots, the forbidden-element list |
 | `tests/test_bluevm_provisioning.py` | test | W1 | Pure tests of provisioning.py on test:/// URIs |
 | `tests/test_bluevm_wizard.py` | test | W2 | Pure tests of wizard.py on test:/// URIs |
+| `tests/test_bluevm_diskusers.py` | test | W1b | Pure tests of the path comparisons of diskusers.py, and the guard that no other blueVM module searches for disk users on its own |
 | `tests/test_bluevm_registration.py` | test | W1, or Phase 4 S9 if S9 lands first | Pure, glob-based registration test (section 6.7) |
 | `tests/test_bluevm_wizard_ui.py` | test | W4 | GTK wizard tests without a display |
 | `tests/test_bluevm_setup_ui.py` | test | W5 | GTK Setup tab tests without a display |
@@ -269,10 +271,12 @@ from GTK, each function runs in a worker thread.
   `relevant_results`, `new_record`, `plan_finalization`,
   `describe_finalization`, `discard_vm`, `require_bluevm_domain`,
   `write_record`, `boot_vga_state`, `meminfo_value_kib`, `GateItem`.
+- **`diskusers`** (W1b): `DiskUsers`, `disk_users`, `storage_path`,
+  `volume_at`, `same_file`, `is_within`, `is_host_device`. Only that module
+  calls `DeviceDisk.path_in_use_by` and `DeviceDisk.get_volmap`.
 - **Upstream**:
-  - `DeviceDisk.TYPE_FILE`, `DeviceDisk.build_vol_install`,
-    `DeviceDisk.check_path_search`, `DeviceDisk.path_in_use_by` and
-    `DeviceDisk.get_volmap`;
+  - `DeviceDisk.TYPE_FILE`, `DeviceDisk.build_vol_install` and
+    `DeviceDisk.check_path_search`;
   - `diskbackend.set_dirs_searchable`;
   - `StoragePool` (to parse the pool XML);
   - `generatename.generate_name` and `generatename.check_libvirt_collision`;
@@ -431,10 +435,10 @@ class Problem:
 class CPUOption:
     strategy: str; plan: CPUPlan; recommended: bool; label: str   # translated label
 
-class DiskUsers:
-    names: list[str]          # VMs whose disks use the path (DeviceDisk.path_in_use_by)
+class DiskUsers:              # defined in diskusers.py, importable here
+    names: list[str]          # VMs whose disks use the path, under any of its names
     running: list[str]        # those of them that are active
-    is_backing_file: bool     # backing file of a pool volume, or of a running VM's disk
+    is_backing_file: bool     # backing file of a pool volume, or of a VM's disk
 
 def suggest_vm_name(conn) -> str
 def suggest_volume_name(conn, pool_name, vm_name) -> str
@@ -442,7 +446,7 @@ def suggest_disk_gib(pool: PoolInfo) -> int
 def memory_plan(choices, facts) -> MemoryPlan            # raises ValueError
 def cpu_options(topology, max_vm_cores=None) -> list[CPUOption]
 def cpu_plan(choices, facts) -> CPUPlan                  # raises ValueError
-def disk_users(conn, path) -> DiskUsers
+def disk_users(conn, path, *, fresh=False) -> DiskUsers  # from diskusers.py
 def check_page(conn, page, choices, facts, results=None) -> list[Problem]
 ```
 
@@ -479,7 +483,8 @@ growth error until the user lowers the size or ticks the box.
 The media check and the preview use the free space that the pool has at that
 moment (`virStoragePool.info()`), as Create does, and not the older number of
 the host facts. So Create refuses a size that they accepted only when the pool
-shrank in between.
+shrank in between. The folder of the pool is read at that moment too, so the
+planned path is the one that the volume will get.
 
 **`cpu_options`**: as v1.
 - It tries `plan_cpus(topology, max_vm_cores, strategy)` for
@@ -496,16 +501,24 @@ shrank in between.
 - `MEMORY_CUSTOM` uses `plan_memory(PROFILE_DEFAULT, vm_gib=custom_gib,
   host_total_kib=...)`.
 
-**`disk_users(conn, path)`** (SAF-08) fills its three fields as follows:
+**`disk_users(conn, path)`** (SAF-08) is in `virtinst/bluevm/diskusers.py`
+since slice W1b, because Start Over (section 4.8) needs the same search and
+`provisioning.py` cannot import `wizard.py`. `wizard.disk_users` and
+`wizard.DiskUsers` are the same objects. It fills its three fields as follows:
 - `names = DeviceDisk.path_in_use_by(conn, path)`, which follows backing
   chains;
 - `running` = the names whose `conn.lookupByName(name).isActive()` is true.
   A name that no longer resolves is skipped;
 - `is_backing_file` = `path` is in `DeviceDisk.get_volmap(conn)`, or libvirt
   names it behind a disk of a VM: in `<backingStore>`, `<dataStore>` or
-  `<mirror>`, which it adds to the XML of a running VM. That VM is not in
-  `names`: after a shutdown its XML may not name these files any more, although
-  its image still needs them, so "Shut the VM down" would be wrong advice.
+  `<mirror>`, by its path or by pool and volume. libvirt adds these elements
+  to the XML of a running VM, and keeps those that a stored XML has. That VM
+  is not in `names`: after a shutdown its XML may not name these files any
+  more, although its image still needs them, so "Shut the VM down" would be
+  wrong advice. Each `<disk>` is parsed on its own: virtinst's etree backend
+  writes some metadata of other programs, such as Unraid's
+  `<vmtemplate xmlns="unraid">`, as invalid XML, and one VM with it must not
+  block the media page and Create.
 
 `path_in_use_by` and `get_volmap` compare only the text of a path. So
 `disk_users` asks for every name that a VM or a backing file has for the same
@@ -513,8 +526,25 @@ file: with extra slashes, and on a local connection also through a link. It
 adds the VMs that name the image by pool and volume, because such a disk has
 no path while the volume is missing or the pool is inactive.
 
-On a vmmConnection backend, `path_in_use_by` reads virt-manager's live
-domain list. In tests it sees only static fixture domains (T-11).
+A libvirtError of the search is raised: no answer does not mean that nobody
+uses the image. `storageVolLookupByPath` in `volume_at()` hides its error, so it
+is asked only about a path whose form depends on the answer, never about one
+that is absolute and normal already.
+
+The search reads the lists of VMs, pools and volumes that the connection has
+(`fetch_all_*()`): on a vmmConnection backend those of virt-manager, in tests
+those of the static fixture (T-11). They have two gaps:
+- They can be old. virt-manager reads the volumes of a pool again only after an
+  event of that pool, such as a refresh, which upstream asks for whenever it has
+  made a volume. So an overlay that another program made can be missing.
+- Upstream only logs a libvirt error while it makes them, and leaves out what it
+  could not read.
+
+The wizard uses these lists, because it searches at every page check. A deletion
+must not rely on them. With `fresh=True`, for Start Over (section 4.8), the
+search also asks libvirt for all VMs, pools and volumes at that moment, and
+raises every error. Who is in either list counts. A running VM is read twice:
+as it runs, and as it is stored for its next start.
 
 **`check_page` rules.** Every page check is also re-run by `build_preview`,
 so the acknowledgements are enforced without GTK (W-D20).
@@ -523,7 +553,7 @@ so the acknowledgements are enforced without GTK (W-D20).
 |---|---|---|
 | host | `facts.conn_problem`; an ERROR in any of `CREATE_BLOCKING_CHECKS`; `facts.ready_gpus` empty ("No NVIDIA GPU is ready for passthrough. The Host Check shows why: usually IOMMU is off or the GPU shares its IOMMU group."); results missing | none (the page lists non-OK results itself) |
 | resources | `memory_plan`/`cpu_plan` ValueError; a name that fails `VM_NAME_RE` ("Use only letters, digits, dots, hyphens and underscores."), is "." or "..", or is longer than `MAX_VM_NAME_CHARS`; `Guest.validate_name(conn, name)` ValueError (invalid or in use; the message suggests `suggest_vm_name`) | `MemoryPlan.warnings`, `CPUPlan.warnings`, unknown host memory |
-| media | A missing Windows or virtio-win ISO; the same path used twice (compared after `os.path.abspath` on local connections); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
+| media | A missing Windows or virtio-win ISO; the same file used twice (`diskusers.same_file()`: also with extra slashes, and on a local connection through a link); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
 | gpu | No GPU chosen; the chosen GPU is not ready; an LG resolution not in `LG_RESOLUTIONS` | The readiness of the chosen GPU's functions (section 4.7) as text, with the hand-off of section 3.9. This never blocks Forward: the VM can be created before the host is prepared. |
 | summary | every `build_preview` problem | every `build_preview` warning |
 
@@ -569,7 +599,9 @@ because v1 has no use for host devices as optical media.
 1. Look the path up with `conn.storageVolLookupByPath(path)`. When it is a
    volume, an error is raised when `vol.info()[0] != VIR_STORAGE_VOL_FILE`.
    The text names the volume kind: block device, directory, network,
-   network directory or ploop.
+   network directory or ploop. A file volume that is a host device
+   (`diskusers.is_host_device()`) is an error too: a directory pool lists a
+   link to a device, and a device node, as file volumes.
 2. On a remote connection, a path that is not a volume is an error ("On a
    remote connection, the path must be a volume of an active storage
    pool.").
@@ -597,8 +629,9 @@ The texts:
 runs after every build in `build_preview`, and in `create_vm` right before
 `defineXML`. For each disk device of the built guest, it is a problem when:
 - `disk.type != DeviceDisk.TYPE_FILE`, or
-- the source path is under `/dev/`; on local connections that is tested after
-  `os.path.realpath`.
+- the source path is a host device (`diskusers.is_host_device()`): it is under
+  `/dev`, also with extra slashes. On local connections that is tested after
+  `os.path.realpath`, and a device node elsewhere counts too.
 
 [V] A block volume gives `type == "block"` (`final_probe.out`), so this
 catches anything `profile.py` accepts that the page check missed, for example
@@ -607,14 +640,17 @@ a path that became a block device in between.
 **At every start**, the start gate's `start-disk` items apply the same rule
 to the stored XML (section 4.7).
 
-**Documented limits:**
-- An overlay outside the pools that uses an image as its backing file is
+**Documented limits.** The first two hold for Start Over too (section 4.8):
+- An overlay outside the active pools that uses an image as its backing file is
   detected only through the XML of its VM, so normally only while that VM runs
-  (section 3.4).
-- A disk that a running VM has only in its stored definition, for its next
-  start, is not detected.
+  (section 3.4). The same goes for an overlay that another program put into the
+  folder of a pool, until that pool is refreshed ([D] libvirt).
 - Links on a remote host cannot be followed, so a VM that names an image
-  through one is not detected there.
+  through one is not detected there. The same goes on this computer for a link
+  in a folder that the user who runs virt-manager may not search.
+- A disk that a running VM has only in its stored definition, for its next
+  start, is not detected. Nor is what the lists of the connection miss
+  (section 3.4).
 - An image file can hold data that Windows Setup erases. The summary and the
   Create confirmation say so for every existing disk.
 
@@ -1066,7 +1102,9 @@ def adopt_record(guest, now=None) -> ProvisioningRecord
 
 - `media` holds each cdrom disk with a source path. Its role comes from
   matching the path against `options.install_iso` and
-  `options.virtio_win_iso`.
+  `options.virtio_win_iso`. Here, at the start gate and in the finalisation,
+  two paths match when `diskusers.same_file()` says that they name one file:
+  extra slashes do not count, and a local connection follows links.
 - `setup_video` is the model of the only video device when that model is
   `vga`.
 - `new_record` and `adopt_record` never create a security step entry,
@@ -1363,7 +1401,7 @@ every start (W-D19). It produces these items:
 | `start-boot-vga:<addr>` | Local with `hfs`: ERROR when `boot_vga_state(hfs, addr) is True` ("The firmware uses %(address)s as its boot display. It must stay with the host. Make the integrated GPU the primary display in the firmware setup."). |
 | `start-gpu-driver:<addr>` and `start-hostdev:<addr>` | One item per PCI hostdev function, classified below (SAF-02) |
 | `start-hostdev-remote` | Remote, when the guest has any PCI hostdev: INFO "blueVM cannot see the drivers, boot display and disks of the remote host." The gate then sets `needs_ack`. |
-| `start-disk:<target>` | ERROR for a `disk` or `lun` device without `<readonly/>` whose type is not `file` or whose source is under `/dev/`, and for any hostdev of type `scsi`, `scsi_host` or mode `capabilities` type `storage`. The same rule as section 3.5: "The VM's disk %(target)s is the host device %(path)s. blueVM does not start a VM that writes to a disk or partition of this computer, because that can destroy Fedora, a native Windows installation or the shared EFI system partition. Remove the disk in the VM details." Phase 4's shared host-storage guard (SEC-04 item 5) replaces this item once it exists. |
+| `start-disk:<target>` | ERROR for a `disk` or `lun` device without `<readonly/>` whose type is not `file` or whose source is a host device (`diskusers.is_host_device()`: under `/dev`, also as `//dev/sda` or `/dev//sda`; on a local connection also a link to a device and a device node elsewhere), and for any hostdev of type `scsi`, `scsi_host` or mode `capabilities` type `storage`. The same rule as section 3.5: "The VM's disk %(target)s is the host device %(path)s. blueVM does not start a VM that writes to a disk or partition of this computer, because that can destroy Fedora, a native Windows installation or the shared EFI system partition. Remove the disk in the VM details." Phase 4's shared host-storage guard (SEC-04 item 5) replaces this item once it exists. |
 | `start-usb:<vendor>:<product>` | WARNING for each USB hostdev: "blueVM does not check USB devices yet. Make sure the host keeps its own keyboard and mouse." |
 | `start-hugepages` | See the huge page rules below |
 
@@ -1593,16 +1631,35 @@ else None)`. It refuses when the VM is not active, and otherwise calls
 7. **Volume.** This step runs only with `delete_volume` and
    `record.created_volume`. Delete with `vol.delete(0)` only when **all** of
    these hold:
-   - the disk sources read in step 4 include `created_volume.path` (T-15; read
-     from the parsed guest, not from `path_in_use_by`);
+   - the disk sources read in step 4 include `created_volume.path`, under any
+     of its names (`diskusers.same_file()`; T-15; read from the parsed guest,
+     not from the search below);
    - `conn.lookupByName(name)` fails with `VIR_ERR_NO_DOMAIN`;
-   - `[n for n in DeviceDisk.path_in_use_by(conn, path) if n != name]` is
-     empty (SAF-06). The discarded VM's own name is removed, because
-     virt-manager's live list may still hold it for a moment;
-   - `pool.storageVolLookupByName(created.name).key() == created.key`.
+   - `disk_users(conn, path, fresh=True)`, the search of the media page with
+     the lists that libvirt has at that moment (section 3.4), finds no other VM
+     (SAF-06): neither one with the same text of the path, nor one with extra
+     slashes, a link, or the pool and the volume. The discarded VM's own name is
+     removed, because virt-manager's list may still hold it for a moment. Only
+     the exact name is: `win11-nvidia-2` counts;
+   - the same search finds no image that is built on the volume
+     (`is_backing_file`);
+   - the search had every answer. A libvirtError in any of its calls, also in
+     one that lists the VMs, pools or volumes, keeps the volume. So does any
+     other exception;
+   - `vol = pool.storageVolLookupByName(created.name)` has
+     `vol.key() == created.key` and `vol.path() == created.path`. The key alone
+     is not enough: the checks above were made for the path, and in a record
+     that another client edited the two can name different files.
 
-   Otherwise the volume is kept, with a notice that names the reason. A
-   failing delete gives a notice; the VM is already gone at that point.
+   The checks run in this order, so the lookup of the volume is the last one
+   before the delete. Otherwise the volume is kept, with a notice that names
+   the reason. The new ones of slice W1b are "blueVM kept the volume %(path)s:
+   it is the backing file of another disk image." and "blueVM kept the volume
+   %(path)s: it could not check whether another VM uses it: %(error)s". A
+   failing delete gives a notice. The VM is already gone at that point, so no
+   exception leaves this step: it would hide that the disk is still there.
+
+   The search has the first two limits of section 3.5.
 8. User-chosen storage is never deleted.
 
 **`reset_record`** runs these steps:
@@ -2223,7 +2280,9 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
     - never mutate objects returned by `fetch_all_*()`;
     - runtime-defined domains are invisible to `fetch_all_domains()` and
       `DeviceDisk.path_in_use_by()`. In-use tests therefore use static
-      fixture domains or the parsed guest.
+      fixture domains or the parsed guest, or replace the lists of their own
+      connection. Only `disk_users(fresh=True)`, so Start Over, sees runtime
+      objects.
   - `listAllDomains`, `lookupBy*` and `storageVol*` are live and see
     runtime objects.
 - **Fixture domains (T-03).** Static fixture domains are never mutated. They
@@ -2231,8 +2290,9 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
   `00000000-1111-2222-3333-444444444444`. A clone or a second VM defined on
   one connection gets an explicit `guest.uuid`.
 - **No real access checks or fixes (T-09).** An autouse fixture in
-  `tests/test_bluevm_provisioning.py` and `tests/test_bluevm_wizard.py`
-  monkeypatches four functions with stubs that call `pytest.fail`:
+  `tests/test_bluevm_provisioning.py`, `tests/test_bluevm_wizard.py` and
+  `tests/test_bluevm_diskusers.py` monkeypatches four functions with stubs that
+  call `pytest.fail`:
   - `DeviceDisk.check_path_search`;
   - `DeviceDisk.fix_path_search`;
   - `diskbackend.set_dirs_searchable`;
@@ -2250,12 +2310,13 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
   - Domain wrappers (`RecordingDomain`, `FailingDomain`) wrap a real
     test-driver domain and forward everything else.
 - **Pure files stay pure.** Pure test files import neither `virtManager` nor
-  `gi.repository.Gtk`. Each of W1 and W2 adds an import-hygiene test for its
-  own module, in its own test file. A subprocess imports
-  `virtinst.bluevm.provisioning` (W1) or `virtinst.bluevm.wizard` (W2) and
-  asserts that neither `virtManager` nor `gi.repository.Gtk` is in
-  `sys.modules`. virtinst itself loads gi for Libosinfo, so the test does not
-  assert on `gi`.
+  `gi.repository.Gtk`. Each of W1, W1b and W2 adds an import-hygiene test for
+  its own module, in its own test file. A subprocess imports
+  `virtinst.bluevm.provisioning` (W1), `virtinst.bluevm.diskusers` (W1b) or
+  `virtinst.bluevm.wizard` (W2) and asserts that neither `virtManager` nor
+  `gi.repository.Gtk` is in `sys.modules`. For W1b it also asserts that no other
+  blueVM module is, because `provisioning.py` imports it. virtinst itself loads
+  gi for Libosinfo, so the test does not assert on `gi`.
 - **No skips.** No `pytest.skip` or `xfail`.
 
 ### 6.2 Fixtures and shared helpers
@@ -2490,6 +2551,10 @@ All other profile tests pass unchanged.
   - `default` active is OK;
   - an interface on `isolated` (inactive) is ERROR;
   - an interface on a missing network is ERROR.
+- **Names of the ISO (W1b).** The recorded ISO is found in the drive with extra
+  slashes on every connection, and through a link on a local one: when Create
+  makes the record, at the start gate and in the finalisation. Another ISO is
+  not.
 - **Media (T-20).**
   - A volume source is OK.
   - A local source missing in the fake tree is ERROR.
@@ -2531,7 +2596,10 @@ All other profile tests pass unchanged.
   - a `hostdev type='scsi'`.
 
   A read-only block disk is not flagged. A USB hostdev gives the
-  `start-usb` WARNING.
+  `start-usb` WARNING. Other names of a device are ERROR too (W1b): `//dev/sda`,
+  `/dev//sda` and `/x/../dev/sda` on every connection, and on a local one a link
+  to a device or to `/dev`, and a device node elsewhere. `/devel/x.img` and
+  `/dev/../images/x.img` are not flagged.
 - **Unguarded starts.** `start_paths_unguarded` is tested on the matrix of
   managed and `managed='no'`, with and without a `hook` OK result.
 
@@ -2585,7 +2653,35 @@ All other profile tests pass unchanged.
 - **Another VM uses the volume.** A runtime blueVM VM whose record names
   `shared.qcow2` as its created volume, while the static `clone-vm` uses it.
   The volume is kept.
-- **Key mismatch.** The volume is kept, with a notice.
+- **Other names of the volume (W1b).** A second VM, `win11-nvidia-2`, keeps the
+  volume on the main and the remote URI and with both XML backends, shut off
+  and running, when it names the volume:
+  - with the same text, or with extra slashes or dots in it;
+  - by pool and volume, also when the pool is stopped, so that the disk has no
+    path;
+  - through a link to the file or to its folder, or when the pool itself has the
+    link and the VM the real path (main URI). On the remote URI nothing is
+    looked up on this computer.
+- **Images built on the volume (W1b).** The volume is kept for an overlay in a
+  pool, and for a VM whose XML names the volume behind its disk, by path or by
+  pool and volume: only while it runs, or in its stored XML.
+- **The next start (W1b).** The volume is kept when a running VM has it only in
+  its stored definition: as a disk, by pool and volume, or behind its disk.
+- **Lists (W1b).** The suite caches the lists of the fixture, so all these VMs,
+  pools and overlays are missing in the lists that the connection has: they
+  stand for what another program made a moment ago. The other way round, a VM, a
+  pool or an overlay that only these lists have keeps the volume too.
+- **No answer (W1b).** Each libvirt call after the undefine fails once, in turn,
+  among them all that list or read the VMs, pools and volumes: the volume is
+  still there, with one notice. The same for an exception that is no
+  libvirtError.
+- **The deleted VM is still listed (W1b).** Its own name does not keep the
+  volume. A name that contains it, is contained in it or differs in case does.
+- **The plain case (W1b).** The volume is deleted, and nothing else changes,
+  although another VM has disks with similar names, the same volume name in
+  other pools, and the metadata of Unraid.
+- **Key mismatch.** The volume is kept, with a notice. The same when the path of
+  the record is another file than its pool, name and key (W1b).
 - **The VM's disk points elsewhere (T-15).** `created_volume` matches the
   volume key, but the parsed disk source is another path. The volume is kept,
   with a notice.
@@ -2785,11 +2881,15 @@ negative:
   - `busy.qcow2` (running `busy-vm`): an error even with the tick.
   - `base.qcow2` (backing file of `overlay.qcow2`): an error.
   - `existing.qcow2`: only the "can erase everything" warning.
-  - The same results for other names of the file: a link, extra slashes in the
-    chosen path or in the XML of the VM (also remote), and a disk by pool and
-    volume. A file behind the disk of a running VM is a backing file.
+  - The same results for other names of the file: a link, a link of its own for
+    each of two VMs, extra slashes in the chosen path or in the XML of the VM
+    (also remote), and a disk by pool and volume. A file behind the disk of a
+    running VM is a backing file, also when the XML names it by pool and volume.
+  - A VM with the metadata of Unraid blocks neither the page nor Create, with
+    both XML backends.
 - **Size and pool.** A size below 64 GiB gives a warning. A pool UUID that
-  differs from `choices.pool_uuid` gives an error.
+  differs from `choices.pool_uuid` gives an error. A pool that got another
+  folder since the facts gives the new disk a path in that folder.
 
 **Access:**
 - A stub checker returns fixlists, and `find_access_problems` maps them.
@@ -3123,6 +3223,11 @@ selected pool".
   - each of these blueVM lists is sorted.
 
   When S9 lands later, it adds its own policy and data assertions to the file.
+- **`tests/test_bluevm_diskusers.py`** (pure; W1b) checks that `wizard.py` and
+  `provisioning.py` use the one `disk_users()`, and that no other blueVM module
+  calls upstream's text-only search (`path_in_use_by`, `paths_in_use_by`,
+  `is_conflict_disk`, `get_volmap`). `diskusers.py` itself imports only the
+  standard library, libvirt and upstream's virtinst.
 - **`tests/test_bluevm_gtkguard.py`** (pure; W3) checks two things:
   - **The conftest rule.** `_is_bluevm_gtk_test` matches `test_bluevm_ui.py`,
     `test_bluevm_wizard_ui.py` and `test_bluevm_setup_ui.py`. It does not
@@ -3167,6 +3272,16 @@ make at least one test fail.
   - call `local_hostfs` before the remote check;
   - offer start-over after `windows-installed`;
   - bind `RECORD_VERSION` in a default argument.
+- **W1b:**
+  - ask `DeviceDisk.path_in_use_by()` instead of `disk_users()` in Start Over,
+    or search only the lists that the connection has;
+  - ignore `is_backing_file`, or an exception of the search;
+  - match the deleted VM's name inside other names;
+  - compare the key or the path of the volume only;
+  - compare only the text of a path on a local connection, or follow links for a
+    remote one;
+  - leave out a source of names: VMs, pool volumes, files behind a disk, disks
+    by pool and volume.
 - **W2:**
   - remove the rollback;
   - delete a volume this run did not create;
@@ -3205,6 +3320,7 @@ shared registration files get sorted insertions only (section 2).
 | W0 | Unmanaged GPU hostdevs (only with O-W17) | `virtinst/bluevm/profile.py`, `tests/test_bluevm_profile.py`, `tests/data/bluevm/compare/profile-default.xml`, `tests/data/bluevm/compare/profile-install.xml`; own PROGRESS lines | Owner approval of O-W17 (joint with Phase 4), and the profile owner's round-2 hand-over of `profile.py` and `tests/test_bluevm_profile.py` | (1) Every hostdev of every build is `managed='no'`. (2) The regenerated compare files differ only in `managed`. (3) The stored test-driver XML keeps it. (4) The whole blueVM suite passes in WSL. (5) ruff, black and pylint are clean. PROGRESS says "implemented, passes synthetic tests"; the libvirt refusal on the reference host is a hardware item. |
 | W1 | Provisioning core (pure) | `virtinst/bluevm/provisioning.py`, `tests/test_bluevm_provisioning.py`, `tests/bluevm_testutil.py`, `tests/data/testdriver/bluevm-wizard.xml`, `tests/data/bluevm/compare/wizard-install.xml`, `wizard-final.xml`, `wizard-final-direct.xml`, `tests/test_bluevm_registration.py` (if it lands before Phase 4 S9); sorted inserts in `virtinst/bluevm/meson.build` and `po/POTFILES`; own PROGRESS lines | W0 when O-W17 is approved before W1 starts; otherwise none (it uses the current public API of profile, plan, detect, hostcheck and hostfs) | (1) The section 6.4 tests pass in WSL through the WSL pytest runner, together with the whole blueVM suite. (2) Every W1 mutant of section 6.8 fails at least one test. (3) ruff, black and pylint are clean on the new files. (4) `meson setup` and install work, and test_dist and the registration test pass. PROGRESS says "implemented, passes synthetic tests". |
 | W2 | Creation model (pure) | `virtinst/bluevm/wizard.py`, `tests/test_bluevm_wizard.py`; sorted inserts in `virtinst/bluevm/meson.build` and `po/POTFILES`; own PROGRESS lines | W1 | The same checks for section 6.5 and the W2 mutants |
+| W1b | One search for the users of a disk image (added after W2) | `virtinst/bluevm/diskusers.py`, `tests/test_bluevm_diskusers.py`; the helpers moved out of `virtinst/bluevm/wizard.py`, the comparisons in `virtinst/bluevm/provisioning.py`, and their tests; a sorted insert in `virtinst/bluevm/meson.build` | W1, W2 | (1) The W1b tests of sections 6.4, 6.5 and 6.7 pass with both XML backends, together with the whole blueVM suite. (2) The W1b mutants of section 6.8 fail. (3) ruff, black and pylint are clean. |
 | W3 | GTK test infrastructure | `tests/bluevm_gtkstub.py`, `tests/conftest.py`, `tests/test_bluevm_ui.py` (the move, the aliases, the no-display import test), `tests/test_bluevm_gtkguard.py` | The round-2 UI agent's final hand-over of `tests/test_bluevm_ui.py`. Runs in parallel with W1 and W2. | (1) All existing UI tests pass, with the same tests plus the new ones. (2) The stand-in self-test covers each new behaviour against the real GTK and virt-manager classes. (3) `test_bluevm_gtkguard.py` passes without GTK. (4) The no-display import test passes. (5) The W3 mutants fail. |
 | W4 | Wizard window | `virtManager/bluevm/wizard.py`, `ui/bluevm-wizard.ui`, `tests/test_bluevm_wizard_ui.py`; sorted inserts in `virtManager/bluevm/meson.build`, `ui/meson.build` and `po/POTFILES`; own PROGRESS lines | W2, W3 | (1) The section 6.6 W4 tests pass. (2) test_dist passes (GTK 3.22, untranslated ATK names, xgettext without warnings). (3) `test_bluevm_ui_files_registered`, the registration test and the import guard pass. A manual smoke test on a display (the Fedora session), on a test:/// connection only, is recorded as a manual check, not as hardware verification. |
 | W5 | Setup tab and entry points | `virtManager/bluevm/setup.py`, `ui/bluevm-setup.ui`, `virtManager/bluevm/window.py`, `ui/bluevm-window.ui`, `virtManager/bluevm/menu.py`, `tests/test_bluevm_setup_ui.py`, `tests/test_bluevm_ui.py` (pinned tests, hand-over from W3); sorted inserts; own PROGRESS lines | W1, W3, W4. It runs one after the other with Phase 4 S10, in the order the coordinator picks. | (1) The section 6.6 W5 tests and the full suite pass. (2) The menu shows three items. (3) The wizard's `on_created` opens the Setup tab. (4) The W4/W5 mutants fail. |
@@ -3556,9 +3672,9 @@ Section numbers in the table refer to this spec.
 | SAF-03 | major | accepted (owner decision O-W17) | **W-D18 and slice W0:** GPU hostdevs `managed='no'`, a coordinated `profile.py` change that is joint with Phase 4. <br>**Until W0 lands or Host Check reports Phase 4's `hook` as OK,** `start_paths_unguarded` drives four warnings: <br>- `summary-start-warning`; <br>- the Create confirmation text; <br>- the Setup-tab banner while `start-gpu-driver` is ERROR (§4.6, §5.3, §5.6, §5.8); <br>- the guide. <br>PROGRESS records the gap (W6). <br>**If O-W17 is declined:** the warnings stay, and the reviewer's alternative (hostdevs added only at the first gated start) is listed in O-W17 as a design revision. <br>Also §8 item 14 (ARSITEKTUR lines 91/100) and §9 item 9 (the refusal text). [V] The test driver cannot model the refusal. |
 | SAF-04 | major | accepted, option (b) | **W-D17 and O-W5:** direct mode keeps the setup VGA, and finalisation removes only the DVD drives. The plan carries a notice that the console window is the keyboard and mouse path (§4.9). `display-direct-note` is rewritten (§5.3). <br>**Tests:** `wizard-final-direct.xml`, and no `CHANGE_VIDEO_NONE` in any direct-mode plan, with a mutant (§6.4, §6.8). <br>[U] two displays with the NVIDIA driver, and console input (§9 items 6 and 8). |
 | SAF-05 | major | accepted | **Size (O-W2):** `suggest_disk_gib` = max(64, min(128, free − 20 GiB reserve)). A size above free − reserve is an error without `disk_growth_ack`; `check_page`, `build_preview` and `create_vm` all check it (W-D20). <br>**Texts:** the Create confirmation repeats the numbers and the growth sentence. The default pool gets a "same file system as the host system" warning. Free space is labelled "as libvirt last measured it" (§3.4, §5.3, §5.6). <br>**Tests:** on the `small` pool (§6.5). <br>The ENOSPC pause is §9 item 19. |
-| SAF-06 | major | accepted | **Create rollback** deletes the created volume only when no domain was defined, or when `lookupByUUIDString` fails with code 42 after the undefine (§3.10). <br>**`discard_vm`** deletes it only when all of these hold: the parsed disk used the path, the domain is gone, `path_in_use_by` minus the VM's own name is empty, and the key matches. Otherwise it keeps the volume with a notice ("runs until it stops; its disk was kept") (§4.8, W-D13). <br>**Tests:** a start during the undefine, a second VM, a failing undefine during the rollback, and mutants (§6.4, §6.5, §6.8). |
+| SAF-06 | major | accepted | **Create rollback** deletes the created volume only when no domain was defined, or when `lookupByUUIDString` fails with code 42 after the undefine (§3.10). <br>**`discard_vm`** deletes it only when all of these hold: the parsed disk used the path, the domain is gone, `disk_users()` minus the VM's own name finds nobody and no image built on the volume, and the key and the path match. Otherwise it keeps the volume with a notice ("runs until it stops; its disk was kept") (§4.8, W-D13). <br>**Tests:** a start during the undefine, a second VM, a failing undefine during the rollback, and mutants (§6.4, §6.5, §6.8). |
 | SAF-07 | major | accepted | **Start Over** is visible only while the record is not adopted, holds no step entry other than `start-install`, `boot-from-dvd` and `storage-driver`, and the VM was never finalised, either by an entry or derived from the XML. Otherwise it is hidden, with a tooltip that points to upstream Delete (§4.6, O-W19). <br>Too-new, invalid and mismatched records get no Start Over. `discard_vm` enforces the rule in pure code, both for the record it is given and for the record stored in the VM (§4.8). <br>**RV-4 (decided 22 Dec 2026):** unticking every later answer and then `windows-installed` offers Start Over again. That stays allowed, so a wrong tick can be undone, but the confirmation never states that Windows is not installed: it says that the setup steps do not show it and what is lost if it is. No marker is added to the record. <br>**Tests:** each state, and a refusal before any undefine (§6.4). |
-| SAF-08 | major | accepted | **`disk_users()`** uses `path_in_use_by` and `get_volmap`. It gives an error for: <br>- a running user VM; <br>- a backing file of another volume; <br>- other users without `disk_shared_ack`. <br>**Erase warning:** the media page, the summary and the Create confirmation always say Windows Setup can erase everything on the path. <br>**Re-check:** `create_vm` re-checks the users (§3.4, §3.10 step 2, §5.6). <br>**Tests** use the fixture volumes `used`, `busy`, `shared`, `base` and `overlay` (§6.5). |
+| SAF-08 | major | accepted | **`disk_users()`** uses `path_in_use_by` and `get_volmap`, for every name of the file (§3.4). The media page gives an error for: <br>- a running user VM; <br>- a backing file of another volume; <br>- other users without `disk_shared_ack`. <br>**Erase warning:** the media page, the summary and the Create confirmation always say Windows Setup can erase everything on the path. <br>**Re-check:** `create_vm` re-checks the users (§3.4, §3.10 step 2, §5.6). <br>**Tests** use the fixture volumes `used`, `busy`, `shared`, `base` and `overlay` (§6.5). |
 | SAF-09 | major | accepted | **`readiness_items()`** (§4.7) runs in `build_preview`. The summary lists "Before the first start" with the gate texts (W-D19, §3.8, §5.3). <br>**Hand-off:** the GPU-page hand-off text is now §3.9. "Host Check shows how" appears only when a result for that address carries advice or an action. Otherwise the text says blueVM cannot do the step yet and names the guide section, which gets manual commands only after a host-safety review (O-W21). <br>**Huge pages:** a shortfall is INFO when the `hook` result is OK. <br>**Limit stated:** the VM can be created but not started before Phase 4 S5-S7 on such hosts (§8 item 15, W6). |
 | SAF-10 | minor | accepted | **`start_vm`** re-runs `run_host_checks` and `evaluate_start_gate` right before the start. A gate that now blocks raises `ActionError`, and a changed signature raises `GateChanged`, after which GTK shows the confirmation again (§4.8, §5.5). Tested (§6.4). |
 | SAF-11 | minor | accepted | **Texts:** "The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected." The recovery command uses the UUID. A separate remote recovery text uses that host's own console. "If the start fails, the VM stays shut off and you can try again." <br>**VM names** must match `^[A-Za-z0-9._-]+$` (§3.2, §3.4, §5.6). <br>**Tests** (§6.4, §6.5). |

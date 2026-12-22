@@ -32,7 +32,6 @@ import re
 import stat
 import traceback
 import typing
-import xml.etree.ElementTree as ET
 
 import libvirt
 
@@ -52,6 +51,15 @@ from .detect import (
     find_gpus,
     sysfs_class_lookup,
     sysfs_driver_lookup,
+)
+from .diskusers import (
+    DiskUsers,
+    disk_users,
+    is_host_device,
+    is_within,
+    same_file,
+    storage_path,
+    volume_at,
 )
 from .hostfs import local_hostfs
 from .plan import (
@@ -460,19 +468,6 @@ class CPUOption:
     label: str
 
 
-@dataclasses.dataclass
-class DiskUsers:
-    """
-    Who uses a disk image: the VMs with it, or with an image built on it,
-    as a disk; those of them that are active; and whether it is the backing
-    file of a pool volume or, as far as libvirt says, of a VM's disk.
-    """
-
-    names: typing.List[str]
-    running: typing.List[str]
-    is_backing_file: bool
-
-
 def _error(page, field, message):
     return Problem(page, field, SEVERITY_ERROR, message)
 
@@ -595,66 +590,6 @@ def cpu_options(topology, max_vm_cores=None):
 ##################
 
 
-def _volume_at(conn, path):
-    """The virStorageVol that libvirt knows by ``path``, or None"""
-    try:
-        return conn.storageVolLookupByPath(path)
-    except (libvirt.libvirtError, ValueError) as e:
-        # ValueError: a path that is not UTF-8 cannot be a volume path
-        log.debug("%r is no volume of an active pool: %s", path, e)
-        return None
-
-
-def _storage_path(conn, path):
-    """
-    ``path`` as build_guest() looks it up: without file://, and absolute on
-    a local connection unless it is a URL or a volume as it is. None for an
-    empty path. The setup record and the checks compare this form.
-    """
-    if not path:
-        return None
-    path = path.removeprefix("file://")
-    if conn.is_remote() or diskbackend.path_is_url(path) or _volume_at(conn, path) is not None:
-        return path
-    return os.path.abspath(path)
-
-
-def _normal_path(path):
-    """os.path.normpath(), and without the second slash at the start that it keeps"""
-    path = os.path.normpath(path)
-    return path[1:] if path.startswith("//") else path
-
-
-def _same_file(conn, first, second):
-    """True when two paths name one file, on a local connection also through links"""
-    if first == second:
-        return True
-    if conn.is_remote():
-        return _normal_path(first) == _normal_path(second)
-    try:
-        return os.path.samefile(first, second)
-    except (OSError, ValueError):
-        return os.path.realpath(first) == os.path.realpath(second)
-
-
-def _is_host_device(path, remote):
-    """
-    True for a path under /dev, and on a local connection also for a link
-    to one and for a device node elsewhere: a directory pool lists both as
-    file volumes.
-    """
-    real = _normal_path(path) if remote else os.path.realpath(path)
-    if real == "/dev" or real.startswith("/dev/"):
-        return True
-    if remote:
-        return False
-    try:
-        mode = os.stat(real).st_mode
-    except OSError:
-        return False
-    return stat.S_ISBLK(mode) or stat.S_ISCHR(mode)
-
-
 def _device_text(path, is_disk):
     if is_disk:
         text = _(
@@ -708,7 +643,7 @@ def _storage_error(conn, path, role):
     """Translated reason why ``path`` is not safe or not usable, or None"""
     is_disk = role == ROLE_DISK
     remote = conn.is_remote()
-    vol = _volume_at(conn, path)
+    vol = volume_at(conn, path)
     if vol is not None:
         try:
             kind = vol.info()[0]
@@ -717,13 +652,13 @@ def _storage_error(conn, path, role):
             return _not_found_text(path, role)
         if kind != libvirt.VIR_STORAGE_VOL_FILE:
             return _volume_kind_text(path, kind)
-        return _device_text(path, is_disk) if _is_host_device(path, remote) else None
+        return _device_text(path, is_disk) if is_host_device(path, remote) else None
     if remote:
         return _(
             "'%(path)s' cannot be used. On a remote connection, the path must be a volume of an "
             "active storage pool."
         ) % {"path": path}
-    if _is_host_device(path, remote):
+    if is_host_device(path, remote):
         return _device_text(path, is_disk)
     try:
         mode = os.stat(path).st_mode
@@ -747,7 +682,7 @@ def storage_problems(conn, path, role):
     a device, also behind a link. On a remote connection only volumes are
     accepted. Reads only.
     """
-    path = _storage_path(conn, path)
+    path = storage_path(conn, path)
     message = _storage_error(conn, path, role) if path else _missing_text(role)
     return [_error(PAGE_MEDIA, _ROLE_FIELDS[role], message)] if message else []
 
@@ -761,7 +696,7 @@ def guest_storage_problems(guest, is_remote):
     problems = []
     for disk in guest.devices.disk:
         path = disk.get_source_path()
-        if disk.type == DeviceDisk.TYPE_FILE and not (path and _is_host_device(path, is_remote)):
+        if disk.type == DeviceDisk.TYPE_FILE and not (path and is_host_device(path, is_remote)):
             continue
         if disk.type in (DeviceDisk.TYPE_FILE, DeviceDisk.TYPE_BLOCK):
             problems.append(_device_text(path or disk.type, not disk.is_cdrom()))
@@ -774,77 +709,6 @@ def guest_storage_problems(guest, is_remote):
                 % {"path": path or disk.target, "type": disk.type}
             )
     return problems
-
-
-def _nested_files(guest):
-    """
-    The files behind the disk images of ``guest``: backing files, data files
-    and the target of a copy. libvirt adds them to the XML of a running VM.
-    """
-    nested = ET.fromstring(guest.get_xml()).iterfind("./devices/disk/*//source")
-    return [source.get("file") for source in nested]
-
-
-def _known_paths(conn, path, backing):
-    """
-    ``path`` and the other names that the VMs and the ``backing`` files have
-    for the same file: upstream compares only the text, and a VM can have the
-    image through a link or with extra slashes in the path.
-    """
-    candidates = list(backing)
-    for guest in conn.fetch_all_domains():
-        candidates += [guest.os.kernel, guest.os.initrd, guest.os.dtb]
-        candidates += [disk.get_source_path() for disk in guest.devices.disk]
-    paths = [path]
-    for other in candidates:
-        if other and other not in paths and _same_file(conn, path, other):
-            paths.append(other)
-    return paths
-
-
-def _volume_disk_users(conn, path):
-    """
-    The VMs that name ``path`` by its pool and volume. Such a disk has no
-    path while the volume is missing or the pool is not active.
-    """
-    folders = {pool.name: pool.target_path for pool in conn.fetch_all_pools()}
-    names = []
-    for guest in conn.fetch_all_domains():
-        for disk in guest.devices.disk:
-            folder = folders.get(disk.source.pool)
-            volume = disk.source.volume
-            if folder and volume and _same_file(conn, path, os.path.join(folder, volume)):
-                names.append(guest.name)
-    return names
-
-
-def disk_users(conn, path):
-    """
-    The DiskUsers of the disk image ``path``, or of the planned path of one.
-    An overlay outside the storage pools is found only through the XML of its
-    VM, which normally names the backing files only while the VM runs.
-    """
-    path = _storage_path(conn, path)
-    backing = list(DeviceDisk.get_volmap(conn))
-    for guest in conn.fetch_all_domains():
-        backing += _nested_files(guest)
-    names = []
-    is_backing_file = False
-    for known in _known_paths(conn, path, backing):
-        is_backing_file = is_backing_file or known in backing
-        names += DeviceDisk.path_in_use_by(conn, known)
-    names = _unique(names + _volume_disk_users(conn, path))
-    running = []
-    for name in names:
-        try:
-            if conn.lookupByName(name).isActive():
-                running.append(name)
-        except libvirt.libvirtError as e:
-            # Undefined since libvirt listed it. Any other error could hide
-            # a running VM.
-            if e.get_error_code() != libvirt.VIR_ERR_NO_DOMAIN:
-                raise
-    return DiskUsers(names, running, is_backing_file)
 
 
 def _shared_text(users, names):
@@ -1067,8 +931,9 @@ def _pool_gone_text(name):
 
 def _chosen_pool(conn, choices, facts):
     """
-    (PoolInfo, None) of the chosen pool, with the free space that it has now,
-    or (None, translated reason) when the new disk cannot go there.
+    (PoolInfo, None) of the chosen pool, with the folder and the free space
+    that it has now, or (None, translated reason) when the new disk cannot go
+    there.
     """
     name = choices.pool_name
     if not name:
@@ -1090,7 +955,8 @@ def _chosen_pool(conn, choices, facts):
             return None, _pool_changed_text(name)
         if not live.isActive():
             return None, _pool_gone_text(name)
-        return dataclasses.replace(pool, available=live.info()[3]), None
+        folder = StoragePool(conn, parsexml=live.XMLDesc(0)).target_path
+        return dataclasses.replace(pool, target_path=folder, available=live.info()[3]), None
     except libvirt.libvirtError as e:
         log.debug("Cannot look up the storage pool %s: %s", name, e)
         return None, _pool_gone_text(name)
@@ -1165,7 +1031,7 @@ def _plan_volume(conn, choices, facts):
 
 def _existing_disk_problems(conn, choices):
     problems = storage_problems(conn, choices.disk_path, ROLE_DISK)
-    path = _storage_path(conn, choices.disk_path)
+    path = storage_path(conn, choices.disk_path)
     if not path:
         return problems
     users = disk_users(conn, path)
@@ -1188,10 +1054,10 @@ def _same_file_problems(conn, choices):
     problems = []
     seen = []
     for field, path in chosen:
-        path = _storage_path(conn, path)
+        path = storage_path(conn, path)
         if not path:
             continue
-        if any(_same_file(conn, path, other) for other in seen):
+        if any(same_file(conn, path, other) for other in seen):
             message = _(
                 "'%(path)s' is chosen twice. The Windows ISO, the virtio-win ISO and the disk "
                 "must be different files."
@@ -1675,11 +1541,11 @@ def build_preview(conn, choices, facts, results, *, checker=None, hostfs=None):
     if gpu is None:
         plan_problems.append(_error(PAGE_GPU, "gpu_address", _gpu_error(choices, facts)))
 
-    windows_iso = _storage_path(conn, choices.install_iso)
-    virtio_win_iso = _storage_path(conn, choices.virtio_win_iso)
+    windows_iso = storage_path(conn, choices.install_iso)
+    virtio_win_iso = storage_path(conn, choices.virtio_win_iso)
     volume = disk_path = users = None
     if choices.disk_mode == DISK_EXISTING:
-        disk_path = _storage_path(conn, choices.disk_path)
+        disk_path = storage_path(conn, choices.disk_path)
         users = disk_users(conn, disk_path) if disk_path else None
     else:
         # The pool can have changed since the page check
@@ -1828,12 +1694,6 @@ def create_confirmation(preview):
     )
 
 
-def _is_within(path, folder):
-    path = _normal_path(path)
-    folder = _normal_path(folder)
-    return path == folder or path.startswith(os.path.join(folder, ""))
-
-
 def access_fix_confirmation(problems, pools):
     """
     The confirmation before fix_access(). ``pools`` are HostFacts.pools: the
@@ -1868,7 +1728,7 @@ def access_fix_confirmation(problems, pools):
     avoid = ["/dev"] + [folder for problem in problems for folder in problem.dirs]
     for pool in pools:
         path = pool.target_path
-        if pool.can_create_qcow2 and not any(_is_within(path, folder) for folder in avoid):
+        if pool.can_create_qcow2 and not any(is_within(path, folder) for folder in avoid):
             details.append(
                 _(
                     "Alternatively, copy the ISO or the disk image into the storage pool folder "

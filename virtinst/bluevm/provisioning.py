@@ -44,6 +44,7 @@ from ..devices import DeviceDisk, DeviceVideo
 from ..logger import log
 from . import hostcheck
 from .detect import VENDOR_NVIDIA, PCIAddress, sysfs_class_lookup, sysfs_driver_lookup
+from .diskusers import disk_users, is_host_device, same_file
 from .hostfs import local_hostfs
 from .profile import LOOKING_GLASS_SHMEM_NAME, is_bluevm_guest, marker_version, parse_guest
 
@@ -788,8 +789,8 @@ def _sata_cdroms(guest):
     return found
 
 
-def _same_path(first, second):
-    return bool(first and second) and os.path.normpath(first) == os.path.normpath(second)
+def _same_path(conn, first, second):
+    return bool(first and second) and same_file(conn, first, second)
 
 
 def _install_media(guest, options):
@@ -801,7 +802,7 @@ def _install_media(guest, options):
         pairs = []
         for role, path in wanted:
             for disk in cdroms:
-                if _same_path(disk.get_source_path(), path):
+                if _same_path(guest.conn, disk.get_source_path(), path):
                     pairs.append((role, disk))
                     break
     return [
@@ -1285,7 +1286,7 @@ def _attached_media(guest, record):
                 disk.is_cdrom()
                 and disk.bus == medium.bus
                 and disk.target == medium.target
-                and _same_path(disk.get_source_path(), medium.source)
+                and _same_path(guest.conn, disk.get_source_path(), medium.source)
             ):
                 attached.append(medium)
                 break
@@ -2102,17 +2103,6 @@ def _pci_items(guest, results, remote, hfs):
     return items
 
 
-def _under_dev(path, remote):
-    if not path:
-        return False
-    if path == "/dev" or path.startswith("/dev/"):
-        return True
-    if remote:
-        return False
-    real = os.path.realpath(path)
-    return real == "/dev" or real.startswith("/dev/")
-
-
 def _disk_items(guest, remote):
     items = []
     for disk in guest.devices.disk:
@@ -2121,7 +2111,7 @@ def _disk_items(guest, remote):
         if disk.read_only:
             continue
         path = disk.get_source_path()
-        if disk.type == DeviceDisk.TYPE_FILE and not _under_dev(path, remote):
+        if disk.type == DeviceDisk.TYPE_FILE and not (path and is_host_device(path, remote)):
             continue
         items.append(
             GateItem(
@@ -2762,23 +2752,42 @@ def _domain_gone(lookup, key):
 def _delete_created_volume(conn, created, name, disk_paths):
     """Delete the volume blueVM created when every condition holds; (deleted, notice)"""
     names = {"path": created.path, "name": name}
-    if not any(_same_path(created.path, path) for path in disk_paths):
+    if not any(_same_path(conn, created.path, path) for path in disk_paths):
         return False, _("blueVM kept the volume %(path)s: the VM's disk was another file.") % names
     if not _domain_gone(conn.lookupByName, name):
         return False, _("blueVM kept the volume %(path)s: a VM named '%(name)s' exists.") % names
-    users = [user for user in DeviceDisk.path_in_use_by(conn, created.path) if user != name]
+    try:
+        found = disk_users(conn, created.path, fresh=True)
+    except Exception as e:
+        # The VM is gone already, so every failure must still tell the user
+        # that the volume was kept
+        log.debug("Cannot search the users of %s", created.path, exc_info=True)
+        return False, _(
+            "blueVM kept the volume %(path)s: it could not check whether another VM uses it: "
+            "%(error)s"
+        ) % {"path": created.path, "error": e}
+    # The list of VMs can still have the deleted one for a moment
+    users = [user for user in found.names if user != name]
     if users:
         return False, _("blueVM kept the volume %(path)s: the VMs %(users)s use it.") % {
             "path": created.path,
             "users": ", ".join("'%s'" % user for user in users),
         }
+    if found.is_backing_file:
+        return (
+            False,
+            _("blueVM kept the volume %(path)s: it is the backing file of another disk image.")
+            % names,
+        )
     try:
         vol = conn.storagePoolLookupByName(created.pool).storageVolLookupByName(created.name)
         key = vol.key()
+        path = vol.path()
     except libvirt.libvirtError as e:
         log.debug("Volume lookup failed: %s", e)
         return False, _("blueVM kept the volume %(path)s: it was not found in its pool.") % names
-    if key != created.key:
+    # Also the path, because the checks above were made for it
+    if key != created.key or path != created.path:
         return (
             False,
             _("blueVM kept the volume %(path)s: it is not the volume blueVM created.") % names,
@@ -2823,8 +2832,9 @@ def discard_vm(conn, dom, record, *, delete_volume=False):
     rollback), only when the VM has no stored record or one that allows
     Start Over (_stored_record_allows_discard()). With ``delete_volume``,
     the volume blueVM created is deleted only when the VM used it, the VM
-    is gone, no other VM uses it and its key matches. Disk images the user
-    chose are never deleted.
+    is gone, disk_users() finds no other VM and no image built on it, and
+    its key and path match. Every doubt, also a libvirt error, keeps it.
+    Disk images the user chose are never deleted.
     """
     checked = require_bluevm_domain(conn, dom, record.uuid if record else None)
     if dom.isActive():
@@ -2974,7 +2984,7 @@ def plan_finalization(guest, record):
             if any(disk is other for other in planned):
                 continue
             source = disk.get_source_path()
-            if not source or _same_path(source, medium.source):
+            if not source or _same_path(guest.conn, source, medium.source):
                 planned.append(disk)
                 changes.append(DeviceChange(CHANGE_REMOVE_CDROM, disk, _cdrom_text(medium, source)))
             else:
