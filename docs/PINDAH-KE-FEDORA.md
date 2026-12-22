@@ -777,10 +777,10 @@ Setelah pesan pertama, Claude bekerja seperti di Windows. Rinciannya tidak diula
    Hasil checklist juga dipakai untuk bagian S13. Jangan pernah menjalankan `virsh nodedev-detach` ([alasannya](#libvirt-menyuruh-melepas-gpu-secara-manual)).
 6. **Uji passthrough pertama dan Windows 11.** Setelah checklist: VM Windows 11 lewat wizard, driver resmi NVIDIA di dalam VM, Looking Glass, dan pemeriksaan fitur keamanan Windows (Secure Boot, TPM, VBS, dan HVCI) ([daftar di PROGRESS](PROGRESS.md#rencana-kerja-sampai-pindah-ke-fedora)). Kabel monitor kedua ke RTX 3070 Ti baru dicolok setelah VFIO siap (lihat [Tahap 9](PANDUAN-DUALBOOT.md#langkah-bluevm-berikutnya)).
 
-Keputusan yang masih menunggumu ada di [Butuh keputusan pemilik](PROGRESS.md#butuh-keputusan-pemilik). Sampai kamu memutuskan, Claude memakai pilihan paling hati-hati yang tertulis di rancangan. Ada dua keputusan baru dari perpindahan ini:
+Keputusan yang masih menunggumu ada di [Butuh keputusan pemilik](PROGRESS.md#butuh-keputusan-pemilik). Sampai kamu memutuskan, Claude memakai pilihan paling hati-hati yang tertulis di rancangan. Dua keputusan dari perpindahan ini sudah dijawab pada 22 Desember 2026:
 
-- **Pemeriksaan otomatis GitHub yang gagal.** File `virtinst/bluevm/artifacts.py`, yang menunggu keputusanmu, membuat pemeriksaan gaya kode di GitHub gagal setiap kali ada push (kotak e-mail di [2.1](#21-yang-dikerjakan-claude)). Pilihannya: kecualikan file itu dari pemeriksaan, batasi atau matikan pemeriksaan otomatis di repo-mu, atau biarkan gagal. Sekalian putuskan apakah laporan cakupan tes boleh dikirim ke Codecov, layanan pihak ketiga yang dipakai pemeriksaan itu.
-- **Petunjuk awal di CLAUDE.md.** File itu masih menyuruh setiap sesi Claude mulai dari antrean T0–T5, yang sudah diputuskan tidak dikerjakan (lihat PROGRESS). Pilihannya: ubah petunjuk itu supaya sama dengan PROGRESS, atau biarkan. Sampai kamu memutuskan, Claude mengikuti PROGRESS dan bagian 5 ini.
+- **Pemeriksaan otomatis GitHub yang gagal.** File `virtinst/bluevm/artifacts.py` dikecualikan dari pemeriksaan gaya kode, tanpa mengubah isinya. Laporan cakupan tes boleh dikirim ke Codecov, layanan pihak ketiga yang dipakai pemeriksaan itu.
+- **Petunjuk awal di CLAUDE.md.** Dibiarkan. File itu masih menyuruh setiap sesi Claude mulai dari antrean T0–T5, yang sudah diputuskan tidak dikerjakan (lihat PROGRESS). Claude mengikuti PROGRESS dan bagian 5 ini, bukan antrean itu.
 
 ## 6. Ada masalah?
 

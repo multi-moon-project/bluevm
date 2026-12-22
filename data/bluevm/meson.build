@@ -1,9 +1,19 @@
 # blueVM: privileged entry point, polkit actions and runtime directories of bluevm-host.
 # The policy is English only: xgettext has no polkit ITS rules in the build environment.
+
+# The interpreter of bluevm-host, which may run as root: the system's /usr/bin/python3
+# whenever the Python that meson found is that file. A PATH with /usr/sbin first (root's,
+# and that of an RPM build in a container) finds /usr/sbin/python3, which no package
+# provides, so the package could not be installed; a virtual environment links to it too.
+bluevm_python = python3.full_path()
+if import('fs').is_samepath(bluevm_python, '/usr/bin/python3')
+  bluevm_python = '/usr/bin/python3'
+endif
+
 configure_file(
   input: 'bluevm-host.in',
   output: 'bluevm-host',
-  configuration: {'PYTHON': python3.full_path(), 'PKGDIR': pkgdir},
+  configuration: {'PYTHON': bluevm_python, 'PKGDIR': pkgdir},
   install: true,
   install_dir: bindir,
   install_mode: 'rwxr-xr-x',

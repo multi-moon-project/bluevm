@@ -309,7 +309,7 @@ def test_bluevm_registration_data_meson():
             "configure_file(",
             "input: 'bluevm-host.in',",
             "output: 'bluevm-host',",
-            "configuration: {'PYTHON': python3.full_path(), 'PKGDIR': pkgdir},",
+            "configuration: {'PYTHON': bluevm_python, 'PKGDIR': pkgdir},",
             "install: true,",
             "install_dir: bindir,",
             "install_mode: 'rwxr-xr-x',",
@@ -333,6 +333,17 @@ def test_bluevm_registration_data_meson():
     }
     for name in ("bluevm-host.in", "org.bluevm.host.policy.in", "bluevm.tmpfiles.conf"):
         assert os.path.isfile(os.path.join(TOPDIR, "data", "bluevm", name)), name
+    # The interpreter: never a /usr/sbin/python3 that only root's PATH finds,
+    # which no RPM provides and which made the package uninstallable
+    lines = [line.strip() for line in _read("data/bluevm/meson.build").splitlines()]
+    start = lines.index("bluevm_python = python3.full_path()")
+    assert lines[start : start + 4] == [
+        "bluevm_python = python3.full_path()",
+        "if import('fs').is_samepath(bluevm_python, '/usr/bin/python3')",
+        "bluevm_python = '/usr/bin/python3'",
+        "endif",
+    ]
+    assert start < lines.index("configuration: {'PYTHON': bluevm_python, 'PKGDIR': pkgdir},")
 
 
 def _meson_installs(relpath):

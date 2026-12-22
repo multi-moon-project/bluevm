@@ -1,4 +1,6 @@
 ---
+# blueVM: an unmaintained module that the owner keeps as it is (docs/PROGRESS.md)
+exclude: ^virtinst/bluevm/artifacts\.py$
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0
