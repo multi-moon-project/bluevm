@@ -179,10 +179,12 @@ virtinst/bluevm/cpulist.py
 virtinst/bluevm/detect.py
 virtinst/bluevm/hostcheck.py
 virtinst/bluevm/hostcli.py
+virtinst/bluevm/hostinspect.py
 virtinst/bluevm/hostrun.py
 virtinst/bluevm/plan.py
 virtinst/bluevm/profile.py
 virtinst/bluevm/provisioning.py
+virtinst/bluevm/setupcheck.py
 virtinst/bluevm/topology.py
 virtManager/bluevm/hostcheck.py
 virtManager/bluevm/menu.py

@@ -6,10 +6,12 @@ virtinst_bluevm_sources = files(
   'hostcheck.py',
   'hostcli.py',
   'hostfs.py',
+  'hostinspect.py',
   'hostrun.py',
   'plan.py',
   'profile.py',
   'provisioning.py',
+  'setupcheck.py',
   'topology.py',
 )
 

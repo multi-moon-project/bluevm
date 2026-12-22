@@ -611,6 +611,7 @@ def test_bluevm_hostcli_no_streams(tmp_path):
     cases = [(["check", "--setup-only"], 0), (["check"], 5), (["check", "--json"], 5)]
     for index, (argv, code) in enumerate(cases):
         env = fakes.make_env(tmp_path / str(index), stdout=None, stderr=None)
+        fakes.SysfsBuilder(env.root, env).reference_host()
         assert hostcli.main(argv, env=env) == code, argv
 
 
@@ -631,6 +632,7 @@ def check_demo_warning(_env, _conn):
 if sys.argv[3] == "warning":
     hostcli.CHECK_PROVIDERS.append(("__main__", "check_demo_warning"))
 env = fakes.make_env(sys.argv[2], stdout=sys.stdout, stderr=sys.stderr)
+fakes.SysfsBuilder(env.root, env).reference_host()
 sys.exit(hostcli.main(sys.argv[4:], env=env))
 """
 
@@ -783,7 +785,8 @@ def test_bluevm_hostcli_check_unprivileged(tmp_path):
     assert obj["complete_view"] is False
     code, out, _err = fakes.assert_read_only(env, ["check"])
     assert code == hostcli.EXIT_OK
-    assert out.splitlines()[-1] == "No problems found."
+    # What needs root is INFO, which the summary line counts
+    assert out.splitlines()[-1].startswith("No problems found, but ")
 
 
 def test_bluevm_hostcli_check_setup_only(tmp_path, monkeypatch):
@@ -792,7 +795,8 @@ def test_bluevm_hostcli_check_setup_only(tmp_path, monkeypatch):
     env = _env(tmp_path, connect=_refusing_connect(calls), call_with_deadline=deadline)
     code, out, err = fakes.assert_read_only(env, ["check", "--setup-only"])
     assert code == hostcli.EXIT_OK
-    assert out == "blueVM host check\n\nNo problems found.\n"
+    assert out.startswith("blueVM host check\n\n[")
+    assert out.splitlines()[-1].startswith("No problems found")
     assert err == ""
     monkeypatch.setattr(hostcli, "CHECK_PROVIDERS", [(__name__, "check_demo_info")])
     _PROVIDER_CALLS.clear()
@@ -1199,7 +1203,7 @@ def test_bluevm_hostcli_unexpected_errors(tmp_path, demo):
 
 def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
     setup = fakes.FakeProcessSetup()
-    env = fakes.make_env(tmp_path, process_setup=setup)
+    env = _env(tmp_path, process_setup=setup)
     os.chmod(_local(env, fakes.CODE_DIR), 0o777)
     code, out, err = fakes.run_cli(env, ["check", "--setup-only"])
     assert code == hostcli.EXIT_OK
@@ -1226,7 +1230,7 @@ def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
         ["--debug", "check", "--setup-only"],
     )
     for number, argv in enumerate(runs):
-        env = fakes.make_env(tmp_path / str(number), log_path=log_path)
+        env = _env(tmp_path / str(number), log_path=log_path)
         os.chmod(_local(env, fakes.CODE_DIR), 0o777)
         code, out, err = fakes.run_cli(env, argv)
         os.chmod(_local(env, fakes.CODE_DIR), 0o755)

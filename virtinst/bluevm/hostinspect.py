@@ -1,0 +1,1216 @@
+# Copyright (C) 2026 blueVM contributors
+#
+# This work is licensed under the GNU GPLv2 or later.
+# See the COPYING file in the top-level directory.
+
+"""
+Read-only inspection of the host for bluevm-host.
+
+Every function reads host files through a HostFS, or runs a read-only
+command through env.runner, and returns plain values or a snapshot class.
+Nothing here changes the host, and nothing decides what to change: that is
+the job of the planners, which take these snapshots.
+
+Functions that take ``env`` use what only root can read when the run is
+privileged. Without root they leave those fields None and say so; they read
+root-only paths with the strict HostFS methods only (section 3.9). A value
+from sysfs, procfs or a tool that does not have the expected form is
+skipped and logged, never passed on (section 10).
+
+docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.1, has the design.
+"""
+
+import os
+import re
+import shlex
+import stat
+
+from ..logger import log
+from . import hostcheck
+from . import hostrun
+from .detect import PCIAddress, PCIDeviceInfo
+from .hostrun import printable
+
+BACKEND_GRUBBY_BLS = "grubby-bls"
+# Why bluevm-host cannot change the boot configuration, in the order in
+# which BootSnapshot.reasons lists them; the first one is its backend
+REASON_OSTREE = "ostree"
+REASON_SDUBBY = "sdubby"
+REASON_UKI = "uki"
+REASON_KERNELOPTS = "kernelopts"
+REASON_NO_BLS = "no-bls"
+REASON_NO_GRUBBY = "no-grubby"
+REASON_NOT_RPM = "not-rpm"
+BACKEND_REASONS = (
+    REASON_OSTREE,
+    REASON_SDUBBY,
+    REASON_UKI,
+    REASON_KERNELOPTS,
+    REASON_NO_BLS,
+    REASON_NO_GRUBBY,
+    REASON_NOT_RPM,
+)
+
+# The packages that blueVM needs from the distribution
+LIBVIRT_PACKAGES = (
+    "libvirt-daemon-kvm",
+    "libvirt-daemon-config-network",
+    "edk2-ovmf",
+    "swtpm-tools",
+)
+
+# Processes that change packages or boot files themselves, and the services
+# that D-Bus starts and that may stay resident while idle. The kernel cuts
+# comm to 15 characters, so dnf5daemon-server has two names.
+BUSY_PACKAGE_MANAGERS = frozenset(
+    ["dnf", "dnf5", "dnf-3", "rpm", "yum", "kernel-install", "dracut", "grubby"]
+)
+PACKAGE_DAEMONS = frozenset(["packagekitd", "dnf5daemon-serv", "dnf5daemon-server"])
+
+# The domain that runs the qemu hook, and the label of the hook file
+VIRTQEMUD_TYPE = "virtqemud_t"
+VIRTQEMUD_CONTEXT = "system_u:system_r:virtqemud_t:s0"
+HOOK_CONTEXT = "system_u:object_r:virt_hook_t:s0"
+
+# The forms of the values that end up in paths, files and command lines
+# (section 10)
+_KVER_RE = re.compile(r"(?!-)[0-9A-Za-z._+~^-]{1,128}")
+MODULE_RE = re.compile(r"[a-z0-9_-]{1,64}")
+MODALIAS_RE = re.compile(r"pci:[0-9A-Za-z*]+")
+_PCI_ID_RE = re.compile(r"0x([0-9a-f]{4})")
+_PCI_CLASS_RE = re.compile(r"0x([0-9a-f]{6})")
+_NUMBER_RE = re.compile(r"[0-9]+")
+# "[D]": codespell takes the plain name for a typo
+_DRM_NODE_RE = re.compile(r"(?:card|render[D])[0-9]+")
+_CONNECTOR_RE = re.compile(r"(card[0-9]+)-([0-9A-Za-z-]+)")
+
+# grubby --info prints 'index=0' and 'kernel="..."' lines; a value may hold
+# quotes of its own
+_GRUBBY_INDEX_RE = re.compile(r"index=([0-9]{1,6})")
+_GRUBBY_FIELD_RE = re.compile(r'(kernel|args|root|initrd|title|id)="(.*)"')
+_GRUBBY_ANSWER_RE = re.compile(r"-?[0-9]{1,6}")
+_LIBVIRT_VERSION_RE = re.compile(r"\(libvirt\) ([0-9]{1,6})\.([0-9]{1,6})\.([0-9]{1,6})")
+_LOCKDOWN_RE = re.compile(r"\[([a-z]+)\]")
+
+_ACPI_TABLES = "/sys/firmware/acpi/tables/"
+_IOMMU_GROUPS = "/sys/kernel/iommu_groups"
+_PCI_DEVICES = "/sys/bus/pci/devices"
+_DRM_CLASS = "/sys/class/drm"
+_BLS_ENTRIES = "/boot/loader/entries"
+_UKI_DIR = "/boot/efi/EFI/Linux"
+_KERNEL_PREFIX = "vmlinuz-"
+_RESCUE_PREFIX = "0-rescue-"
+_SECURE_BOOT_VARIABLE = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+_CONTAINER_MARKERS = (
+    "/run/.containerenv",
+    "/run/.toolboxenv",
+    "/.dockerenv",
+    "/run/systemd/container",
+)
+# What the kernel command line and the shell split at; str.split() would
+# also split at spaces that are not ASCII
+_SPACES = " \t\n\r\x0b\x0c"
+
+# A command that cannot give an answer: missing, not trusted, failed, timed
+# out or not startable
+_COMMAND_ERRORS = (hostrun.CommandError, hostrun.ToolMissing, OSError)
+
+
+###########
+# Helpers #
+###########
+
+
+def _skipped(source, value):
+    """Report a host value that does not have the expected form"""
+    log.warning("Ignoring the unexpected value '%s' of %s", printable(value), source)
+
+
+def valid_kver(kver):
+    """True for a kernel version that may go into paths and command lines"""
+    return bool(_KVER_RE.fullmatch(kver)) and kver not in (".", "..")
+
+
+def _query(env, tool, *args):
+    """
+    The CommandResult of a read-only call of ``tool``, whatever its exit
+    status, or None when it cannot run
+    """
+    try:
+        return env.runner.run([hostrun.resolve_tool(env, tool)] + list(args), check=False)
+    except _COMMAND_ERRORS as e:
+        log.debug("No answer from %s: %s", tool, e)
+        return None
+
+
+def _pids(hostfs):
+    return sorted(int(name) for name in hostfs.listdir("/proc") if _NUMBER_RE.fullmatch(name))
+
+
+def _comm(hostfs, pid):
+    return hostfs.read_text("/proc/%d/comm" % pid)
+
+
+#################
+# CPU and IOMMU #
+#################
+
+
+def cpu_vendor(hostfs):
+    """ "amd", "intel" or "other", from /proc/cpuinfo"""
+    return hostcheck.parse_cpu_vendor(hostfs.read_text("/proc/cpuinfo"))
+
+
+class IOMMUState:
+    """
+    The IOMMU as sysfs shows it.
+
+    vendor: the CPU vendor, "amd", "intel" or "other".
+    firmware_table: the ACPI table that announces the IOMMU of that vendor,
+    "IVRS" or "DMAR"; for "other" the one that exists, or None.
+    table_present: True when the firmware has that table.
+    group_count: the number of IOMMU groups; 0 means that the IOMMU is off.
+    domain_types: {default domain type: number of groups}, for example
+    {"DMA-FQ": 11}.
+    units: the IOMMUs that the kernel drives, for example ["ivhd0"].
+    """
+
+    __slots__ = (
+        "vendor",
+        "firmware_table",
+        "table_present",
+        "group_count",
+        "domain_types",
+        "units",
+    )
+
+    def __init__(self, vendor, firmware_table, table_present, group_count, domain_types, units):
+        self.vendor = vendor
+        self.firmware_table = firmware_table
+        self.table_present = table_present
+        self.group_count = group_count
+        self.domain_types = domain_types
+        self.units = units
+
+
+def iommu_state(hostfs):
+    """The IOMMUState of the host"""
+    vendor = cpu_vendor(hostfs)
+    # Only root can read the tables, but anyone can see that they exist
+    present = [name for name in ("IVRS", "DMAR") if hostfs.exists(_ACPI_TABLES + name)]
+    table = {"amd": "IVRS", "intel": "DMAR"}.get(vendor)
+    if table is None and present:
+        table = present[0]
+    groups = [name for name in hostfs.listdir(_IOMMU_GROUPS) if _NUMBER_RE.fullmatch(name)]
+    domain_types = {}
+    for group in groups:
+        # Kernels before 5.11 have no type file
+        dtype = hostfs.read_text("%s/%s/type" % (_IOMMU_GROUPS, group))
+        if dtype:
+            domain_types[dtype] = domain_types.get(dtype, 0) + 1
+    return IOMMUState(
+        vendor,
+        table,
+        table in present,
+        len(groups),
+        dict(sorted(domain_types.items())),
+        hostfs.listdir("/sys/class/iommu"),
+    )
+
+
+#######################
+# Kernel command line #
+#######################
+
+
+def parse_cmdline(text):
+    """
+    The arguments of a kernel command line, split like the kernel does:
+    double quotes keep spaces together, and the quotes around a value or
+    around a whole argument are not part of it. 'a="b c" d' gives
+    ["a=b c", "d"].
+    """
+    args = []
+    arg = None
+    quoted = False
+    for char in text or "":
+        if char in _SPACES and not quoted:
+            if arg is not None:
+                args.append(arg)
+            arg = None
+            continue
+        if char == '"':
+            quoted = not quoted
+        arg = (arg or "") + char
+    if arg is not None:
+        args.append(arg)
+    return [_unquoted(arg) for arg in args]
+
+
+def _unquoted(arg):
+    """``arg`` without the quotes that next_arg() of the kernel drops"""
+    if arg.startswith('"'):
+        return arg[1:-1] if arg.endswith('"') and len(arg) > 1 else arg[1:]
+    key, sep, value = arg.partition("=")
+    if value.startswith('"'):
+        value = value[1:-1] if value.endswith('"') and len(value) > 1 else value[1:]
+    return key + sep + value
+
+
+def kernel_cmdline(hostfs):
+    """The arguments that the running kernel was started with"""
+    return parse_cmdline(hostfs.read_text("/proc/cmdline"))
+
+
+def etc_cmdline(hostfs):
+    """The arguments in /etc/kernel/cmdline, or None when it does not exist"""
+    text = hostfs.read_text("/etc/kernel/cmdline")
+    return None if text is None else parse_cmdline(text)
+
+
+def _shell_variables(hostfs, hostpath):
+    """
+    {name: value} of the assignments in a file of shell variables, quotes
+    removed and nothing expanded; None when the file is missing or a shell
+    could not read it either
+    """
+    text = hostfs.read_text(hostpath)
+    if text is None:
+        return None
+    try:
+        words = shlex.split(text.replace("\\\n", ""), comments=True)
+    except ValueError as e:
+        log.warning("Could not parse %s: %s", hostpath, e)
+        return None
+    pairs = [word.partition("=") for word in words]
+    return {name: value for name, sep, value in pairs if sep}
+
+
+def _grub_defaults(hostfs):
+    """The variables of /etc/default/grub, or None, and its GRUB_CMDLINE_LINUX arguments"""
+    variables = _shell_variables(hostfs, "/etc/default/grub")
+    if variables is None:
+        return None, None
+    return variables, parse_cmdline(variables.get("GRUB_CMDLINE_LINUX"))
+
+
+def grub_cmdline(hostfs):
+    """
+    The arguments of GRUB_CMDLINE_LINUX in /etc/default/grub, [] when the
+    file does not set it, or None without a readable file
+    """
+    return _grub_defaults(hostfs)[1]
+
+
+######################
+# Boot configuration #
+######################
+
+
+class BootEntry:
+    """
+    A boot entry as "grubby --info" prints it. args holds every argument,
+    also root=, which grubby prints on a line of its own. A field that
+    grubby did not print is None. initrd is the whole value and can hold a
+    second word such as $tuned_initrd.
+    """
+
+    __slots__ = ("index", "kernel", "args", "initrd", "title", "entry_id")
+
+    def __init__(self, index, kernel, args, initrd, title, entry_id):
+        self.index = index
+        self.kernel = kernel
+        self.args = args
+        self.initrd = initrd
+        self.title = title
+        self.entry_id = entry_id
+
+    def __repr__(self):
+        return "<BootEntry %s %s>" % (self.index, self.kernel)
+
+
+class RescueEntry:
+    """
+    The rescue kernel: its path, whether its own initramfs image exists,
+    and the id of the boot entry that starts it (None when no entry does,
+    or without root).
+    """
+
+    __slots__ = ("kernel", "image_exists", "entry_id")
+
+    def __init__(self, kernel, image_exists, entry_id):
+        self.kernel = kernel
+        self.image_exists = image_exists
+        self.entry_id = entry_id
+
+
+class KernelImage:
+    """
+    An installed kernel: its version, the path of its initramfs image,
+    whether that image exists, and its size in bytes (None without it)
+    """
+
+    __slots__ = ("kver", "image", "image_exists", "size")
+
+    def __init__(self, kver, image, image_exists, size):
+        self.kver = kver
+        self.image = image
+        self.image_exists = image_exists
+        self.size = size
+
+    def __repr__(self):
+        return "<KernelImage %s size=%s>" % (self.kver, self.size)
+
+
+class BootSnapshot:
+    """
+    How this host boots, and whether bluevm-host can change it.
+
+    backend: BACKEND_GRUBBY_BLS when it can, else the first of reasons.
+    reasons: the BACKEND_REASONS codes that apply; check "boot-backend"
+    shows them.
+    entries: list of BootEntry, the newest first, or None when they could
+    not be read.
+    default_index: the index of the default entry; it names one of
+    entries. None when that entry could not be read.
+    default_error: why default_index is None, for messages: "needs root",
+    the grubby call that failed with its error text, "index N names no
+    entry", or that grubby is missing or was not run on this boot setup.
+    None when default_index is set. It says nothing about the backend.
+    etc_kernel_cmdline: the arguments in /etc/kernel/cmdline, or None
+    without that file.
+    grub_cmdline_linux: the arguments of GRUB_CMDLINE_LINUX, or None
+    without a readable /etc/default/grub.
+    kernels: installed_kernels().
+    rescue: RescueEntry or None.
+    uki: True when unified kernel images are installed, False when not,
+    None when that could not be determined.
+    notes: translated sentences that say what could not be checked.
+    """
+
+    __slots__ = (
+        "backend",
+        "reasons",
+        "entries",
+        "default_index",
+        "etc_kernel_cmdline",
+        "grub_cmdline_linux",
+        "kernels",
+        "rescue",
+        "uki",
+        "default_error",
+        "notes",
+    )
+
+    def __init__(
+        self,
+        backend,
+        reasons,
+        entries,
+        default_index,
+        etc_kernel_cmdline,
+        grub_cmdline_linux,
+        kernels,
+        rescue,
+        uki,
+        default_error=None,
+        notes=(),
+    ):
+        self.backend = backend
+        self.reasons = list(reasons)
+        self.entries = entries
+        self.default_index = default_index
+        self.etc_kernel_cmdline = etc_kernel_cmdline
+        self.grub_cmdline_linux = grub_cmdline_linux
+        self.kernels = kernels
+        self.rescue = rescue
+        self.uki = uki
+        self.default_error = default_error
+        self.notes = list(notes)
+
+    def __repr__(self):
+        return "<BootSnapshot %s default=%s>" % (self.backend, self.default_index)
+
+
+def parse_grubby_info(text):
+    """The list of BootEntry in the output of "grubby --info=ALL" """
+    found = []
+    for line in (text or "").split("\n"):
+        index = _GRUBBY_INDEX_RE.fullmatch(line)
+        field = _GRUBBY_FIELD_RE.fullmatch(line)
+        if index:
+            found.append((int(index.group(1)), {}))
+        elif field and found:
+            found[-1][1].setdefault(field.group(1), field.group(2))
+        elif line.strip():
+            log.debug("Ignoring a line of grubby --info: %s", printable(line))
+    entries = []
+    for index, fields in found:
+        args = parse_cmdline(fields.get("args"))
+        if "root" in fields and not any(arg.startswith("root=") for arg in args):
+            args.insert(0, "root=" + fields["root"])
+        entries.append(
+            BootEntry(
+                index,
+                fields.get("kernel"),
+                args,
+                fields.get("initrd"),
+                fields.get("title"),
+                fields.get("id"),
+            )
+        )
+    return entries
+
+
+def _version_key(kver):
+    """A sort key that compares the numbers in a kernel version as numbers"""
+    parts = re.findall(r"[0-9]+|[^0-9]+", kver)
+    return [(1, int(part), "") if part.isdigit() else (0, 0, part) for part in parts]
+
+
+def _image_stat(hostfs, hostpath):
+    """lstat() of the regular file ``hostpath``, or None; works without root"""
+    try:
+        st = hostfs.lstat(hostpath)
+    except OSError:
+        return None
+    return st if stat.S_ISREG(st.st_mode) else None
+
+
+def kernel_present(hostfs, kver):
+    """True when the kernel ``kver`` is installed: its modules and its image in /boot"""
+    if not valid_kver(kver):
+        return False
+    return hostfs.exists("/lib/modules/%s/modules.dep" % kver) and hostfs.exists(
+        "/boot/vmlinuz-" + kver
+    )
+
+
+def _boot_kvers(hostfs, rescue=False):
+    """The versions of the /boot/vmlinuz-* files, of the rescue kernels or of all others"""
+    kvers = []
+    for name in hostfs.listdir("/boot"):
+        kver = name[len(_KERNEL_PREFIX) :]
+        if not name.startswith(_KERNEL_PREFIX) or kver.startswith(_RESCUE_PREFIX) != rescue:
+            continue
+        if valid_kver(kver):
+            kvers.append(kver)
+        else:
+            _skipped("/boot/vmlinuz-*", kver)
+    return kvers
+
+
+def installed_kernels(hostfs):
+    """
+    The installed kernels as a list of KernelImage, newest first by the
+    mtime of /boot/vmlinuz-<kver>, then by version. The rescue kernel is
+    not one of them.
+    """
+    found = []
+    for kver in _boot_kvers(hostfs):
+        if not kernel_present(hostfs, kver):
+            continue
+        try:
+            mtime = hostfs.lstat("/boot/vmlinuz-" + kver).st_mtime
+        except OSError as e:
+            log.debug("The kernel %s went away: %s", kver, e)
+            continue
+        image = "/boot/initramfs-%s.img" % kver
+        st = _image_stat(hostfs, image)
+        size = None if st is None else st.st_size
+        found.append((mtime, _version_key(kver), KernelImage(kver, image, st is not None, size)))
+    found.sort(key=lambda item: item[:2], reverse=True)
+    return [kernel for _mtime, _key, kernel in found]
+
+
+def _rescue_entry(hostfs, entries):
+    """The RescueEntry, the one that can boot when there are several, or None"""
+    found = []
+    for kver in _boot_kvers(hostfs, rescue=True):
+        kernel = "/boot/vmlinuz-" + kver
+        ids = [entry.entry_id for entry in entries or () if entry.kernel == kernel]
+        image = _image_stat(hostfs, "/boot/initramfs-%s.img" % kver)
+        found.append(RescueEntry(kernel, image is not None, ids[0] if ids else None))
+    # max() keeps the first of equal ones, and /boot is listed in name order
+    return max(
+        found, key=lambda rescue: (rescue.entry_id is not None, rescue.image_exists), default=None
+    )
+
+
+def _needs_root(what):
+    return _("Needs root to check: %(what)s.") % {"what": what}
+
+
+def _find_ukis(hostfs, notes):
+    """True or False for unified kernel images on the ESP, None (with a note) when unreadable"""
+    try:
+        names = hostfs.listdir_strict(_UKI_DIR)
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        notes.append(
+            _("Could not check for unified kernel images: %(error)s") % {"error": printable(e)}
+        )
+        return None
+    return any(name.lower().endswith(".efi") for name in names)
+
+
+def _uses_kernelopts(hostfs, entries, notes):
+    """
+    True when a boot entry takes its arguments from $kernelopts in grubenv:
+    grubby changes no such entry. "grubby --info" may print the value of
+    that variable instead, so the entry files are read too; one that cannot
+    be read gives a note.
+    """
+    if any("$kernelopts" in entry.args for entry in entries or ()):
+        return True
+    try:
+        for name in hostfs.listdir_strict(_BLS_ENTRIES):
+            if not name.endswith(".conf"):
+                continue
+            text = hostfs.read_bytes(_BLS_ENTRIES + "/" + name).decode("utf-8", errors="replace")
+            for line in text.split("\n"):
+                words = line.split()
+                if words[:1] == ["options"] and "$kernelopts" in words:
+                    return True
+    except OSError as e:
+        notes.append(
+            _("Could not check the boot entries for $kernelopts: %(error)s")
+            % {"error": printable(e)}
+        )
+    return False
+
+
+def _read_entries(env, grubby):
+    """(entries, default_index, default_error) from grubby, as root"""
+    try:
+        entries = parse_grubby_info(env.runner.run([grubby, "--info=ALL"]).stdout)
+    except _COMMAND_ERRORS as e:
+        return None, None, printable(e)
+    try:
+        answer = env.runner.run([grubby, "--default-index"]).stdout.strip()
+    except _COMMAND_ERRORS as e:
+        return entries, None, printable(e)
+    if not _GRUBBY_ANSWER_RE.fullmatch(answer):
+        error = _("grubby --default-index printed no index: '%(output)s'")
+        return entries, None, error % {"output": printable(answer)}
+    index = int(answer)
+    if index not in [entry.index for entry in entries]:
+        return entries, None, _("index %(index)d names no entry") % {"index": index}
+    return entries, index, None
+
+
+def _package_of(env, hostpath):
+    """The rpm package that owns ``hostpath``, or None"""
+    result = _query(env, "rpm", "-qf", "--qf", "%{NAME}", hostpath)
+    if result is None or result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def boot_snapshot(env):
+    """
+    The BootSnapshot of the host. Without root it runs no grubby: entries,
+    default_index and uki are None, and default_error and notes say why.
+    What root adds can only turn the backend into a refusal.
+    """
+    hostfs = env.hostfs
+    codes = set()
+    notes = []
+    if hostfs.exists("/run/ostree-booted"):
+        codes.add(REASON_OSTREE)
+
+    # GRUB's layout is "other"; "bls" is the one of systemd-boot
+    layout = (_shell_variables(hostfs, "/etc/kernel/install.conf") or {}).get("layout", "")
+    if layout in (REASON_OSTREE, REASON_UKI):
+        codes.add(layout)
+    elif layout not in ("", "auto", "other", "grub"):
+        codes.add(REASON_SDUBBY)
+
+    if layout == REASON_UKI:
+        uki = True
+    elif env.privileged:
+        uki = _find_ukis(hostfs, notes)
+    else:
+        uki = None
+        notes.append(_needs_root(_("unified kernel images in %(path)s") % {"path": _UKI_DIR}))
+    if uki:
+        codes.add(REASON_UKI)
+
+    grub_variables, grub_args = _grub_defaults(hostfs)
+    if (grub_variables or {}).get("GRUB_ENABLE_BLSCFG") != "true":
+        codes.add(REASON_NO_BLS)
+
+    grubby = missing = None
+    try:
+        grubby = hostrun.resolve_tool(env, "grubby")
+    except hostrun.ToolMissing as e:
+        codes.add(REASON_NO_GRUBBY)
+        missing = printable(e)
+    if grubby is not None:
+        # sdubby ships a grubby of its own for systemd-boot
+        owner = _package_of(env, grubby)
+        if owner == REASON_SDUBBY:
+            codes.add(REASON_SDUBBY)
+        elif owner != "grubby":
+            codes.add(REASON_NOT_RPM)
+
+    entries = default_index = None
+    other_tool = codes & {REASON_OSTREE, REASON_SDUBBY, REASON_NOT_RPM}
+    if not env.privileged:
+        default_error = _("needs root")
+        notes.append(_needs_root(_("the boot entries in %(path)s") % {"path": _BLS_ENTRIES}))
+    elif missing or other_tool:
+        # The entries are not grubby's, or this is not Fedora's grubby
+        default_error = missing or _("grubby was not run on this boot setup (%(reasons)s)") % {
+            "reasons": ", ".join(sorted(other_tool))
+        }
+    else:
+        entries, default_index, default_error = _read_entries(env, grubby)
+        if _uses_kernelopts(hostfs, entries, notes):
+            codes.add(REASON_KERNELOPTS)
+
+    reasons = [code for code in BACKEND_REASONS if code in codes]
+    return BootSnapshot(
+        reasons[0] if reasons else BACKEND_GRUBBY_BLS,
+        reasons,
+        entries,
+        default_index,
+        etc_cmdline(hostfs),
+        grub_args,
+        installed_kernels(hostfs),
+        _rescue_entry(hostfs, entries),
+        uki,
+        default_error,
+        notes,
+    )
+
+
+###############
+# PCI devices #
+###############
+
+
+class FunctionState:
+    """
+    One PCI function and what the host does with it.
+
+    address: PCIAddress. vendor_id, device_id and pci_class are ints, or
+    None when sysfs gives no valid value; iommu_group is an int or None.
+    driver: the name of the bound driver or None. module: the kernel module
+    of that driver, or None (built in, or not bound).
+    boot_vga: True, False or None for a function without that file.
+    drm_nodes: the names of its DRM nodes, for example ["card1"].
+    dev_nodes: the /dev/dri paths of those nodes that exist.
+    modalias: the validated modalias or None.
+    """
+
+    __slots__ = (
+        "address",
+        "vendor_id",
+        "device_id",
+        "pci_class",
+        "driver",
+        "module",
+        "boot_vga",
+        "drm_nodes",
+        "dev_nodes",
+        "iommu_group",
+        "modalias",
+    )
+
+    def __init__(
+        self,
+        address,
+        vendor_id,
+        device_id,
+        pci_class,
+        driver,
+        module,
+        boot_vga,
+        drm_nodes,
+        dev_nodes,
+        iommu_group,
+        modalias,
+    ):
+        self.address = address
+        self.vendor_id = vendor_id
+        self.device_id = device_id
+        self.pci_class = pci_class
+        self.driver = driver
+        self.module = module
+        self.boot_vga = boot_vga
+        self.drm_nodes = drm_nodes
+        self.dev_nodes = dev_nodes
+        self.iommu_group = iommu_group
+        self.modalias = modalias
+
+    def __repr__(self):
+        return "<FunctionState %s driver=%s>" % (self.address, self.driver)
+
+
+class Connector:
+    """
+    A display connector: its card ("card0"), its name ("HDMI-A-1"), its
+    status ("connected", "disconnected" or "unknown") and the PCIAddress of
+    the GPU, or None for a card that is not a PCI device
+    """
+
+    __slots__ = ("card", "name", "status", "address")
+
+    def __init__(self, card, name, status, address):
+        self.card = card
+        self.name = name
+        self.status = status
+        self.address = address
+
+    def __repr__(self):
+        return "<Connector %s-%s %s>" % (self.card, self.name, self.status)
+
+
+class Holder:
+    """A process that has the device node ``path`` open"""
+
+    __slots__ = ("pid", "comm", "path")
+
+    def __init__(self, pid, comm, path):
+        self.pid = pid
+        self.comm = comm
+        self.path = path
+
+    def __repr__(self):
+        return "<Holder %s %s %s>" % (self.pid, self.comm, self.path)
+
+
+def _pci_address(name):
+    """
+    The PCIAddress of the sysfs name ``name``, or None when it is not
+    exactly the text of one
+    """
+    try:
+        address = PCIAddress.from_string(name)
+    except ValueError:
+        return None
+    return address if str(address) == name else None
+
+
+def _group_members(hostfs, group):
+    """The PCIAddress list of an IOMMU group, which can hold other devices than PCI ones"""
+    names = hostfs.listdir("%s/%d/devices" % (_IOMMU_GROUPS, group))
+    return [address for address in map(_pci_address, names) if address is not None]
+
+
+def _read_hex(hostfs, hostpath, pattern):
+    """The number in a sysfs file such as "0x10de", or None"""
+    text = hostfs.read_text(hostpath)
+    if text is None:
+        return None
+    match = pattern.fullmatch(text)
+    if match is None:
+        _skipped(hostpath, text)
+        return None
+    return int(match.group(1), 16)
+
+
+def _pci_facts(hostfs, address):
+    """(vendor id, device id, class, driver, IOMMU group) of a PCI function"""
+    devdir = _PCI_DEVICES + "/" + str(address)
+    group = hostfs.readlink_basename(devdir + "/iommu_group") or ""
+    return (
+        _read_hex(hostfs, devdir + "/vendor", _PCI_ID_RE),
+        _read_hex(hostfs, devdir + "/device", _PCI_ID_RE),
+        _read_hex(hostfs, devdir + "/class", _PCI_CLASS_RE),
+        hostfs.readlink_basename(devdir + "/driver"),
+        int(group) if _NUMBER_RE.fullmatch(group) else None,
+    )
+
+
+def pci_devices(hostfs):
+    """
+    {PCIAddress: detect.PCIDeviceInfo} of every PCI function that sysfs
+    lists, in address order, for detect.gpus_from_devices(). sysfs has no
+    vendor and product names, so they are None.
+    """
+    members = {}
+    devices = {}
+    for name in hostfs.listdir(_PCI_DEVICES):
+        address = _pci_address(name)
+        if address is None:
+            _skipped(_PCI_DEVICES, name)
+            continue
+        vendor_id, device_id, pci_class, driver, group = _pci_facts(hostfs, address)
+        if group is not None and group not in members:
+            members[group] = _group_members(hostfs, group)
+        devices[address] = PCIDeviceInfo(
+            address.nodedev_name,
+            address,
+            vendor_id=vendor_id,
+            product_id=device_id,
+            pci_class=pci_class,
+            iommu_group=group,
+            iommu_members=members.get(group),
+            driver=driver,
+            driver_known=True,
+        )
+    return devices
+
+
+def function_state(hostfs, address):
+    """
+    The FunctionState of the PCI function ``address`` (a PCIAddress or its
+    text), or None when sysfs does not list it
+    """
+    address = PCIAddress.from_string(str(address))
+    devdir = _PCI_DEVICES + "/" + str(address)
+    if not hostfs.isdir(devdir):
+        return None
+    vendor_id, device_id, pci_class, driver, group = _pci_facts(hostfs, address)
+    module = hostfs.readlink_basename(devdir + "/driver/module")
+    if module is not None and not MODULE_RE.fullmatch(module):
+        _skipped(devdir + "/driver/module", module)
+        module = None
+    modalias = hostfs.read_text(devdir + "/modalias")
+    if modalias is not None and not MODALIAS_RE.fullmatch(modalias):
+        _skipped(devdir + "/modalias", modalias)
+        modalias = None
+    drm_nodes = [name for name in hostfs.listdir(devdir + "/drm") if _DRM_NODE_RE.fullmatch(name)]
+    dev_nodes = ["/dev/dri/" + name for name in drm_nodes]
+    return FunctionState(
+        address,
+        vendor_id,
+        device_id,
+        pci_class,
+        driver,
+        module,
+        {"1": True, "0": False}.get(hostfs.read_text(devdir + "/boot_vga")),
+        drm_nodes,
+        [path for path in dev_nodes if hostfs.exists(path)],
+        group,
+        modalias,
+    )
+
+
+def _card_address(hostfs, card):
+    """The PCI address of the GPU behind the DRM card ``card``, or None"""
+    try:
+        path = hostfs.resolve("%s/%s" % (_DRM_CLASS, card))
+    except (OSError, ValueError) as e:
+        log.debug("Could not find the device of %s: %s", card, e)
+        return None
+    # .../0000:0a:00.0/drm/card0
+    return _pci_address(os.path.basename(os.path.dirname(os.path.dirname(path))))
+
+
+def drm_connectors(hostfs):
+    """The display connectors of every GPU as a list of Connector"""
+    connectors = []
+    for entry in hostfs.listdir(_DRM_CLASS):
+        match = _CONNECTOR_RE.fullmatch(entry)
+        if match is None:
+            continue
+        card, name = match.groups()
+        status = hostfs.read_text("%s/%s/status" % (_DRM_CLASS, entry)) or "unknown"
+        connectors.append(Connector(card, name, status, _card_address(hostfs, card)))
+    return connectors
+
+
+def holders(env, dev_paths):
+    """
+    The processes that have one of the device nodes ``dev_paths`` open, as
+    a list of Holder, or None without root
+    """
+    if not env.privileged:
+        return None
+    wanted = set(dev_paths)
+    found = []
+    for pid in _pids(env.hostfs):
+        fd_dir = "/proc/%d/fd" % pid
+        opened = set()
+        try:
+            for name in env.hostfs.listdir_strict(fd_dir):
+                try:
+                    opened.add(env.hostfs.readlink(fd_dir + "/" + name))
+                except OSError:
+                    # Closed since the listing
+                    continue
+        except OSError as e:
+            # The process ended
+            log.debug("Could not list %s: %s", fd_dir, e)
+        for path in sorted(opened & wanted):
+            found.append(Holder(pid, _comm(env.hostfs, pid), path))
+    return found
+
+
+###########
+# SELinux #
+###########
+
+
+class AccessDecision:
+    """
+    Whether SELinux lets libvirt run the hook (hook_exec_access()).
+
+    allowed: every required permission is allowed.
+    denied: the others as "<class>:<perm>".
+    permissive: something is denied, and each denying domain is permissive,
+    so the hook runs anyway.
+    domain: the SELinux type that the hook runs in.
+    verified: that type is virtqemud_t. In a domain of its own the hook
+    needs more than these permissions, which bluevm-host cannot check.
+    """
+
+    __slots__ = ("allowed", "denied", "permissive", "domain", "verified")
+
+    def __init__(self, allowed, denied, permissive, domain, verified):
+        self.allowed = allowed
+        self.denied = denied
+        self.permissive = permissive
+        self.domain = domain
+        self.verified = verified
+
+    def __repr__(self):
+        return "<AccessDecision %s denied=%s permissive=%s verified=%s>" % (
+            self.domain,
+            self.denied,
+            self.permissive,
+            self.verified,
+        )
+
+
+def selinux_state(hostfs):
+    """
+    "enforcing", "permissive" or "disabled". Only a missing enforce file
+    means "disabled"; one that cannot be read or says something else counts
+    as "enforcing", so an unknown state is never taken for a disabled one.
+    """
+    try:
+        value = hostfs.read_bytes("/sys/fs/selinux/enforce").decode("ascii", errors="replace")
+    except FileNotFoundError:
+        return "disabled"
+    except OSError as e:
+        log.warning("Could not read the SELinux state, assuming enforcing: %s", e)
+        return "enforcing"
+    state = {"1": "enforcing", "0": "permissive"}.get(value.strip())
+    if state is None:
+        _skipped("/sys/fs/selinux/enforce", value)
+    return state or "enforcing"
+
+
+def _context_type(context):
+    """The type in an SELinux context, or None"""
+    fields = (context or "").split(":")
+    return fields[2] or None if len(fields) > 2 else None
+
+
+def hook_exec_access(env):
+    """
+    The AccessDecision for libvirt running its qemu hook, or None when the
+    policy gives no answer (the exec check of section 4.1)
+    """
+    caller, hook = VIRTQEMUD_CONTEXT, HOOK_CONTEXT
+    context = env.selinux_create(caller, hook, "process")
+    domain = _context_type(context)
+    if domain is None:
+        return None
+    verified = domain == VIRTQEMUD_TYPE
+    if verified:
+        # An exec that stays in the caller's domain needs execute_no_trans
+        needed = ("execute", "execute_no_trans", "read", "open", "getattr", "map")
+        queries = [(caller, hook, "file", needed)]
+    else:
+        queries = [
+            # libvirt looks at the script, and the kernel opens it with the
+            # credentials of the caller, before the transition
+            (caller, hook, "file", ("execute", "read", "open", "getattr")),
+            (caller, context, "process", ("transition",)),
+            (context, hook, "file", ("entrypoint", "read", "open", "getattr", "map")),
+            # The pipes with the domain XML and the messages: the kernel
+            # replaces a descriptor that the new domain may not use
+            (context, caller, "fd", ("use",)),
+            (context, caller, "fifo_file", ("read", "write")),
+        ]
+    denied = []
+    enforcing = False
+    for scon, tcon, tclass, perms in queries:
+        decision = env.selinux_access(scon, tcon, tclass, perms)
+        if decision is None:
+            return None
+        if decision.denied and not decision.permissive:
+            enforcing = True
+        for name in ["%s:%s" % (tclass, perm) for perm in decision.denied]:
+            if name not in denied:
+                denied.append(name)
+    return AccessDecision(not denied, denied, bool(denied) and not enforcing, domain, verified)
+
+
+#############################
+# Secure Boot and container #
+#############################
+
+
+class SecureBootState:
+    """
+    enabled: True, False or None (not started through UEFI, or not
+    readable). lockdown: the kernel lockdown mode, "none", "integrity" or
+    "confidentiality", or None.
+    """
+
+    __slots__ = ("enabled", "lockdown")
+
+    def __init__(self, enabled, lockdown):
+        self.enabled = enabled
+        self.lockdown = lockdown
+
+
+def secure_boot_state(hostfs):
+    """The SecureBootState of the host"""
+    enabled = None
+    try:
+        data = hostfs.read_bytes(_SECURE_BOOT_VARIABLE)
+    except OSError as e:
+        log.debug("Could not read the SecureBoot variable: %s", e)
+    else:
+        # 4 bytes of attributes, then the value
+        if len(data) == 5 and data[4] in (0, 1):
+            enabled = data[4] == 1
+        else:
+            _skipped(_SECURE_BOOT_VARIABLE, data.hex())
+    match = _LOCKDOWN_RE.search(hostfs.read_text("/sys/kernel/security/lockdown") or "")
+    return SecureBootState(enabled, match.group(1) if match else None)
+
+
+class ContainerState:
+    """
+    inside: True when this process runs in a container. evidence: the
+    marker files, and as root the environment of process 1, that show it.
+    """
+
+    __slots__ = ("inside", "evidence")
+
+    def __init__(self, inside, evidence):
+        self.inside = inside
+        self.evidence = evidence
+
+
+def container_state(env):
+    """The ContainerState of this process"""
+    evidence = [path for path in _CONTAINER_MARKERS if env.hostfs.exists(path)]
+    if env.privileged:
+        try:
+            environ = env.hostfs.read_bytes("/proc/1/environ")
+        except OSError as e:
+            log.debug("Could not read the environment of process 1: %s", e)
+            environ = b""
+        for item in environ.split(b"\0"):
+            # systemd takes an empty value for "not a container" too
+            if item.startswith(b"container=") and item != b"container=":
+                text = item.decode("utf-8", errors="replace")
+                evidence.append("%s in /proc/1/environ" % text)
+    return ContainerState(bool(evidence), evidence)
+
+
+##########################
+# Processes and services #
+##########################
+
+
+class PackageManagers:
+    """
+    The package managers that run now, each a (pid, comm, exe) tuple; exe
+    is None without root. busy: they change packages or boot files
+    themselves. daemons: background services that may be idle.
+    """
+
+    __slots__ = ("busy", "daemons")
+
+    def __init__(self, busy, daemons):
+        self.busy = busy
+        self.daemons = daemons
+
+    def __repr__(self):
+        return "<PackageManagers busy=%s daemons=%s>" % (self.busy, self.daemons)
+
+
+def package_managers(env):
+    """The running PackageManagers, found by comm and as root also by executable"""
+    busy = []
+    daemons = []
+    for pid in _pids(env.hostfs):
+        exe = None
+        if env.privileged:
+            try:
+                exe = env.hostfs.readlink("/proc/%d/exe" % pid)
+            except OSError:
+                # A kernel thread, or the process ended
+                pass
+        comm = _comm(env.hostfs, pid)
+        program = os.path.basename(exe or "")
+        if program.endswith(" (deleted)"):
+            # The running program was replaced, as by its own update
+            program = program[: -len(" (deleted)")]
+        names = {comm, program}
+        if names & BUSY_PACKAGE_MANAGERS:
+            busy.append((pid, comm, exe))
+        elif names & PACKAGE_DAEMONS:
+            daemons.append((pid, comm, exe))
+    return PackageManagers(busy, daemons)
+
+
+def _unit_is(env, verb, unit):
+    """Whether "systemctl is-..." says yes, or None when it gives no answer"""
+    result = _query(env, "systemctl", verb, unit)
+    return None if result is None else result.returncode == 0
+
+
+def service_state(env, unit):
+    """
+    (enabled, active) of the systemd unit ``unit``, each True or False, or
+    None when systemctl gives no answer
+    """
+    return _unit_is(env, "is-enabled", unit), _unit_is(env, "is-active", unit)
+
+
+def libvirt_version(env):
+    """The version of the libvirt daemon, for example (12, 6, 0), or None"""
+    for tool in ("virtqemud", "libvirtd"):
+        result = _query(env, tool, "--version")
+        match = _LIBVIRT_VERSION_RE.search(result.stdout) if result is not None else None
+        if match:
+            return tuple(int(part) for part in match.groups())
+    return None
+
+
+def libvirt_packages(env):
+    """{name: installed} for LIBVIRT_PACKAGES, or None when rpm gives no answer"""
+    installed = {}
+    for name in LIBVIRT_PACKAGES:
+        result = _query(env, "rpm", "-q", name)
+        if result is None:
+            return None
+        installed[name] = result.returncode == 0
+    return installed
+
+
+def libvirt_group(env):
+    """
+    (group_exists, user_in_group): whether the group libvirt exists, and
+    whether the user who asked for this run is in it
+    """
+    group = env.nss.group("libvirt")
+    if group is None:
+        return False, False
+    gid, members = group
+    user = env.nss.user_by_uid(env.requested_by_uid())
+    if user is None:
+        return True, False
+    name, primary_gid = user
+    return True, name in members or primary_gid == gid
+
+
+def boot_time(hostfs):
+    """When the host booted, in seconds since the epoch, or None"""
+    for line in (hostfs.read_text("/proc/stat") or "").splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0] == "btime" and _NUMBER_RE.fullmatch(fields[1]):
+            return int(fields[1])
+    return None

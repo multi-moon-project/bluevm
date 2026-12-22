@@ -366,6 +366,20 @@ def test_bluevm_fakes_simulators(tmp_path):
     assert env.runner.calls[-1] == [systemctl, "try-reload-or-restart", "virtqemud.service"]
 
 
+@pytest.mark.parametrize("call", ["--info=ALL", "--default-index"])
+def test_bluevm_fakes_grubby_needs_root(tmp_path, call):
+    # /boot/loader/entries is 0700, so the real grubby fails without root (T-NF-02)
+    for euid in (0, 1000):
+        env, _builder = _reference_env(tmp_path / str(euid), euid=euid)
+        result = env.runner.run([hostrun.resolve_tool(env, "grubby"), call], check=False)
+        if euid:
+            assert (result.returncode, result.stdout) == (1, "")
+            assert result.stderr == "grubby: /boot/loader/entries: Permission denied\n"
+        else:
+            assert (result.returncode, result.stderr) == (0, "")
+            assert result.stdout.startswith("index=0\n" if call == "--info=ALL" else "0\n")
+
+
 def test_bluevm_fakes_simple_fakes():
     nss = fakes.FakeNSS(users={1000: ("alice", 1000)}, groups={"libvirt": (980, ["bob", "alice"])})
     assert nss.user_by_uid(1000) == ("alice", 1000)

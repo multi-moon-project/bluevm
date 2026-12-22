@@ -59,7 +59,15 @@ SUBCOMMANDS = {
 # slice), in the order of section 4.2: (module, function), where
 # function(env, conn) returns a list of hostcheck.CheckResult. conn is None
 # with --setup-only or when libvirt cannot be reached.
-CHECK_PROVIDERS = []
+CHECK_PROVIDERS = [
+    ("virtinst.bluevm.setupcheck", "check_container"),
+    ("virtinst.bluevm.setupcheck", "check_boot_backend"),
+    ("virtinst.bluevm.setupcheck", "check_iommu_params"),
+    ("virtinst.bluevm.setupcheck", "check_selinux"),
+    ("virtinst.bluevm.setupcheck", "check_secure_boot"),
+    ("virtinst.bluevm.setupcheck", "check_libvirt_service"),
+    ("virtinst.bluevm.setupcheck", "check_tools"),
+]
 
 _BDF_RE = re.compile(r"([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]")
 _TXID_RE = re.compile(r"[0-9]{8}T[0-9]{6}Z-[a-z][a-z-]{2,30}-[0-9a-f]{4}")
