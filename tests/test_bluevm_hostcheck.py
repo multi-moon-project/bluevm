@@ -720,6 +720,62 @@ def test_no_iommu_files(tmp_path):
         assert "VT-d" in results[check_id].advice
 
 
+# /proc/interrupts of the reference PC, shortened: a chip of the chipset, one
+# of the IOMMU itself, two of devices, and a counter that belongs to no chip
+_REMAPPED = """\
+            CPU0       CPU1
+   0:        136          0  IR-IO-APIC                  2-edge      timer
+  25:          0          0  IOMMU-MSI                 368-edge      AMD-Vi0-Evt
+  28:          0          0  IR-PCI-MSI-0000:00:01.1     0-edge      PCIe PME, PCIe bwctrl
+  47:      25260         66  IR-PCI-MSIX-0000:07:00.3    0-edge      xhci_hcd
+ NMI:       5095       5560   Non-maskable interrupts
+"""
+_NOT_REMAPPED = _REMAPPED.replace("IR-", "")
+
+
+@pytest.mark.parametrize(
+    ("text", "remapped"),
+    [
+        (_REMAPPED, True),
+        (_NOT_REMAPPED, False),
+        # One is enough: the chips of the IOMMU itself never have the prefix
+        (_NOT_REMAPPED + "  48:  1  0  IR-PCI-MSIX-0000:01:00.0  0-edge  nvidia\n", True),
+        # Only the beginning of the name of a chip counts, not the driver
+        ("   7:  1  0  AIR-GPIO  3-edge  IR-receiver\n", False),
+        ("   7:  1  0  IO-APIC  7-edge  IR-IO-APIC\n", False),
+        # Nothing that has a chip
+        (None, None),
+        ("", None),
+        ("            CPU0\n NMI:  5  Non-maskable interrupts\n IR-1:  5  IR-IO-APIC\n", None),
+        ("   3:  1  0  None  3\n   4:  1  0  -  4\n   5:\n   6:  1  0\n", None),
+    ],
+)
+def test_parse_interrupt_remapping(text, remapped):
+    assert hostcheck.parse_interrupt_remapping(text) is remapped
+
+
+def test_interrupt_remapping(tmp_path):
+    # owner-04: the groups are there, and VFIO refuses every device
+    host = _FakeHost(tmp_path)
+    detail = _run(_kvm_conn(), host.hostfs)["iommu"].detail
+    host.write("/proc/interrupts", _REMAPPED)
+    result = _run(_kvm_conn(), host.hostfs)["iommu"]
+    assert (result.status, result.detail) == (OK, detail)
+
+    host.write("/proc/interrupts", _NOT_REMAPPED)
+    result = _run(_kvm_conn(), host.hostfs)["iommu"]
+    assert (result.status, result.title) == (ERROR, "IOMMU")
+    assert result.detail == "Interrupt remapping is off, so no PCI device can be given to a VM."
+    assert result.advice == (
+        "Update the firmware (BIOS) of the motherboard. If it worked before a kernel update, "
+        "choose the previous kernel in the boot menu."
+    )
+    # Without groups the IOMMU itself is off, which has another remedy
+    host.remove("/sys/kernel/iommu_groups")
+    result = _run(_kvm_conn(), host.hostfs)["iommu"]
+    assert (result.status, "no IOMMU groups" in result.detail) == (ERROR, True)
+
+
 def test_iommu_groups_dir_missing(tmp_path):
     host = _FakeHost(tmp_path)
     host.remove("/sys/kernel/iommu_groups")

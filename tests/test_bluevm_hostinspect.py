@@ -221,6 +221,14 @@ def test_bluevm_hostinspect_iommu_state(tmp_path):
     assert state.group_count == 11
     assert state.domain_types == {"DMA-FQ": 8, "identity": 2}
 
+    # VFIO needs more than the groups (owner-04)
+    assert state.remaps_interrupts is True
+    builder.interrupts(remapped=False)
+    state = hostinspect.iommu_state(env.hostfs)
+    assert (state.group_count, state.remaps_interrupts) == (11, False)
+    builder.remove("/proc/interrupts")
+    assert hostinspect.iommu_state(env.hostfs).remaps_interrupts is None
+
 
 @pytest.mark.parametrize(
     ("vendor", "tables", "expected"),

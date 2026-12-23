@@ -344,10 +344,36 @@ def _iommu_advice(vendor=None):
     )
 
 
+def parse_interrupt_remapping(text):
+    """
+    Whether the IOMMU remaps interrupts, from /proc/interrupts ``text``:
+    only then the names of interrupt chips start with "IR-". None when the
+    text names no chip.
+    """
+    chips = []
+    for line in (text or "").splitlines():
+        label, _sep, rest = line.partition(":")
+        if not label.strip().isdigit():
+            # The header, or a counter that no chip has, such as NMI
+            continue
+        # After one number for each CPU; "None" and "-" stand for no chip
+        chip = next((word for word in rest.split() if not word.isdigit()), "None")
+        if chip not in ("None", "-"):
+            chips.append(chip)
+    return any(chip.startswith("IR-") for chip in chips) if chips else None
+
+
 def _check_iommu(ctx):
     if ctx.hostfs is not None:
         count = len(ctx.hostfs.listdir("/sys/kernel/iommu_groups"))
         if count:
+            if parse_interrupt_remapping(ctx.hostfs.read_text("/proc/interrupts")) is False:
+                detail = _("Interrupt remapping is off, so no PCI device can be given to a VM.")
+                advice = _(
+                    "Update the firmware (BIOS) of the motherboard. If it worked before a kernel "
+                    "update, choose the previous kernel in the boot menu."
+                )
+                return STATUS_ERROR, detail, advice
             detail = ngettext(
                 "The kernel reports %(count)d IOMMU group.",
                 "The kernel reports %(count)d IOMMU groups.",

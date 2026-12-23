@@ -33,7 +33,9 @@ from virtinst import log
 from virtinst.bluevm import hostcheck
 from virtinst.bluevm import hostclient
 from virtinst.bluevm import hostcli
+from virtinst.bluevm import txn
 from virtinst.bluevm.hostcheck import status_text
+from virtinst.bluevm.hostfs import HostFS
 from virtinst.bluevm.hostrun import printable
 
 from ..baseclass import vmmGObjectUI
@@ -260,7 +262,32 @@ def _finished_answer(fix, outcome):
     if fix.command != "rollback" or not outcome or outcome["state"] != "applied":
         return None
     message = _("bluevm-host has finished this change in the meantime. There is nothing to undo.")
-    return Answer(hostcheck.STATUS_OK, message, ran=True)
+    # With a correct journal the command would offer to undo the change
+    text = _correct_list_text(fix) if _listed_as_open(fix.args[-1]) else ""
+    return Answer(hostcheck.STATUS_OK, message, text, ran=True)
+
+
+def _listed_as_open(txid):
+    """
+    Whether the journal, which the Host Check page reads, still has ``txid``
+    as unfinished: the computer went off before bluevm-host wrote it, for
+    example, and no dry run corrects it.
+    """
+    try:
+        entries = hostclient.read_history(HostFS())
+    except txn.JournalUnreadable as e:
+        log.debug("No unfinished change can be seen: %s", e)
+        return False
+    return any(entry["txid"] == txid and entry["state"] in txn.OPEN_STATES for entry in entries)
+
+
+def _correct_list_text(fix):
+    """What helps when the page still lists a change that no longer has to be undone"""
+    hint = _(
+        "If the Host Check still lists this change as unfinished, run this command in a "
+        "terminal. It corrects the list and changes nothing else:"
+    )
+    return "%s\n  sudo bluevm-host rollback %s" % (hint, fix.args[-1])
 
 
 def _preview_answer(fix, data):
@@ -277,13 +304,8 @@ def _preview_answer(fix, data):
         message = _("There is nothing left to undo.")
         answer = Answer(hostcheck.STATUS_OK, message, _result_text(outcome))
     if plan is None or outcome["state"] is None:
-        # No record is left to undo. The journal, which the page reads, may
-        # not say so yet after a crash, and no dry run corrects it.
-        hint = _(
-            "If the Host Check still lists this change as unfinished, run this command in a "
-            "terminal. It corrects the list:"
-        )
-        answer.text += "\n\n%s\n  sudo bluevm-host rollback %s" % (hint, fix.args[-1])
+        # No record is left to undo, and the journal may not say so yet
+        answer.text += "\n\n" + _correct_list_text(fix)
         answer.ran = True
     return answer
 

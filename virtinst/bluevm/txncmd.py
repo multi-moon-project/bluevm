@@ -123,10 +123,16 @@ def _entry_json(entry, pending):
     return obj
 
 
+def _no_change_text():
+    # Somebody may have deleted the records, and huge pages never have one
+    return _("No change is recorded.")
+
+
 def _list_lines(entries, pending):
     """The table of "history", newest transaction first"""
     if not entries:
-        return [_("bluevm-host has not changed this host yet.")]
+        pages = _("Reserved huge pages are shown by 'bluevm-host hugepages status'.")
+        return ["%s %s" % (_no_change_text(), pages)]
     rows = [(_("TXID"), _("OPERATION"), _("STATE"), _("CREATED"), _("REBOOT"))]
     for entry in reversed(entries):
         restart = _("pending") if entry["txid"] in pending else ""
@@ -272,7 +278,7 @@ def _rollback_arguments(parser):
     which.add_argument(
         "--last",
         action="store_true",
-        help=_("The newest transaction that is applied or unfinished"),
+        help=_("The newest unfinished transaction, or without one the newest applied one"),
     )
     parser.add_argument(
         "--abandon",
@@ -294,9 +300,15 @@ def _rollback_arguments(parser):
 
 
 def _newest_txid(entries):
-    """The transaction of --last, or None"""
-    states = txn.OPEN_STATES + ("applied",)
-    return max((entry["txid"] for entry in entries if entry["state"] in states), default=None)
+    """
+    The transaction of --last, or None. An unfinished one comes first: as
+    long as there is one, no applied one can be undone.
+    """
+    for states in (txn.OPEN_STATES, ("applied",)):
+        found = [entry["txid"] for entry in entries if entry["state"] in states]
+        if found:
+            return max(found)
+    return None
 
 
 def _nothing_to_undo(entries):
@@ -312,19 +324,41 @@ def _nothing_to_undo(entries):
     return messages
 
 
+def _title_lines(entry):
+    """The line above the plan of a rollback: which change it undoes, and when that was made"""
+    names = {"txid": entry["txid"], "operation": entry["operation"]}
+    if entry["state"] in txn.OPEN_STATES:
+        text = _("Roll back %(txid)s (%(operation)s, started %(time)s, not finished):")
+        names["time"] = txn.local_time(entry["created"])
+    elif entry["state"] == "applied":
+        text = _("Roll back %(txid)s (%(operation)s, applied %(time)s):")
+        names["time"] = txn.local_time(txn.last_change(entry) or entry["created"])
+    else:
+        # The refusal of an invalid record names it, and nobody knows more
+        return []
+    return [text % names]
+
+
 def run_rollback(env, args, out):
     """
     bluevm-host rollback: the preview, the confirmation and the result of
     txn.rollback() or txn.abandon()
     """
     obj = hostcli.json_base(env, "rollback", args)
+    obj["transaction"] = None
     obj["plan"] = None
     obj["result"] = None
     refusal = []
 
-    def show(plan):
+    def show(plan, silent=False):
         obj["plan"] = hostcli.plan_json(plan)
-        for line in hostcli.plan_lines(plan):
+        lines = hostcli.plan_lines(plan)
+        if plan.entry is not None:
+            pending = txn.restart_pending([plan.entry], boot_time(env))
+            obj["transaction"] = _entry_json(plan.entry, {entry["txid"] for entry in pending})
+            if not args.abandon:
+                lines = _title_lines(plan.entry) + lines
+        for line in [] if silent else lines:
             out.line(line)
 
     def confirm(plan):
@@ -347,7 +381,11 @@ def run_rollback(env, args, out):
 
     result = _rollback_result(env, args, confirm)
     if result.plan is not None:
-        show(result.plan)
+        show(result.plan, silent=result.finished_meanwhile)
+    shown = not (args.json or args.expect_plan or result.finished_meanwhile)
+    if shown and result.exit_code == hostcli.EXIT_PLAN_CHANGED:
+        # The engine does not know what the terminal shows
+        result.messages = [txn.plan_changed_text(result.plan, shown)]
     obj["result"] = hostcli.result_json(result)
     obj["exit"] = result.exit_code
     messages = refusal or result.messages
@@ -397,10 +435,12 @@ def check_transactions(env, _conn):
         detail = _("Needs root to check: %(error)s") % {"error": e}
         return [_result(hostcheck.STATUS_INFO, title, detail)]
     if not entries:
-        detail = _("bluevm-host has not changed this host yet.")
-        return [_result(hostcheck.STATUS_INFO, title, detail, note=True)]
-    results = [_problem(entry) for entry in reversed(entries)]
-    results += [_restart(entry) for entry in txn.restart_pending(entries, boot_time(env))]
+        return [_result(hostcheck.STATUS_INFO, title, _no_change_text(), note=True)]
+    results = [_problem(entry, entries) for entry in reversed(entries)]
+    if not any(entry["state"] in txn.OPEN_STATES for entry in entries):
+        # Until the unfinished change is undone, the computer would start
+        # with one half of it
+        results += [_restart(entry) for entry in txn.restart_pending(entries, boot_time(env))]
     results += [_closed(entry) for entry in reversed(entries)]
     results = [result for result in results if result is not None]
     if not results:
@@ -425,17 +465,25 @@ def _result(status, title, detail, advice=None, action=None, note=False):
     )
 
 
-def _problem(entry):
+def _still_works_text(entries):
+    """What an unfinished change does not block"""
+    commands = ", ".join(txn.usable_exits(entries))
+    if not commands:
+        return _("Only the hugepages commands work until this change is undone.")
+    return _("Only %(commands)s and the hugepages commands work until this change is undone.") % {
+        "commands": commands
+    }
+
+
+def _problem(entry, entries):
     """An ERROR for a transaction that blocks other changes, or None"""
     names = {name: entry[name] for name in ("txid", "operation", "state")}
     if entry["state"] in txn.OPEN_STATES:
+        running = _("If bluevm-host is still running, wait until it has finished.")
         return _result(
             hostcheck.STATUS_ERROR,
             _("Unfinished change %(txid)s (%(operation)s, %(state)s)") % names,
-            _(
-                "bluevm-host makes no other change until this one is undone. If bluevm-host is "
-                "still running, wait until it has finished."
-            ),
+            _still_works_text(entries) + " " + running,
             _(
                 "Run 'sudo bluevm-host rollback %(txid)s', or after a repair by hand "
                 "'sudo bluevm-host rollback %(txid)s --abandon'."
@@ -475,6 +523,5 @@ def _closed(entry):
         return _result(hostcheck.STATUS_INFO, title, _("There is nothing to undo."), note=True)
     if entry["state"] == "lost":
         title = _("The record of %(txid)s is missing") % names
-        detail = _("See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md.")
-        return _result(hostcheck.STATUS_INFO, title, detail)
+        return _result(hostcheck.STATUS_INFO, title, txn.removal_guide_text())
     return None

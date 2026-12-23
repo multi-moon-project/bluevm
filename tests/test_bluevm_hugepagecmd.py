@@ -20,6 +20,7 @@ import fcntl
 import fractions
 import functools
 import io
+import itertools
 import os
 import re
 import signal
@@ -1343,22 +1344,41 @@ def test_bluevm_hugepagecmd_alloc_twice_at_once(host):
     assert not host.io.writes
 
 
-def test_bluevm_hugepagecmd_alloc_plan_changed(host):
+@pytest.mark.parametrize("refused", [False, True])
+def test_bluevm_hugepagecmd_alloc_plan_changed(host, refused):
     # Nothing on a real host changes what was asked for; the check is there
     # all the same
     def other_default():
         host.builder.hugepage_pool(GIB_PAGE)
-        host.builder.meminfo(32 * GIB, 28 * GIB, GIB_PAGE)
+        host.builder.meminfo(32 * GIB, (5 if refused else 28) * GIB, GIB_PAGE)
         host.mount("pagesize=1G", "pagesize=2M")
 
-    digest = host.plan(*BALANCED)["digest"]
+    message = "Something changed while this command waited; nothing was changed."
+    again = " The plan above is the new one: run the command again to apply it."
     host.busy(other_default)
-    obj = host.json(*BALANCED, "-y", "--expect-plan", digest)
-    assert obj["exit"] == hostcli.EXIT_PLAN_CHANGED
-    assert obj["plan"]["digest"] != digest
-    assert obj["result"]["messages"] == [
-        "The plan is not the expected one any more; nothing was changed."
-    ]
+    # The terminal has the new plan. Only one that is not refused can be applied.
+    code, out, _err = host.run(*BALANCED, "-y")
+    assert code == hostcli.EXIT_PLAN_CHANGED
+    assert out.count("bluevm-host will make these changes:") == (1 if refused else 2)
+    assert out.splitlines()[-1] == message + ("" if refused else again)
+    # With the digest of the old plan it would end like this again, and with
+    # --json there is no plan above
+    for expect, as_json in ((True, False), (False, True), (True, True)):
+        host.builder.remove("/sys/kernel/mm/hugepages/hugepages-%dkB" % GIB_PAGE)
+        host.builder.meminfo(32 * GIB, 28 * GIB)
+        host.mount("pagesize=2M")
+        digest = host.plan(*BALANCED)["digest"]
+        host.busy(other_default)
+        argv = [*BALANCED, "-y"] + ["--expect-plan", digest] * expect
+        if as_json:
+            obj = host.json(*argv)
+            assert obj["exit"] == hostcli.EXIT_PLAN_CHANGED
+            assert obj["plan"]["digest"] != digest
+            assert obj["result"]["messages"] == [message]
+        else:
+            code, out, _err = host.run(*argv)
+            assert code == hostcli.EXIT_PLAN_CHANGED
+            assert out.splitlines()[-1] == message
     assert host.states() == {}
     assert not host.io.writes
 
@@ -2993,6 +3013,7 @@ def test_bluevm_hugepagecmd_check_capacity_ledgers(tmp_path):
         "right now, or interrupted)",
     ]
     # The memory of the VM that runs is why a second one would not start
+    host.ledger.delete(FOURTH)
     host.builder.meminfo(64 * GIB, 17 * GIB)
     (result,) = _capacity(host, host.libvirt)
     assert result.status == "warning"
@@ -3002,6 +3023,96 @@ def test_bluevm_hugepagecmd_check_capacity_ledgers(tmp_path):
         "In use now, for example by a running VM: 12288 pages of 2 MiB.",
         "VM 'win11' runs now.",
     ]
+
+
+def test_bluevm_hugepagecmd_check_capacity_stale(host):
+    # owner-07: QEMU went without a word to the hook, whose ledger still says
+    # "running". Every other program misses that memory, and the command that
+    # the check names returns it.
+    stale = {"needed": DEFAULT_PAGES, "added": DEFAULT_PAGES, "target": DEFAULT_PAGES}
+    host.builder.hugepage_pool(GIB_PAGE, 2, 2)
+    host.builder.hugepage_pool(SIZE, DEFAULT_PAGES, DEFAULT_PAGES)
+    # One VM is not even defined any more
+    host.save(entry(**stale), entry(OTHER, page_kib=GIB_PAGE, needed=2, added=2, target=2))
+    host.libvirt.domains = [FakeDomain(UUID, "win11")]
+    main, warning = _capacity(host, host.libvirt)
+    assert (main.status, main.advice) == ("ok", None)
+    # Its next start would use them
+    assert main.detail == FITS[24].replace("Default profile (24 GiB)", "VM 'win11'").replace(
+        "3.5 GiB stay", "27.5 GiB stay"
+    )
+    assert (warning.status, warning.note) == ("warning", False)
+    assert warning.title == "Huge pages of a VM that does not run are still reserved"
+    assert warning.detail.split("\n") == [
+        "VM 'win11' (%s) does not run, but 24 GiB of memory (12288 pages of 2 MiB) is still "
+        "reserved for it." % UUID,
+        "VM %s does not run, but 2 GiB of memory (2 pages of 1 GiB) is still reserved for it."
+        % OTHER,
+    ]
+    command = "sudo bluevm-host hugepages free --stale"
+    assert warning.advice == "Run '%s' to return this memory." % command
+    assert host.run(*command.split()[3:], "-y")[0] == 0
+    assert (host.states(), host.pool(), host.pool(GIB_PAGE)) == ({}, (0, 0, 0), (0, 0, 0))
+    assert [result.status for result in _capacity(host, host.libvirt)] == ["ok"]
+
+
+@pytest.mark.parametrize("answer", ["none", "error", "timeout"])
+def test_bluevm_hugepagecmd_check_capacity_unknown_state(tmp_path, answer):
+    # Without an answer of libvirt nobody knows whether the VM runs, and the
+    # word of the ledger may be an old one. An operation has its own state.
+    kwargs = {"call_with_deadline": _Deadline(1)} if answer == "timeout" else {}
+    host = Host(tmp_path, **kwargs)
+    host.builder.hugepage_pool(SIZE, 300, 300)
+    host.save(
+        entry(),
+        entry(OTHER, state="starting", created=1000.0, page_kib=GIB_PAGE),
+        entry(THIRD, state="releasing", pool_at_release=300),
+        manual_entry(),
+    )
+    host.libvirt.error = (0, _error(libvirt.VIR_ERR_RPC))
+    (result,) = _capacity(host, None if answer == "none" else host.libvirt)
+    assert result.status == ("ok" if answer == "none" else "info")
+    assert result.detail.split("\n")[2:6] == [
+        "Reserved for VM %s: 100 pages of 2 MiB" % UUID,
+        "Reserved for VM %s: 100 pages of 1 GiB" % OTHER,
+        "Added for VM %s: 100 pages of 2 MiB, releasing (in progress right now, or interrupted)"
+        % THIRD,
+        "Added for 'bluevm-host hugepages alloc': 100 pages of 2 MiB, allocated",
+    ]
+
+
+def test_bluevm_hugepagecmd_check_capacity_stale_agrees(tmp_path):
+    # The check warns of exactly the pages that "free --stale" would return
+    # now, and says "running" of no VM that libvirt does not list
+    cases = itertools.product(
+        # An operation that is interrupted, a start that is over or not
+        [("running", 100.0), ("starting", 100.0), ("starting", 100.5), ("releasing", 100.0)],
+        # Its pages, whether it runs, and what a VM that starts now needs
+        (0, 100),
+        (False, True),
+        (None, SIZE, GIB_PAGE),
+    )
+    found = set()
+    for number, case in enumerate(cases):
+        (state, created), added, active, other = case
+        host = Host(tmp_path / str(number))
+        host.builder.hugepage_pool(SIZE, 200, 200)
+        at_release = 200 if state == "releasing" else None
+        host.save(entry(state=state, created=created, added=added, pool_at_release=at_release))
+        if other:
+            host.save(entry(OTHER, state="starting", created=999.0, page_kib=other))
+        host.libvirt.domains = [FakeDomain(UUID, "win11", active=active)]
+        results = _capacity(host, host.libvirt)
+        text = "\n".join(result.detail for result in results)
+        warned = "VM 'win11' (%s) does not run, but 200 MiB" % UUID in text
+        [details] = [change["details"] for change in host.plan(*STALE)["changes"]]
+        returned = "VM 'win11' (%s) does not run: return 100 pages of 2 MiB" % UUID in details
+        assert warned == returned == (len(results) == 2), case
+        # Once, in one of the results
+        assert text.count(UUID) == 1, case
+        assert active or (", running" in text) is False, case
+        found.add(warned)
+    assert found == {False, True}
 
 
 def test_bluevm_hugepagecmd_check_capacity_starting(tmp_path):
@@ -3184,7 +3295,7 @@ def _strings(value, key=None):
 # The keys of the texts for people; everything else is for programs
 TEXT_KEYS = {"summary", "details", "notes", "warnings", "message", "messages", "advice"}
 # What a text may have in it that is no language: units, commands, states
-WORDS = set("KiB MiB GiB s sudo bluevm host hugepages alloc free check".split())
+WORDS = set("KiB MiB GiB s sudo bluevm host hugepages alloc free stale check".split())
 WORDS |= {"starting", "allocating", "running", "releasing", "allocated"}
 WORDS |= {"profile", "default", "balanced"}
 

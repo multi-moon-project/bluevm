@@ -205,6 +205,8 @@ class IOMMUState:
     domain_types: {default domain type: number of groups}, for example
     {"DMA-FQ": 11}.
     units: the IOMMUs that the kernel drives, for example ["ivhd0"].
+    remaps_interrupts: False means that VFIO refuses every device; None when
+    /proc/interrupts does not tell.
     """
 
     __slots__ = (
@@ -214,15 +216,26 @@ class IOMMUState:
         "group_count",
         "domain_types",
         "units",
+        "remaps_interrupts",
     )
 
-    def __init__(self, vendor, firmware_table, table_present, group_count, domain_types, units):
+    def __init__(
+        self,
+        vendor,
+        firmware_table,
+        table_present,
+        group_count,
+        domain_types,
+        units,
+        remaps_interrupts=None,
+    ):
         self.vendor = vendor
         self.firmware_table = firmware_table
         self.table_present = table_present
         self.group_count = group_count
         self.domain_types = domain_types
         self.units = units
+        self.remaps_interrupts = remaps_interrupts
 
 
 def iommu_state(hostfs):
@@ -247,6 +260,7 @@ def iommu_state(hostfs):
         len(groups),
         dict(sorted(domain_types.items())),
         hostfs.listdir("/sys/class/iommu"),
+        hostcheck.parse_interrupt_remapping(hostfs.read_text("/proc/interrupts")),
     )
 
 

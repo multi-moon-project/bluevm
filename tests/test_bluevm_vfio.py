@@ -3415,9 +3415,13 @@ def test_bluevm_vfio_crash_then_update(hosts, command, run):
     points = _without_bookkeeping(points, matrix.txid)
     for point, root in fakes.crash_copies(make, argv, points):
         crashed = Host(fakes.recover(root))
-        if fakes.record_state(root, matrix.txid) in (*txn.OPEN_STATES, "applied"):
+        state = fakes.record_state(root, matrix.txid)
+        if state in (*txn.OPEN_STATES, "applied"):
             unfinished += 1
             _update(crashed)
+            if (state, fakes.journal_states(crashed.env)[matrix.txid]) == ("applied", "applying"):
+                # Nobody knows yet that it is finished: the first one only says so
+                crashed.run("rollback", matrix.txid, "--yes", wanted=hostcli.EXIT_PLAN_CHANGED)
             crashed.run("rollback", matrix.txid, "--yes")
             assert crashed.configured(NEWER) == (command == "remove-vfio"), point
             tree = crashed.tree()

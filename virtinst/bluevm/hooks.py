@@ -32,7 +32,7 @@ from ..logger import log
 from .detect import VENDOR_NVIDIA
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
 from .hostrun import HOOK_PATH, printable
-from .hostwrite import TEMP_PREFIX, TEMP_SUFFIX, HostWriteError
+from .hostwrite import TEMP_PREFIX, HostWriteError, is_temp_name
 
 CHECK_HOST_DEVICES = "host-devices"
 # Followed by the name of the VM: "domain-guard:win11"
@@ -47,10 +47,6 @@ LEGACY_HOOK = HOOKS_DIR + "/qemu"
 HOOK_MODE = 0o755
 MARKER = "# bluevm-hook-format:"
 _FORMAT_RE = re.compile(r"^" + re.escape(MARKER) + r" *([0-9]{1,6}) *$", re.MULTILINE)
-# The names that HostWriter gives to the temp files of the hook
-_LEFTOVER_RE = re.compile(
-    re.escape(TEMP_PREFIX + os.path.basename(HOOK_PATH)) + r"\.[0-9a-f]{8}" + re.escape(TEMP_SUFFIX)
-)
 
 # The daemon that starts the VMs: the one of Fedora, and the old single one
 UNITS = ("virtqemud.service", "libvirtd.service")
@@ -171,7 +167,15 @@ class HookState:
     @property
     def leftovers(self):
         """The ``strays`` that a killed bluevm-host left while it wrote the hook"""
-        return [path for path in self.strays if _LEFTOVER_RE.fullmatch(os.path.basename(path))]
+        return [path for path in self.strays if is_temp_name(os.path.basename(path), HOOK_PATH)]
+
+    @property
+    def gone(self):
+        """
+        True when neither a hook nor what a killed bluevm-host left of one is
+        there; False also when that is not known
+        """
+        return self.state is not None and not self.exists and not self.leftovers
 
     @property
     def copies(self):
@@ -621,9 +625,8 @@ def _removal_by_hand(env, result, had_hook):
     if found.exists and not found.ours:
         return None
     incomplete = result is not None and result.exit_code == hostcli.EXIT_RESTORE_INCOMPLETE
-    gone = found.state is not None and not found.exists and not found.leftovers
     # What completes the restore brings back the hook that this run removed
-    if gone and not (incomplete and had_hook):
+    if found.gone and not (incomplete and had_hook):
         if unfinished is None:
             return None
         # The engine names the rollback first, which brings the hook back

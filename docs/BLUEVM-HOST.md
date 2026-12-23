@@ -218,7 +218,7 @@ Cari dulu baris **[Error]** atau **[Warning]**-nya di sini:
 | **IOMMU** | Satu pengaturan BIOS mati. Lihat [Pengaturan BIOS kembali ke awal](#pengaturan-bios-kembali-ke-awal) |
 | **Unfinished change …** | Satu perubahan terputus. Bereskan dulu, sebelum restart: [Ada perubahan yang belum selesai](#ada-perubahan-yang-belum-selesai) |
 
-Kalau tidak ada di tabel, ikuti saran **How to fix:** di bawah baris itu. **[Error]** harus beres sebelum VM dipakai. **[OK]** dan **[Information]** tidak perlu ditindaklanjuti. Di **libvirt group**, abaikan usul perintah `sudo usermod …`: lebih aman kalau Fedora meminta password saat Anda membuka Virtual Machine Manager.
+Kalau tidak ada di tabel, ikuti saran **How to fix:** di bawah baris itu. **[Error]** harus beres sebelum VM dipakai. **[OK]** dan **[Information]** tidak perlu ditindaklanjuti.
 
 Pemeriksaan yang sama ada di Virtual Machine Manager: klik baris **QEMU/KVM**, lalu menu **blueVM > Host Check...**. Tombol **Fix...** (perbaiki) di sebuah baris menampilkan dulu daftar perubahannya, dan baru menjalankannya setelah Anda menekan **Apply** (terapkan) dan mengisi password. Penyerahan RTX di langkah 5 tetap lewat Terminal.
 
@@ -338,7 +338,7 @@ Kalau Anda pernah mengatur SSH (masuk dari komputer lain), perintah `sudo bluevm
 
 ### Pengaturan BIOS kembali ke awal
 
-Ini bisa terjadi setelah BIOS di-reset atau diperbarui. Tandanya: layar di HDMI gelap sejak PC dinyalakan, atau `check` menulis **[Error] IOMMU** (fitur prosesor yang memisahkan perangkat milik VM dari Fedora).
+Ini bisa terjadi setelah BIOS di-reset atau diperbarui. Tandanya: layar di HDMI gelap sejak PC dinyalakan, atau `check` menulis **[Error] IOMMU** (fitur prosesor yang memisahkan perangkat milik VM dari Fedora). Kalau di bawahnya tertulis **Interrupt remapping is off …**, sebabnya lain dan langkah-langkah ini tidak menolong: kabari Claude. Kalau VM masih bisa menyala sebelum update Fedora terakhir, restart dulu dan pilih baris **Fedora Linux** kedua di menu hitam.
 
 1. Matikan PC. Kalau layar di HDMI motherboard gelap, sambungkan monitor ke RTX 3070 Ti, atau pilih input DisplayPort kalau kabelnya sudah terpasang.
 2. Nyalakan PC, lalu tekan **Del** berulang kali sampai BIOS terbuka.
@@ -388,7 +388,6 @@ Satu perubahan terputus, misalnya karena listrik padam. Selama itu belum diberes
    sudo bluevm-host rollback --last
    ```
 
-   Kalau ini ditolak, jalankan perintah `rollback` pertama yang tertulis di baris **How to fix:**.
 4. Restart dari desktop kalau diminta, lalu ulangi perintah yang terputus tadi.
 
 **Pembatalannya juga gagal.** Kalau muncul **Finish with these commands:** (selesaikan dengan perintah ini), jangan restart dulu. Salin perintah-perintah di bawahnya, dan jalankan satu per satu sampai yang terakhir. Sesudah itu jalankan `sudo bluevm-host check`. Kalau masih ada **Unfinished change …**, kabari Claude.
@@ -404,7 +403,8 @@ Cukup baca kalimat-kalimat terakhir di layar.
 | **Finish with these commands:** | Pemulihannya belum lengkap. Lihat [Ada perubahan yang belum selesai](#ada-perubahan-yang-belum-selesai) |
 | **Refused** | Ditolak, tidak ada yang berubah. Baca baris **How to fix:** di bawahnya |
 | **installing updates; wait until it finishes** | Fedora sedang memasang update. Tunggu sampai selesai, lalu ulangi |
-| **The plan is not the expected one any more**, atau **Another bluevm-host … is still working** | Keadaan PC berubah saat Anda membaca daftarnya, atau `bluevm-host` lain masih bekerja. Tunggu sebentar, lalu ulangi |
+| **Something changed while this command waited**, atau **Another bluevm-host … is still working** | Keadaan PC berubah saat Anda membaca daftarnya, atau `bluevm-host` lain masih bekerja. Tunggu sebentar, lalu ulangi |
+| **bluevm-host has finished this change in the meantime** | Perubahan yang mau Anda batalkan ternyata sudah selesai dengan baik. Tidak ada yang dibatalkan; lanjutkan seperti biasa |
 | **Needs root** | Kata `sudo` belum ditulis |
 | **command not found** | blueVM belum terpasang, atau hilang setelah Fedora naik versi. Kerjakan [langkah 1](#langkah-1-pasang-bluevm) |
 

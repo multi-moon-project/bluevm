@@ -35,7 +35,8 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hooks, hostcli, hostrun, provisioning, qemuhook, setupcheck, txn, vfio
+from virtinst.bluevm import hooks, hostcli, hostrun, hostwrite, provisioning, qemuhook
+from virtinst.bluevm import setupcheck, txn, vfio
 from virtinst.bluevm.detect import PCIAddress
 from virtinst.bluevm.hostcheck import CheckResult
 from virtinst.bluevm.profile import BLUEVM_XMLNS
@@ -1725,7 +1726,7 @@ def test_bluevm_hooks_remove_busy(hosts, monkeypatch):
     assert (len(result["messages"]), result["manual_steps"]) == (1, [])
 
 
-def test_bluevm_hooks_remove_leftovers_by_hand(hosts):
+def test_bluevm_hooks_remove_leftovers_by_hand(hosts, monkeypatch):
     # libvirt runs what a killed bluevm-host left too, with or without a hook.
     # The command names only files that bluevm-host itself makes.
     env = _made_by_bluevm(hosts)
@@ -1739,9 +1740,12 @@ def test_bluevm_hooks_remove_leftovers_by_hand(hosts):
     command = RM_HOOK + " " + STRAY
     assert _busy_result(env)["manual_steps"] == [command]
     found = hooks.hook_state(env)
-    # The names are those of HostWriter
+    # The names are those of HostWriter, by one pattern (S7N-05)
     temps = env.writer.temp_files(HOOK)
     assert found.leftovers == [path for path in temps if path in found.strays] == [STRAY]
+    with monkeypatch.context() as patch:
+        patch.setattr(hostwrite, "_TEMP_NAME_RE", re.compile("(another name)"))
+        assert (found.leftovers, env.writer.temp_files(HOOK)) == ([], [])
     os.unlink(_local(env, HOOK))
     result = _busy_result(env)
     assert (result["messages"][1:], result["manual_steps"]) == ([BY_HAND], [command])
@@ -1831,6 +1835,17 @@ def test_bluevm_hooks_remove_again(hosts):
     assert "'sudo bluevm-host rollback %s'" % txid in advice
     assert advice.endswith(" %s %s" % (GONE, abandon))
     assert GONE not in _refusal(env, "install-hooks", "open-transaction")[1]
+    # S7N-04: what the user reads before the y names no way back to the hook
+    preview = [*shlex.split(abandon)[2:], "--dry-run"]
+    [change] = _json(env, *preview)["plan"]["changes"]
+    assert change["details"][-1] == "The hook is gone already, so nothing is left to do by hand."
+    assert "sudo " not in "\n".join(change["details"])
+    # As long as libvirt runs what is left of one, the job is not done
+    build = fakes.SysfsBuilder(env.root, env)
+    build.write(STRAY, OLD_HOOK, 0o755)
+    [change] = _json(env, *preview)["plan"]["changes"]
+    assert "These commands would finish the job by hand:" in change["details"]
+    build.remove(STRAY)
     _by_hand(env, [abandon])
     assert _names(env, QEMU_D) == []
     _applied(env, *REMOVE)

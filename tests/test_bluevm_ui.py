@@ -4533,6 +4533,13 @@ def _checked(results, complete=True):
     return _answer(hostcli.check_exit_code(results), complete_view=complete, **fields)
 
 
+class _NoJournal:
+    """The HostFS of a computer on which bluevm-host has changed nothing"""
+
+    def read_bytes(self, hostpath):
+        raise FileNotFoundError(hostpath)
+
+
 class _LocalPage:
     """
     The Host Check page of a local connection, and the dialog of its Fix
@@ -4550,6 +4557,8 @@ class _LocalPage:
         monkeypatch.setenv("BLUEVM_DEV_PKEXEC", "1")
         # The HostFS of a real local connection reads this computer
         monkeypatch.setattr(hostfs, "local_hostfs", lambda conn: object())
+        user = (lambda: fakes.user_env(env).hostfs) if env else _NoJournal
+        monkeypatch.setattr(uihostsetup, "HostFS", user)
         monkeypatch.setattr(hostcheck, "run_host_checks", self._run_host_checks)
         # The calls of a text buffer that the stand-ins do not model
         for name, method in (
@@ -4984,7 +4993,7 @@ _NOTHING_TO_DO = "There is nothing to do."
 _NOTHING_LEFT = "There is nothing left to undo."
 _CORRECT_LIST = (
     "If the Host Check still lists this change as unfinished, run this command in a terminal. It "
-    "corrects the list:\n  sudo bluevm-host rollback "
+    "corrects the list and changes nothing else:\n  sudo bluevm-host rollback "
 )
 _FINISHED = "bluevm-host has finished this change in the meantime. There is nothing to undo."
 _RESTORED = "This did not work. Everything is as it was before you clicked Apply."
@@ -5130,7 +5139,7 @@ def test_bluevm_ui_plan_text():
 def test_bluevm_ui_plan_text_complete(tmp_path):
     """
     The dialog shows every line that "bluevm-host --dry-run" prints in a
-    terminal but the heading and the digest: for real plans of each command,
+    terminal but the headings and the digest: for real plans of each command,
     as a normal user and as root see them
     """
 
@@ -5153,7 +5162,11 @@ def test_bluevm_ui_plan_text_complete(tmp_path):
         views = [host] if words[0] == "rollback" else [host, fakes.user_env(host)]
         for view in views:
             _code, text, _err = fakes.run_cli(view, words + ["--dry-run"])
-            _heading, *printed = lines(text)
+            heading, *printed = lines(text)
+            if words[0] == "rollback":
+                # The dialog names the change in its own words
+                assert heading.startswith("Roll back " + txid)
+                printed.pop(0)
             _code, text, _err = fakes.run_cli(view, words + ["--dry-run", "--json"])
             plan = json.loads(text)["plan"]
             if not plan["refusals"]:
@@ -5272,6 +5285,38 @@ def test_bluevm_ui_read_plan_old_page(monkeypatch, answer, expected):
     """The change is not unfinished any more: the dialog says so, and the page is read again"""
     _LocalPage(monkeypatch, answers=[answer])
     assert _fields(uihostsetup.read_plan(_ROLLBACK)) == expected + ({"ran"},)
+
+
+@pytest.mark.parametrize(
+    ("listed", "text"),
+    [
+        ("applying", _CORRECT_LIST + _TXID),
+        ("rolling-back", _CORRECT_LIST + _TXID),
+        ("applied", ""),
+        (None, ""),
+        ("unreadable", ""),
+    ],
+)
+def test_bluevm_ui_finished_list(monkeypatch, listed, text):
+    """
+    The change has ended well. Only while the journal still lists it as
+    unfinished, the dialog names the command that corrects the journal: with
+    a correct one the same command offers to undo the change.
+    """
+
+    def read_history(_hostfs):
+        if listed == "unreadable":
+            raise txn.JournalUnreadable("It is damaged.")
+        other = {"txid": "20261221T101500Z-setup-vfio-00ff", "state": "applying"}
+        return [other] + ([{"txid": _TXID, "state": listed}] if listed else [])
+
+    result = _result_field("applied")
+    answers = [_answer(code, plan=_ROLLBACK_PLAN, result=result) for code in (0, 10)]
+    _LocalPage(monkeypatch, answers=answers)
+    monkeypatch.setattr(hostclient, "read_history", read_history)
+    preview = uihostsetup.read_plan(_ROLLBACK)
+    change = uihostsetup.make_change(_ROLLBACK, _ROLLBACK_PLAN)
+    assert _fields(preview) == _fields(change) == (OK, _FINISHED, text, None, {"ran"})
 
 
 @pytest.mark.parametrize(
@@ -6253,18 +6298,21 @@ def test_bluevm_ui_flow_finished_meanwhile(monkeypatch, tmp_path, command, until
     assert _unfinished(ui) == []
 
 
-@pytest.mark.parametrize("how", ["no record", "undone", "deleted"])
+@pytest.mark.parametrize("how", ["no record", "undone", "deleted", "applied"])
 def test_bluevm_ui_flow_old_journal(monkeypatch, tmp_path, how):
     """
     The journal, which the page reads, lists a change as unfinished that has
-    no record to undo any more: the computer went off between two writes, or
-    somebody deleted the record. The dialog names the command that helps.
+    no record to undo any more, or that has ended well: the computer went
+    off between two writes, or somebody deleted the record. The dialog names
+    the command that helps.
     """
     env = _intel_host(tmp_path)
     change = ["setup-iommu", "--yes"]
     if how == "undone":
         fakes.run_cli(env, change)
         change = ["rollback", *fakes.txid_dirs(env.root), "--yes"]
+        env = _crash(env, change, "rename", path=txn.JOURNAL, nth=2)
+    elif how == "applied":
         env = _crash(env, change, "rename", path=txn.JOURNAL, nth=2)
     else:
         # The first write makes the record, the second one belongs to a step
@@ -6280,18 +6328,25 @@ def test_bluevm_ui_flow_old_journal(monkeypatch, tmp_path, how):
     ui.click("show")
     ui.settle()
     shown = _shown(ui.dialog)
-    assert shown.message == (_CANNOT if how == "deleted" else _NOTHING_LEFT)
-    assert shown.text.endswith("\n\n" + _CORRECT_LIST + txid)
+    messages = {"deleted": _CANNOT, "applied": _FINISHED}
+    assert shown.message == messages.get(how, _NOTHING_LEFT)
+    assert shown.text.endswith("\n\n" + _CORRECT_LIST + txid) is (how != "applied")
+    assert shown.text.endswith(_CORRECT_LIST + txid)
     assert shown.buttons == {"Close": True}
     # Reading corrects nothing, and the page offers no other change
     assert list(ui.fixes()) == unfinished
 
     command = shown.text.rpartition("  sudo bluevm-host ")[2].split()
-    code = hostcli.EXIT_REFUSED if how == "deleted" else hostcli.EXIT_OK
-    assert fakes.run_cli(env, command)[0] == code
+    codes = {"deleted": hostcli.EXIT_REFUSED, "applied": hostcli.EXIT_PLAN_CHANGED}
+    host = fakes.host_tree(env.root)
+    assert fakes.run_cli(env, command)[0] == codes.get(how, hostcli.EXIT_OK)
+    assert fakes.host_tree(env.root) == host
     ui.click("cancel")
     ui.check()
-    assert list(ui.fixes()) == ["IOMMU kernel parameters"]
+    # A change that has ended well stays as it is
+    done = how == "applied"
+    assert list(ui.fixes()) == ([] if done else ["IOMMU kernel parameters"])
+    assert (("setup-iommu", "applied") in _history(env)) is done
 
 
 @pytest.mark.parametrize("problem", ["backup", "record"])

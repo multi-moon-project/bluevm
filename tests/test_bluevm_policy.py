@@ -14,6 +14,7 @@ data/bluevm/meson.build describes them, and, where meson is available, as
 two real builds install them. A build writes below tmp_path only.
 """
 
+import ast
 import glob
 import importlib.util
 import os
@@ -275,6 +276,33 @@ def _file_lists():
     return lists
 
 
+def _user_texts():
+    """[(file, string)] of every blueVM file with texts for a user, without the docstrings"""
+    names = [name for name in _read("po/POTFILES").split() if "bluevm" in name]
+    # The hook has texts of its own, and so has the window of polkit
+    names += ["virtinst/bluevm/qemuhook.py", "data/bluevm/org.bluevm.host.policy.in"]
+    texts = []
+    for name in names:
+        if not name.endswith(".py"):
+            texts.append((name, _read(name)))
+            continue
+        nodes = list(ast.walk(ast.parse(_read(name))))
+        first = [
+            node.body[0].value
+            for node in nodes
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef))
+            and isinstance(node.body[0], ast.Expr)
+        ]
+        texts += [
+            (name, node.value)
+            for node in nodes
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and not any(node is docstring for docstring in first)
+        ]
+    return texts
+
+
 def _owners(dest):
     """
     Installed path -> the %files lists that hold it, as rpmbuild sees them:
@@ -333,6 +361,35 @@ def test_bluevm_policy_file_lists():
     start = lines.index("%{_bindir}/bluevm-host")
     assert lines[start - 1].startswith("# blueVM: ")
     assert lines.index(COMMON) < start < lines.index("%files -n virt-install")
+
+
+def test_bluevm_policy_guide():
+    # guide-7: where bluevm-host sends a user whose record is gone. The guide
+    # comes with the package, for the owner has nothing else, and it has the
+    # section that the sentence names.
+    match = re.fullmatch(
+        r"See '(.+)' in (\S+\.md); the package puts it below /usr/share/doc\.",
+        txn.removal_guide_text(),
+    )
+    heading, name = match.groups()
+    names = [name, "BLUEVM-HOST-LAMPIRAN.md"]
+    lines = [entry.split() for entry in _file_lists()[COMMON] if entry.startswith("%doc ")]
+    assert ["%doc"] + ["docs/" + each for each in names] in lines
+    guide, appendix = [_read("docs/" + each) for each in names]
+    assert len(re.findall("^## .*%s" % re.escape(heading), guide, re.MULTILINE)) == 1
+    # rpmbuild puts both into one directory, so the links between them work
+    assert "](%s#" % names[1] in guide
+    assert "](%s)" % names[0] in appendix
+    # One sentence for all: each place that names the section uses it
+    assert [name for name, text in _user_texts() if heading in text] == ["virtinst/bluevm/txn.py"]
+
+
+def test_bluevm_policy_rollback_last():
+    # owner-09: which change --last means depends on what was done after it,
+    # so no text sends a user there. remove-vfio is what gives the card back.
+    texts = [text for _name, text in _user_texts()]
+    assert {text for text in texts if "--last" in text} == {"--last"}
+    assert any("sudo bluevm-host remove-vfio" in text for text in texts)
 
 
 def test_bluevm_policy_install_text(tmp_path):

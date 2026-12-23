@@ -35,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from time import tzset
 
 import pytest
 
@@ -63,6 +64,11 @@ NEW_HOOK = "#!/usr/bin/false\n# a hook\n"
 MIXED = ("test-mixed", "--yes")
 OTHER_CHANGE = ("test-other", "--yes")
 TXID = "20261220T080000Z-test-mixed-00aa"
+
+GUIDE = "See 'Removing blueVM by hand' in BLUEVM-HOST.md; the package puts it below /usr/share/doc."
+CHANGED = "Something changed while this command waited; nothing was changed."
+RUN_AGAIN = " The plan above is the new one: run the command again to apply it."
+FINISHED = "bluevm-host has finished this change in the meantime; nothing was undone."
 
 
 ######################
@@ -2544,12 +2550,42 @@ def test_bluevm_txn_abandon_manual_removal(hosts):
         "remove-hooks",
     }
     for operation, command in txn.MANUAL_REMOVAL.items():
-        env = hosts()
+        env = hosts(prepare=_with_hook)
         txid = "20261220T080000Z-%s-00aa" % operation
         _damaged(env, "unparsable", txid)
-        out = _run(env, "rollback", txid, "--abandon", "--dry-run")
-        assert "      " + command in out.splitlines()
-        assert "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md." in out
+        lines = _run(env, "rollback", txid, "--abandon", "--dry-run").splitlines()
+        assert "      " + command in lines
+        assert "    " + GUIDE in lines
+
+
+def _with_hook(env):
+    """Something is in the place of the hook"""
+    os.makedirs(_local(env, QEMU_D))
+    _put(env, HOOK, NEW_HOOK, 0o755)
+
+
+@pytest.mark.usefixtures("ops")
+@pytest.mark.parametrize("damaged", [False, True])
+@pytest.mark.parametrize("left", ["hook", "leftover", "nothing"])
+def test_bluevm_txn_abandon_removed_hook(hosts, left, damaged):
+    # S7N-04: with the hook and all that libvirt would run in its place gone,
+    # remove-hooks has done its job. The commands of the undo bring it back.
+    env = hosts(prepare=_with_hook)
+    txid = "20261220T080000Z-remove-hooks-00aa"
+    if damaged:
+        _damaged(env, "unparsable", txid)
+    else:
+        _put_record(env, txid, _data(txid, "restore-failed", ["file:" + HOOK]))
+    if left != "hook":
+        os.unlink(_local(env, HOOK))
+    if left == "leftover":
+        _put(env, QEMU_D + "/.bluevm-bluevm.0123abcd.tmp", NEW_HOOK, 0o755)
+    [change] = _json(env, "rollback", txid, "--abandon", "--dry-run")["plan"]["changes"]
+    details = change["details"]
+    gone = "The hook is gone already, so nothing is left to do by hand."
+    assert (gone in details) is (left == "nothing")
+    # A record without steps has no commands to undo them
+    assert (GUIDE in details) is ("sudo " in "\n".join(details)) is (damaged and left != "nothing")
 
 
 @pytest.mark.usefixtures("ops")
@@ -2572,7 +2608,7 @@ def test_bluevm_txn_no_record(hosts):
     for argv in (["rollback", LOST, "--yes"], ["rollback", LOST, "--abandon", "--yes"]):
         for _state in ("applied", "lost"):
             advice = _refused_by(env, "record-missing", LOST, *argv)
-            assert advice == "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."
+            assert advice == GUIDE
             _reconcile(env)
     # It blocks nothing, and --abandon would not find it: --last is silent
     out = _run(env, "rollback", "--last", "--yes")
@@ -2618,7 +2654,7 @@ def test_bluevm_txn_directory_deleted(hosts, ops, state, option):
         _run(env, *argv, "--yes", wanted=hostcli.EXIT_BUSY)
     assert fakes.journal_states(env)[txid] == state
     advice = _refused_by(env, "record-missing", txid, *argv, "--yes")
-    assert advice == "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."
+    assert advice == GUIDE
     assert fakes.journal_states(env)[txid] == "lost"
     assert _json(user, *preview)["plan"]["refusals"] == []
     _agree(env, txid, "lost")
@@ -2977,23 +3013,39 @@ def test_bluevm_txn_plan_changed(hosts, ops):
     start = fakes.host_tree(env.root)
     digest = _two_files(env).digest()
     obj = _json(env, *MIXED, wanted=hostcli.EXIT_PLAN_CHANGED)
-    assert obj["result"]["messages"] == [
-        "The plan is not the expected one any more; nothing was changed."
-    ]
+    assert obj["result"]["messages"] == [CHANGED]
     assert obj["plan"]["digest"] == digest
     assert (obj["result"]["state"], obj["result"]["txid"]) == (None, None)
     assert fakes.host_tree(env.root) == start
     assert fakes.txid_dirs(env.root) == []
     plans = [_mixed, _two_files]
     out = _run(env, *MIXED, wanted=hostcli.EXIT_PLAN_CHANGED)
-    # The text shows both plans, the present one last
+    # The text shows both plans, the present one last, and what to do next
     assert out.count("bluevm-host will make these changes:") == 2
-    assert out.rindex("Plan: " + digest) > out.index("Plan: " + _mixed(env).digest())
+    end = "\nPlan: %s\n%s%s\n" % (digest, CHANGED, RUN_AGAIN)
+    assert out.index("Plan: " + _mixed(env).digest()) < out.index(end) == len(out) - len(end)
+    # The same command with the digest of the old plan would end like this again
+    for option in (
+        ["--expect-plan", _mixed(env).digest()],
+        ["--expect-plan=" + _mixed(env).digest()],
+    ):
+        plans = [_mixed, _two_files]
+        out = _run(env, *MIXED, *option, wanted=hostcli.EXIT_PLAN_CHANGED)
+        assert out.endswith("\nPlan: %s\n%s\n" % (digest, CHANGED))
     # A refusal that only the second look finds
     refusal = txn.Refusal("demo", "It is not possible.", "Wait.")
     plans = [_mixed, lambda env: txn.Plan("test-mixed", _mixed(env).changes, refusals=[refusal])]
     obj = _json(env, *MIXED, wanted=hostcli.EXIT_REFUSED)
     assert [item["code"] for item in obj["plan"]["refusals"]] == ["demo"]
+    # With another plan as well, running the command again would not help
+    plans = [
+        _mixed,
+        lambda env: txn.Plan("test-mixed", _two_files(env).changes, refusals=[refusal]),
+    ]
+    out = _run(env, *MIXED, wanted=hostcli.EXIT_PLAN_CHANGED)
+    assert out.endswith(
+        "Refused (demo): It is not possible.\n    How to fix: Wait.\n%s\n" % CHANGED
+    )
     assert fakes.txid_dirs(env.root) == []
 
 
@@ -3171,7 +3223,7 @@ def test_bluevm_txn_rollback(hosts):
     code, out, _err = fakes.assert_read_only(env, ["rollback", txid, "--dry-run"])
     assert code == hostcli.EXIT_OK
     lines = out.splitlines()
-    assert lines[:6] == [
+    assert lines[1:7] == [
         "bluevm-host will make these changes:",
         "",
         "  Restore %s from the backup taken on 2026-12-21" % B,
@@ -3225,6 +3277,81 @@ def test_bluevm_txn_rollback(hosts):
     _run(env, *MIXED)
 
 
+@pytest.fixture(name="jakarta")
+def _jakarta(monkeypatch):
+    """The clock of this computer is seven hours ahead of UTC"""
+    with monkeypatch.context() as patch:
+        patch.setenv("TZ", "WIB-7")
+        tzset()
+        yield
+    tzset()
+
+
+@pytest.mark.usefixtures("ops", "jakarta")
+def test_bluevm_txn_rollback_title(hosts):
+    # owner-09: --last picks the change, so the preview begins with which one
+    # it is and when that was made, by the clock of this computer
+    env = hosts()
+    txid = _apply(env, *MIXED)
+    title = "Roll back %s (test-mixed, applied 2026-12-21 17:15):" % txid
+    for which in (txid, "--last"):
+        lines = _run(env, "rollback", which, "--dry-run").splitlines()
+        assert lines[:2] == [title, "bluevm-host will make these changes:"]
+    # --json has the same facts under the key that "history" uses
+    [entry] = _json(env, "history")["transactions"]
+    assert (entry["txid"], entry["state"]) == (txid, "applied")
+    assert _json(env, "rollback", "--last", "--dry-run")["transaction"] == entry
+    # A refusal is about that change as well
+    _put(env, HOOK, "#!/usr/bin/false\n# edited\n", 0o755)
+    lines = _run(env, "rollback", "--last", "--yes", wanted=hostcli.EXIT_REFUSED).splitlines()
+    assert lines[0] == title
+    assert lines[3].startswith("  Refused (drift): ")
+    assert _json(env, "rollback", txid, wanted=hostcli.EXIT_REFUSED)["transaction"] == entry
+    # --abandon rolls nothing back, and its one change names the transaction
+    out = _run(env, "rollback", "--last", "--abandon", "--dry-run")
+    assert "Roll back" not in out
+    assert "Mark %s as abandoned" % txid in out
+
+    env = _open_mixed(hosts())
+    txid = _only_txid(env)
+    lines = _run(env, "rollback", "--last", "--dry-run").splitlines()
+    assert lines[0] == ("Roll back %s (test-mixed, started 2026-12-21 17:15, not finished):" % txid)
+    # A change can take a while: it is the time when it was done, and only of
+    # a record without that one the time when it began
+    for applied_at, shown in (("2026-12-20T09:30:00Z", "16:30"), (None, "15:00")):
+        env = hosts()
+        _put_record(env, TXID, _data(TXID, applied_at=applied_at))
+        lines = _run(env, "rollback", TXID, "--dry-run").splitlines()
+        assert lines[0] == "Roll back %s (test-mixed, applied 2026-12-20 %s):" % (TXID, shown)
+    # Nobody knows more about a record that cannot be read than its refusal says
+    env = hosts()
+    _damaged(env, "unparsable")
+    out = _run(env, "rollback", TXID, "--dry-run", wanted=hostcli.EXIT_REFUSED)
+    assert out.startswith("bluevm-host cannot make these changes:\n")
+    obj = _json(env, "rollback", "--last")
+    assert (obj["transaction"], obj["plan"]) == (None, None)
+
+
+def test_bluevm_txn_local_time(monkeypatch):
+    # The records have UTC, and the zone of the computer decides about the
+    # date and about summer time
+    times = {
+        "UTC0": ["2026-12-21 23:30", "2026-07-01 00:00"],
+        "WIB-7": ["2026-12-22 06:30", "2026-07-01 07:00"],
+        "CET-1CEST,M3.5.0,M10.5.0/3": ["2026-12-22 00:30", "2026-07-01 02:00"],
+    }
+    with monkeypatch.context() as patch:
+        for zone, wanted in times.items():
+            patch.setenv("TZ", zone)
+            tzset()
+            found = [txn.local_time(t) for t in ("2026-12-21T23:30:59Z", "2026-07-01T00:00:00Z")]
+            assert found == wanted, zone
+        # Only its form is checked when a record is read
+        for text in ("2026-13-41T99:99:99Z", "9999-12-31T23:59:59Z"):
+            assert txn.local_time(text) == text
+    tzset()
+
+
 def test_bluevm_txn_rollback_order(hosts, ops):
     # Two changes of the same file: the later one first
     env = hosts()
@@ -3262,6 +3389,33 @@ def test_bluevm_txn_rollback_last_unfinished(hosts):
     for txid in (second, first):
         result = _json(env, "rollback", "--last", "--yes")["result"]
         assert (result["txid"], result["state"]) == (txid, "rolled-back")
+    assert fakes.host_tree(env.root) == start
+
+
+def test_bluevm_txn_rollback_last_older(hosts, ops):
+    # guide-5: an emergency exit works beside an unfinished change, and is
+    # applied later. As long as the older one is open, nothing applied can be
+    # undone, so --last takes that one.
+    _exits(ops)
+    env = hosts()
+    start = fakes.host_tree(env.root)
+    env = _crash(env, OTHER_CHANGE, "rename", path=OTHER)
+    older = _only_txid(env)
+    later = _apply(env, *EXIT_A)
+    assert older < later
+    assert _refused_by(env, "open-transaction", older, "rollback", later, "--yes")
+    for txid in (older, later):
+        result = _json(env, "rollback", "--last", "--yes")["result"]
+        assert (result["txid"], result["state"]) == (txid, "rolled-back")
+    assert "Nothing to do" in _run(env, "rollback", "--last")
+    assert fakes.host_tree(env.root) == start
+    # Of several unfinished ones it is the newest: the older one may wait for it
+    env = _crash(env, OTHER_CHANGE, "rename", path=OTHER)
+    env = _crash(env, EXIT_A, "fsync-dir", path=A)
+    opened = [txid for txid, state in fakes.journal_states(env).items() if state == "applying"]
+    assert len(opened) == 2
+    for txid in sorted(opened, reverse=True):
+        assert _json(env, "rollback", "--last", "--yes")["result"]["txid"] == txid
     assert fakes.host_tree(env.root) == start
 
 
@@ -3388,6 +3542,103 @@ def test_bluevm_txn_rollback_finished_meanwhile(hosts):
 
 
 @pytest.mark.usefixtures("ops")
+@pytest.mark.parametrize("option", [[], ["--abandon"]])
+@pytest.mark.parametrize("drift", [False, True])
+def test_bluevm_txn_rollback_finished_text(hosts, option, drift):
+    # S10-01: the same in a terminal. Nobody has asked to undo a finished
+    # change, so nothing is said about a new plan, nor about what would stand
+    # in its way.
+    env = hosts()
+    txid = _apply(env, *MIXED)
+    record = _record(env, txid)
+    guard = env.signal_guard
+    done = []
+
+    @contextlib.contextmanager
+    def meanwhile():
+        _put(env, _record_path(txid), json.dumps(record))
+        if drift:
+            _put(env, HOOK, "#!/usr/bin/false\n# edited\n", 0o755)
+        done.append(fakes.host_tree(env.root))
+        with guard():
+            yield
+
+    env.signal_guard = meanwhile
+    argv = ["rollback", txid, *option, "--yes"]
+    for asked in (argv, [*argv, "--json"]):
+        _put(env, _record_path(txid), json.dumps(dict(record, state="applying", applied_at=None)))
+        _put(env, HOOK, NEW_HOOK, 0o755)
+        code, out, err = fakes.run_cli(env, asked)
+        assert code == hostcli.EXIT_PLAN_CHANGED
+        assert fakes.host_tree(env.root) == done.pop()
+        _agree(env, txid, "applied")
+        if asked is argv:
+            assert err == FINISHED + "\n"
+            assert out.count("Plan: ") == 1
+            assert "Refused" not in out
+    obj = json.loads(out)
+    assert obj["error"] == {"code": "plan-changed", "message": FINISHED}
+    assert obj["result"]["messages"] == [FINISHED]
+    # A program gets the plan that undoes it as well
+    assert obj["transaction"]["state"] == "applied"
+    assert bool(obj["plan"]["refusals"]) is (drift and not option)
+
+
+@pytest.mark.usefixtures("ops")
+@pytest.mark.parametrize("drift", [False, True])
+def test_bluevm_txn_rollback_journal_behind(hosts, drift):
+    # S10-02: the computer goes off after the record says that a change is
+    # finished, and before the journal does. The Host Check offers to undo
+    # it, and every other change is refused without root, until something
+    # corrects the journal. That is no reason to undo the change.
+    env = _crash(hosts(), MIXED, "rename", path=txn.JOURNAL, nth=2)
+    txid = _only_txid(env)
+    if drift:
+        _put(env, HOOK, "#!/usr/bin/false\n# edited\n", 0o755)
+    states = (fakes.record_state(env.root, txid), fakes.journal_states(env)[txid])
+    assert states == ("applied", "applying")
+    user = _as_user(env)
+    advice = _refused_by(user, "open-transaction", txid, "test-other", "--dry-run")
+    assert "'sudo bluevm-host rollback %s'" % txid in advice
+    make = _copies(env)
+    host = fakes.host_tree(env.root)
+    for which in (txid, "--last"):
+        for answer in ([], ["--yes"], ["--yes", "--expect-plan", "sha256:" + "0" * 64]):
+            env = make()
+            # A dry run corrects nothing
+            fakes.assert_read_only(env, ["rollback", which, "--dry-run"])
+            assert fakes.journal_states(env)[txid] == "applying"
+            # Neither does a run that gets no lock
+            with _locked(env):
+                _run(env, "rollback", which, *answer, wanted=hostcli.EXIT_BUSY)
+            found = fakes.run_cli(env, ["rollback", which, *answer])
+            assert found == (hostcli.EXIT_PLAN_CHANGED, "", FINISHED + "\n")
+            assert fakes.host_tree(env.root) == host
+            _agree(env, txid, "applied")
+            assert _json(_as_user(env), "test-other", "--dry-run")["plan"]["refusals"] == []
+    if not drift:
+        # Whoever wants it undone can say so now
+        assert "%s was rolled back." % txid in _run(env, "rollback", txid, "--yes")
+
+
+@pytest.mark.usefixtures("ops")
+def test_bluevm_txn_rollback_journal_behind_blocked(hosts):
+    # S10-02 beside an older change that is unfinished too, as an emergency
+    # exit leaves it: the Host Check offers to undo both of them
+    env = _crash(hosts(), MIXED, "rename", path=txn.JOURNAL, nth=2)
+    txid = _only_txid(env)
+    older = "20261220T080000Z-test-other-00aa"
+    _put_record(env, older, _data(older, "applying"))
+    undo = ("rollback", txid, "--yes")
+    _refused_by(env, "open-transaction", older, *undo, "--dry-run")
+    host = fakes.host_tree(env.root)
+    assert fakes.run_cli(env, undo) == (hostcli.EXIT_PLAN_CHANGED, "", FINISHED + "\n")
+    assert fakes.host_tree(env.root) == host
+    _agree(env, txid, "applied")
+    _refused_by(env, "open-transaction", older, *undo)
+
+
+@pytest.mark.usefixtures("ops")
 def test_bluevm_txn_rollback_confirmation(hosts):
     env = hosts()
     txid = _apply(env, *MIXED)
@@ -3414,7 +3665,8 @@ def test_bluevm_txn_rollback_confirmation(hosts):
         digest = _json(env, *undo, "--dry-run")["plan"]["digest"]
         wrong = ["--yes", "--expect-plan", "sha256:" + "0" * 64]
         text = unchanged(env, undo + wrong + ["--json"], hostcli.EXIT_PLAN_CHANGED, "plan-changed")
-        assert text == "The plan is not the expected one any more; nothing was changed."
+        assert text == CHANGED
+        assert unchanged(env, undo + wrong, hostcli.EXIT_PLAN_CHANGED, None) == CHANGED + "\n"
         for answer, code in (("n", 3), ("", 3), ("y", 0)):
             env = make()
             env.stdin.write(answer + "\n")
@@ -4787,6 +5039,9 @@ def test_bluevm_txn_retention_crash(hosts, ops):
         for kver in KVERS:
             backup = _kernel(env, first, kver)["backup"]
             assert backup is None or kver + ".img" in _images_of(env, first), point
+        if fakes.journal_states(env)[second] == "applying":
+            # The first rollback only corrects that
+            _run(env, "rollback", second, "--yes", wanted=hostcli.EXIT_PLAN_CHANGED)
         _run(env, "rollback", second, "--yes")
         assert _images_of(env, second) == [], point
         _run(env, "rollback", first, "--yes")
@@ -5278,7 +5533,13 @@ def test_bluevm_txn_history(hosts, ops):
     env = hosts()
     for each in (env, _as_user(env)):
         found = fakes.assert_read_only(each, ["history"])
-        assert found == (hostcli.EXIT_OK, "bluevm-host has not changed this host yet.\n", "")
+        # The records may be gone, and huge pages have none
+        assert found == (
+            hostcli.EXIT_OK,
+            "No change is recorded. Reserved huge pages are shown by 'bluevm-host hugepages "
+            "status'.\n",
+            "",
+        )
         assert _json(each, "history")["transactions"] == []
     _every_state(env)
     for each in (env, _as_user(env)):
@@ -5509,7 +5770,7 @@ def test_bluevm_txn_check(hosts, ops):
     env = hosts()
     for each in (env, _as_user(env)):
         assert _setup_results(each, hostcli.EXIT_OK) == [
-            ("info", title, "bluevm-host has not changed this host yet.", None, None)
+            ("info", title, "No change is recorded.", None, None)
         ]
     for detail in ("1 transaction, finished", "2 transactions, all finished"):
         _apply(env, *MIXED)
@@ -5525,7 +5786,7 @@ def test_bluevm_txn_check(hosts, ops):
         (
             "error",
             "Unfinished change %s (test-other, applying)" % OPEN,
-            "bluevm-host makes no other change until this one is undone. If bluevm-host is "
+            "Only the hugepages commands work until this change is undone. If bluevm-host is "
             "still running, wait until it has finished.",
             "Run '%s', or after a repair by hand '%s --abandon'." % (advice % OPEN, advice % OPEN),
             "rollback",
@@ -5538,19 +5799,9 @@ def test_bluevm_txn_check(hosts, ops):
             None,
         ),
         (
-            "warning",
-            "Restart to apply test-image",
-            "%s changed the host at 2026-12-21T09:30:00Z, after the last start of the computer."
-            % NEWER,
-            "Restart the computer.",
-            None,
-        ),
-    ]
-    wanted += [
-        (
             "info",
             "The record of %s is missing" % LOST,
-            "See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md.",
+            GUIDE,
             None,
             None,
         ),
@@ -5577,6 +5828,52 @@ def test_bluevm_txn_check(hosts, ops):
         (status, title, detail + JOURNAL_NOTE, advice, action)
         for status, title, detail, advice, action in wanted
     ]
+    # Nobody is sent into a restart while a change is half done; that comes after it
+    restart = (
+        "warning",
+        "Restart to apply test-image",
+        "%s changed the host at 2026-12-21T09:30:00Z, after the last start of the computer."
+        % NEWER,
+        "Restart the computer.",
+        None,
+    )
+    _run(env, "rollback", FUTURE_TXID, "--abandon", "--yes")
+    assert restart not in _setup_results(env, hostcli.EXIT_CHECK_ERRORS)
+    _run(env, "rollback", OPEN, "--yes")
+    assert _setup_results(env, hostcli.EXIT_CHECK_WARNINGS) == [restart] + wanted[2:]
+
+
+# What works beside an unfinished change, by its operation
+BESIDE = {
+    "setup-iommu": "remove-hooks, remove-vfio and the hugepages commands",
+    "setup-vfio": "remove-hooks and the hugepages commands",
+    "remove-vfio": "remove-hooks and the hugepages commands",
+    "install-hooks": "remove-vfio and the hugepages commands",
+    "remove-hooks": "remove-vfio and the hugepages commands",
+    "setup-vfio install-hooks": "the hugepages commands",
+}
+
+
+@pytest.mark.parametrize("unfinished", list(BESIDE))
+def test_bluevm_txn_check_beside(hosts, unfinished):
+    # owner-10: the check names what works, for each unfinished change
+    env = hosts()
+    entries = []
+    for number, operation in enumerate(unfinished.split()):
+        txid = "2026122%dT080000Z-%s-00aa" % (number, operation)
+        change_id = txn.OPERATION_CHANGE_IDS[operation][0]
+        if operation == "setup-vfio":
+            # Only an image was left to build: the class has a pattern for its id
+            change_id = "initramfs:7.2.11"
+        entries.append(_data(txid, "applying", [change_id]))
+        _put_record(env, txid, entries[-1])
+    _reconcile(env)
+    for each in (env, _as_user(env)):
+        results = _setup_results(each, hostcli.EXIT_CHECK_ERRORS)
+        assert len(results) == len(entries)
+        for _status, _title, detail, _advice, _action in results:
+            text = "Only %s work until this change is undone. " % BESIDE[unfinished]
+            assert detail.startswith(text)
 
 
 @pytest.mark.parametrize("euid", [0, 1000])

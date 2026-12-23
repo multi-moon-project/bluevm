@@ -22,6 +22,7 @@ docs/rancangan/FASE4-BLUEVM-HOST.md, sections 4.2 (checks 10 and 11) and
 """
 
 import contextlib
+import functools
 import logging
 import logging.handlers
 import sys
@@ -461,15 +462,15 @@ class _Ended(Exception):
         self.result = result
 
 
-def _ended(plan, fresh):
+def _ended(plan, fresh, shown):
     """
     The TxResult when ``fresh``, made after the user confirmed ``plan``, is
-    not to be applied, or None
+    not to be applied, or None; ``shown`` is that of txn.plan_changed_text()
     """
     if not fresh.refusals and fresh.satisfied:
         return txn.TxResult(None, None, hostcli.EXIT_OK, [_("Nothing to do.")])
     if fresh.digest() != plan.digest():
-        message = _("The plan is not the expected one any more; nothing was changed.")
+        message = txn.plan_changed_text(fresh, shown)
         return txn.TxResult(None, None, hostcli.EXIT_PLAN_CHANGED, [message], plan=fresh)
     if fresh.refusals:
         return txn.TxResult(None, None, hostcli.EXIT_REFUSED, plan=fresh)
@@ -627,6 +628,7 @@ def run_hugepages(env, args, out):
         argv.append("--stale")
     else:
         view, plan, apply = _FreeView, _plan_free, _apply_free
+    apply = functools.partial(apply, shown=not (args.json or args.expect_plan))
     op = hostcli.Operation("hugepages", "", inspect=view, plan=plan, apply=apply)
     return hostcli.run_operation(env, args, op, out, argv)
 
@@ -895,7 +897,7 @@ def _make_run_dir(env):
         env.labeler.restore(qemuhook.RUN_DIR)
 
 
-def _apply_alloc(env, _op, _argv, plan, replan):
+def _apply_alloc(env, _op, _argv, plan, replan, shown):
     _make_run_dir(env)
     page_kib, pages = plan.steps[0]
 
@@ -904,7 +906,7 @@ def _apply_alloc(env, _op, _argv, plan, replan):
         nonlocal pages
         env.check_cancel()
         fresh = replan()
-        ended = _ended(plan, fresh)
+        ended = _ended(plan, fresh, shown)
         if ended is not None:
             raise _Ended(ended)
         pages = fresh.steps[0][1]
@@ -1010,9 +1012,9 @@ def _plan_free(view, _args):
     return plan
 
 
-def _apply_free(env, _op, _argv, plan, replan):
+def _apply_free(env, _op, _argv, plan, replan, shown):
     fresh = replan()
-    ended = _ended(plan, fresh)
+    ended = _ended(plan, fresh, shown)
     if ended is not None:
         return ended
     messages = []
@@ -1120,10 +1122,10 @@ def _plan_stale(view, _args):
     return plan
 
 
-def _apply_stale(env, _op, _argv, plan, replan):
+def _apply_stale(env, _op, _argv, plan, replan, shown):
     # This asks libvirt again, so it has to come before the ledger lock
     fresh = replan()
-    ended = _ended(plan, fresh)
+    ended = _ended(plan, fresh, shown)
     if ended is not None:
         return ended
     entries = [entry for entry, _owner in fresh.steps]
@@ -1194,8 +1196,9 @@ def check_hugetlbfs(env, _conn):
 
 def _bluevm_vms(conn):
     """
-    ({UUID: name} of every VM, [(UUID, name, runs, XML)] of those with
-    blueVM's metadata, by name); the XML is that of the next start
+    (UUIDs of the VMs that run, {UUID: name} of every VM, [(UUID, name, runs,
+    XML)] of those with blueVM's metadata, by name); the XML is that of the
+    next start
     """
     running, names, found = _running_uuids(conn), {}, []
     for dom in sorted(conn.listAllDomains(0), key=lambda dom: dom.name()):
@@ -1210,7 +1213,7 @@ def _bluevm_vms(conn):
             continue
         if qemuhook.find_marker(data):
             found.append((uuid, name, uuid in running, data))
-    return names, found
+    return running, names, found
 
 
 class _CapacityReport:
@@ -1332,11 +1335,12 @@ def check_hugepages_capacity(env, conn):
         return [CheckResult(CHECK_CAPACITY, STATUS_WARNING, title, _no_huge_pages_text())]
     # libvirt is asked only after the ledgers were read
     files = env.ledger.files() if env.privileged else None
-    names, vms, unknown = {}, [], []
+    starting = _starting(env, files or ())
+    running, names, vms, unknown = None, {}, [], []
     if conn is not None:
         deadline = hostrun.LIBVIRT_DEADLINE_SECONDS
         try:
-            names, vms = env.call_with_deadline(lambda: _bluevm_vms(conn), deadline)
+            running, names, vms = env.call_with_deadline(lambda: _bluevm_vms(conn), deadline)
         except Exception as e:
             log.debug("libvirt does not list the VMs", exc_info=True)
             error = _libvirt_error_text(e)
@@ -1351,28 +1355,74 @@ def check_hugepages_capacity(env, conn):
         report.add_profiles(default)
     if files is None:
         unknown.append(_needs_root_text(_("which pages blueVM added")))
-    ledgers = [_ledger_text(item, names) for item in files or ()]
+    stale = _stale_entries(files or (), running, starting)
+    ledgers = [
+        _ledger_text(item, names, running) for item in files or () if item.entry not in stale
+    ]
     status = STATUS_INFO if unknown else STATUS_OK
     if report.warned:
         status = STATUS_WARNING
     detail = "\n".join(report.lines + ledgers + unknown)
     advice = " ".join(report.advice) or None
     results = [CheckResult(CHECK_CAPACITY, status, title, detail, advice)]
-    return results + _overcommit_results(env)
+    return results + _stale_results(stale, names) + _overcommit_results(env)
 
 
-def _ledger_text(item, names):
-    """One ledger in the detail of the check"""
+def _stale_entries(files, running, starting):
+    """
+    The ledger entries with pages that "free --stale" returns now: their VM
+    does not run, and no VM that is ``starting`` may need them. ``running``
+    has the UUIDs of the VMs that run, or is None when libvirt does not tell.
+    """
+    if running is None:
+        return []
+    needed = {entry["page_kib"] for entry in starting}
+    return [
+        entry
+        for entry in _valid_entries(files)
+        if entry["kind"] == "vm"
+        and entry["state"] not in _UNFINISHED
+        and entry["added"] > 0
+        and entry["uuid"] not in running
+        and entry["page_kib"] not in needed
+    ]
+
+
+def _stale_results(entries, names):
+    """The WARNING for the _stale_entries(), or nothing"""
+    text = _("%(owner)s does not run, but %(size)s of memory (%(pages)s) is still reserved for it.")
+    lines = [
+        text
+        % {
+            "owner": _owner_text(entry, names),
+            "size": _size_text(entry["added"] * entry["page_kib"]),
+            "pages": _pages_text(entry["added"], entry["page_kib"]),
+        }
+        for entry in entries
+    ]
+    if not lines:
+        return []
+    title = _("Huge pages of a VM that does not run are still reserved")
+    advice = _("Run '%(command)s' to return this memory.") % {"command": _STALE_COMMAND}
+    return [CheckResult(CHECK_CAPACITY, STATUS_WARNING, title, "\n".join(lines), advice)]
+
+
+def _ledger_text(item, names, running):
+    """One ledger in the detail of the check; ``running`` as for _stale_entries()"""
     if item.status != "valid":
         return _invalid_text(item)
     entry = item.entry
-    text = _("Added for %(owner)s: %(pages)s, %(state)s") % {
+    fields = {
         "owner": _owner_text(entry, names),
         "pages": _pages_text(entry["added"], entry["page_kib"]),
         "state": entry["state"],
     }
+    text = _("Added for %(owner)s: %(pages)s, %(state)s") % fields
     if entry["state"] in _UNFINISHED:
         text += " (%s)" % _("in progress right now, or interrupted")
+    elif entry["kind"] == "vm" and entry["uuid"] not in (running or ()):
+        # The hook wrote the state, and may not have seen how the VM ended
+        text = _("Reserved for %(owner)s: %(pages)s") % fields
     return text
 
 

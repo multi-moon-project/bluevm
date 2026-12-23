@@ -1339,6 +1339,24 @@ class SysfsBuilder:
         module = "kvm_amd" if amd else "kvm_intel"
         self.write("/sys/module/%s/parameters/nested" % module, "1\n" if amd else "Y\n")
 
+    def interrupts(self, remapped=True):
+        """
+        /proc/interrupts of two CPUs, with the kinds of lines that the
+        reference PC has. While the IOMMU remaps interrupts, the chips of the
+        devices have "IR-" in their names; its own never have.
+        """
+        prefix = "IR-" if remapped else ""
+        rows = [
+            (0, prefix + "IO-APIC", "2-edge", "timer"),
+            (25, "IOMMU-MSI", "368-edge", "AMD-Vi0-Evt"),
+            (28, prefix + "PCI-MSI-0000:00:01.1", "0-edge", "PCIe PME, PCIe bwctrl"),
+            (47, prefix + "PCI-MSIX-0000:07:00.3", "0-edge", "xhci_hcd"),
+        ]
+        lines = ["            CPU0       CPU1"]
+        lines += ["%4d:        136          0  %-24s %9s      %s" % row for row in rows]
+        lines.append(" NMI:       5095       5560   Non-maskable interrupts")
+        self.write("/proc/interrupts", "\n".join(lines) + "\n", mode=0o444)
+
     def acpi_table(self, name):
         self.write(
             "/sys/firmware/acpi/tables/" + name, name.encode("ascii") + b"\0" * 44, mode=0o400
@@ -1662,6 +1680,7 @@ class SysfsBuilder:
         self.write("/etc/os-release", 'NAME="Fedora Linux"\nVERSION_ID=45\nID=fedora\n')
         self.symlink("/lib", "/usr/lib")
         self.cpu()
+        self.interrupts()
         self.acpi_table("IVRS")
         self.grub_defaults()
         self.write("/etc/kernel/cmdline", self.BOOT_ARGS + " \n")
@@ -4295,6 +4314,7 @@ class B550(SysfsBuilder):
         self.write("/etc/os-release", 'NAME="Fedora Linux"\nVERSION_ID=45\nID=fedora\n')
         self.symlink("/lib", "/usr/lib")
         self.cpu()
+        self.interrupts()
         self.acpi_table("IVRS")
         self.grub_defaults()
         self.write("/etc/kernel/cmdline", self.BOOT_ARGS + " \n")

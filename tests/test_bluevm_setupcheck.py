@@ -287,6 +287,8 @@ FIXTURES = {
         {"iommu-params": [ERROR, INFO]},
         None,
     ),
+    # Only the Host Check says something about it
+    "not-remapped": (lambda builder: builder.interrupts(remapped=False), {}, None),
     "intel": (_iommu_fixture("intel", groups=True), {}, None),
     "intel-no-table": (_iommu_fixture("intel", table=False), {"iommu-params": [ERROR]}, None),
     "intel-off": (_iommu_fixture("intel"), {"iommu-params": [ERROR]}, None),
@@ -1809,9 +1811,9 @@ def test_bluevm_setupcheck_libvirt_no_answer(tmp_path):
 GROUP_TEXT = (
     "%s is not in the libvirt group. Members of the libvirt group manage system VMs without a "
     "password, including giving VMs host disks and devices; treat it like administrator rights. "
-    "Without it, virt-manager asks for the administrator password when it connects."
+    "Without it, virt-manager asks for the administrator password when it connects. This is the "
+    "safer setting; nothing has to be changed."
 )
-GROUP_ADVICE = "If you want that, run 'sudo usermod -aG libvirt %s', then log out and in again."
 
 
 def _nss(gid=1000, members=(), user="user"):
@@ -1845,18 +1847,19 @@ def test_bluevm_setupcheck_libvirt_group(tmp_path, kwargs, name):
         return
     assert len(results) == 2
     assert results[1].title == "libvirt group"
-    assert _facts(results[1]) == (INFO, GROUP_TEXT % name, GROUP_ADVICE % name, None)
+    # guide-6: no command. Whoever follows an advice would make the computer less safe.
+    assert _facts(results[1]) == (INFO, GROUP_TEXT % name, None, None)
+    assert results[1].note is True
 
 
 def test_bluevm_setupcheck_libvirt_group_names(tmp_path):
-    # A uid without a name gets no command; a name is quoted for the shell
+    # A uid without a name, and a name that a terminal must not see as it is
     env, _builder = _host(tmp_path / "uid", environ={"PKEXEC_UID": "4242"})
     result = _check(env, "libvirt-service")[1]
     assert _facts(result) == (INFO, GROUP_TEXT % "4242", None, None)
     env, _builder = _host(tmp_path / "name", euid=1000, nss=_nss(user="DOMAIN\\a b\x1b"))
     result = _check(env, "libvirt-service")[1]
-    assert result.detail == GROUP_TEXT % "DOMAIN\\a b\\x1b"
-    assert result.advice == GROUP_ADVICE % "'DOMAIN\\a b\x1b'"
+    assert _facts(result) == (INFO, GROUP_TEXT % "DOMAIN\\a b\\x1b", None, None)
 
 
 #########
@@ -1926,7 +1929,7 @@ def test_bluevm_setupcheck_tools(tmp_path):
 
 # What no text may suggest (section 4.2)
 FORBIDDEN = re.compile(
-    r"permissive|setenforce|setsebool|virt_hooks_unconfined|amd_iommu=on"
+    r"permissive|setenforce|setsebool|virt_hooks_unconfined|amd_iommu=on|unsafe_interrupts"
     r"|(?:disable[sd]?|disabling) secure ?boot",
     re.IGNORECASE,
 )
@@ -1957,6 +1960,7 @@ def _bad_words(detail, advice):
         ("Try to disable Secure Boot.", None, ["disable Secure Boot"]),
         ("", "Disabling Secure Boot helps.", ["Disabling Secure Boot"]),
         ("", "Add amd_iommu=on.", ["amd_iommu=on"]),
+        ("Never set allow_unsafe_interrupts.", None, ["unsafe_interrupts"]),
         ("Secure Boot is off.", "sudo bluevm-host setup-iommu", []),
     ],
 )

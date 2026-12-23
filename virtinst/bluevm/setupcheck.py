@@ -20,8 +20,6 @@ reported, never questioned.
 docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.2, has the design.
 """
 
-import shlex
-
 from . import bootargs
 from . import hostinspect
 from . import hostrun
@@ -600,15 +598,10 @@ def _libvirt_group_results(env):
         "%(user)s is not in the libvirt group. Members of the libvirt group manage system VMs "
         "without a password, including giving VMs host disks and devices; treat it like "
         "administrator rights. Without it, virt-manager asks for the administrator password "
-        "when it connects."
+        "when it connects. This is the safer setting; nothing has to be changed."
     ) % {"user": printable(name)}
-    advice = None
-    if user:
-        advice = _("If you want that, run '%(command)s', then log out and in again.") % {
-            "command": "sudo usermod -aG libvirt " + shlex.quote(name)
-        }
     title = _("libvirt group")
-    return [CheckResult(CHECK_LIBVIRT_SERVICE, STATUS_INFO, title, detail, advice, note=True)]
+    return [CheckResult(CHECK_LIBVIRT_SERVICE, STATUS_INFO, title, detail, note=True)]
 
 
 def check_libvirt_service(env, _conn):

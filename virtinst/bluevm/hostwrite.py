@@ -66,6 +66,7 @@ _QEMU_D = _HOOKS_DIR + "/qemu.d"
 
 TEMP_PREFIX = ".bluevm-"
 TEMP_SUFFIX = ".tmp"
+_TEMP_NAME_RE = re.compile(re.escape(TEMP_PREFIX) + r"(.+)\.[0-9a-f]{8}" + re.escape(TEMP_SUFFIX))
 
 READ_LIMIT = 16 << 20
 _CHUNK = 1 << 20
@@ -149,6 +150,15 @@ def staging_dir(hostpath):
     """
     parent = os.path.dirname(hostpath)
     return _HOOKS_DIR if parent == _QEMU_D else parent
+
+
+def is_temp_name(name, hostpath):
+    """
+    True when HostWriter gives the ``name`` to a temp file for the target
+    ``hostpath``
+    """
+    match = _TEMP_NAME_RE.fullmatch(name)
+    return match is not None and match.group(1) == os.path.basename(hostpath)
 
 
 @contextlib.contextmanager
@@ -750,11 +760,6 @@ class HostWriter:
         Only the names that _replace() gives for this very target match.
         """
         target = normalize(hostpath)
-        pattern = re.compile(
-            re.escape(TEMP_PREFIX + os.path.basename(target))
-            + r"\.[0-9a-f]{8}"
-            + re.escape(TEMP_SUFFIX)
-        )
         found = []
         for directory in sorted({staging_dir(target), os.path.dirname(target)}):
             try:
@@ -763,7 +768,7 @@ class HostWriter:
                 if e.reason == "missing":
                     continue
                 raise
-            found += [directory + "/" + name for name in names if pattern.fullmatch(name)]
+            found += [directory + "/" + name for name in names if is_temp_name(name, target)]
         return found
 
     def remove_temp_files(self, hostpath):

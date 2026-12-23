@@ -231,7 +231,8 @@ class Plan:
     found every change already in effect. ``record_fields`` holds what the
     record stores besides the steps: "fallback" and "from_source".
     ``finished`` is only for a rollback: True when it undoes an applied
-    record, False for an open one.
+    record, False for an open one. ``entry`` is the record that a rollback
+    or --abandon is about, or what stands for an invalid one.
     """
 
     __slots__ = (
@@ -247,6 +248,7 @@ class Plan:
         "satisfied",
         "record_fields",
         "finished",
+        "entry",
     )
 
     def __init__(
@@ -263,6 +265,7 @@ class Plan:
         satisfied=False,
         record_fields=None,
         finished=None,
+        entry=None,
     ):
         self.operation = operation
         self.changes = list(changes)
@@ -276,6 +279,7 @@ class Plan:
         self.satisfied = satisfied
         self.record_fields = dict(record_fields or {})
         self.finished = finished
+        self.entry = entry
         unknown = sorted(set(self.record_fields) - set(_RECORD_FIELDS))
         if unknown:
             raise ValueError("Unknown record fields: %s" % ", ".join(unknown))
@@ -302,6 +306,8 @@ class TxResult:
     None without one; ``messages`` are translated lines, ``manual_steps``
     exact commands. ``plan`` is the plan that the engine found under the
     lock when it refused it or when it differs from the one it was given.
+    ``finished_meanwhile`` is True when the change to undo was unfinished
+    and is applied by now: nobody asked for the ``plan`` that undoes it.
     """
 
     __slots__ = (
@@ -312,6 +318,7 @@ class TxResult:
         "manual_steps",
         "reboot_required",
         "plan",
+        "finished_meanwhile",
     )
 
     def __init__(
@@ -323,6 +330,7 @@ class TxResult:
         manual_steps=(),
         reboot_required=False,
         plan=None,
+        finished_meanwhile=False,
     ):
         self.state = state
         self.txid = txid
@@ -331,6 +339,7 @@ class TxResult:
         self.manual_steps = list(manual_steps)
         self.reboot_required = reboot_required
         self.plan = plan
+        self.finished_meanwhile = finished_meanwhile
 
     def __repr__(self):
         return "<TxResult %s %s: exit %s>" % (self.txid, self.state, self.exit_code)
@@ -1386,6 +1395,17 @@ def txid_created(txid):
     )
 
 
+def local_time(text):
+    """The time ``text`` of a record as the clock of this computer shows it"""
+    try:
+        when = datetime.datetime.strptime(text, _TIME_FORMAT)
+        when = when.replace(tzinfo=datetime.timezone.utc).astimezone()
+    except (ValueError, OverflowError):
+        # Only the form of a time is checked, not that the date exists
+        return text
+    return when.strftime("%Y-%m-%d %H:%M")
+
+
 ###################
 # Restart pending #
 ###################
@@ -2147,6 +2167,19 @@ def blocking_refusals(entries, change_ids, overlapping_only):
     return refusals
 
 
+def usable_exits(entries):
+    """
+    The EMERGENCY_EXITS that work beside the open and invalid records in
+    ``entries``, by the class of their operations: the journal knows no more
+    """
+    blocking = [dict(entry, change_ids=None) for entry in entries]
+    return [
+        name
+        for name in EMERGENCY_EXITS
+        if not blocking_refusals(blocking, OPERATION_CHANGE_IDS[name], overlapping_only=True)
+    ]
+
+
 def _unreadable_refusal(error):
     """For records that nobody can trust: ``error`` is what the store raised"""
     advice = _(
@@ -2187,12 +2220,33 @@ def _refused(plan, refusals, state=None, txid=None):
         reboot_required=plan.reboot_required,
         backup_bytes=plan.backup_bytes,
         finished=plan.finished,
+        entry=plan.entry,
     )
     return TxResult(state, txid, hostcli.EXIT_REFUSED, plan=refused)
 
 
-def _plan_changed(plan, state=None, txid=None):
-    message = _("The plan is not the expected one any more; nothing was changed.")
+def plan_changed_text(plan, shown):
+    """
+    What to say for exit status 10 with the new ``plan``. ``shown`` is True
+    when the reader sees it above this text and the same command applies it.
+    """
+    text = _("Something changed while this command waited; nothing was changed.")
+    if shown and not plan.refusals:
+        text += " " + _("The plan above is the new one: run the command again to apply it.")
+    return text
+
+
+def _shows_plans(argv):
+    """
+    The ``shown`` of plan_changed_text() for the command line ``argv``: with
+    --json no plan is printed as text, and with --expect-plan the same
+    command ends like this again
+    """
+    return not {"--json", "--expect-plan"} & {word.partition("=")[0] for word in argv}
+
+
+def _plan_changed(plan, state=None, txid=None, shown=False):
+    message = plan_changed_text(plan, shown)
     return TxResult(state, txid, hostcli.EXIT_PLAN_CHANGED, [message], plan=plan)
 
 
@@ -2212,6 +2266,14 @@ def _cancelled(error, state=None, txid=None):
 
 def _restart_message():
     return _("Restart required.")
+
+
+def removal_guide_text():
+    """Where the user reads how to remove by hand what bluevm-host made"""
+    return _(
+        "See 'Removing blueVM by hand' in BLUEVM-HOST.md; the package puts it below "
+        "/usr/share/doc."
+    )
 
 
 def _interrupted_message():
@@ -2347,7 +2409,7 @@ def apply(env, store, operation, argv, plan, replan):
             if not fresh.refusals and (fresh.satisfied or not fresh.changes):
                 return TxResult(None, None, hostcli.EXIT_OK, [_("Nothing to do.")])
             if fresh.digest() != plan.digest():
-                return _plan_changed(fresh)
+                return _plan_changed(fresh, shown=_shows_plans(argv))
             if fresh.refusals:
                 return _refused(fresh, fresh.refusals)
             refusals, notes = run.watch_packages() if boot else ([], [])
@@ -2538,6 +2600,8 @@ class _Found:
     def __init__(self, entry=None, plan=None, tx=None, done=None, lagging=False):
         self.entry = entry
         self.plan = plan
+        if plan is not None:
+            plan.entry = entry
         self.tx = tx
         self.done = done
         self.lagging = lagging
@@ -2592,9 +2656,12 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
     try:
         with _Run.locked(env, store, _is_boot(found.plan), cancellable=True) as run:
             store.reconcile()
+            before = found.state
             found = find(env, store, txid)
             if found.done is not None:
                 return found.done
+            if before in OPEN_STATES and found.state == "applied":
+                return _finished_meanwhile(found, txid)
             if found.plan.refusals:
                 return _refused(found.plan, found.plan.refusals, found.state, txid)
             if found.plan.digest() != digest:
@@ -2606,10 +2673,26 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
         return _cancelled(e, found.state, txid)
 
 
+def _finished_meanwhile(found, txid):
+    """
+    Exit 10 for a change that looked unfinished and is applied. Nobody has
+    asked to undo a finished change, so what else is wrong with that does not
+    matter here.
+    """
+    message = _("bluevm-host has finished this change in the meantime; nothing was undone.")
+    return TxResult(
+        found.state,
+        txid,
+        hostcli.EXIT_PLAN_CHANGED,
+        [message],
+        plan=found.plan,
+        finished_meanwhile=True,
+    )
+
+
 def _settle(env, store, txid, found, find):
     """
-    Nothing to undo or to close, but the journal lags behind: only the
-    bookkeeping changes
+    The journal lags behind what was found: only the bookkeeping changes
     """
     store.ensure_layout()
     try:
@@ -2622,10 +2705,20 @@ def _settle(env, store, txid, found, find):
         return _cancelled(e, found.state, txid)
     if found.done is not None:
         return found.done
+    if found.state == "applied":
+        return _finished_meanwhile(found, txid)
     if found.plan.refusals:
         return _refused(found.plan, found.plan.refusals, found.state, txid)
     # It had only started when it was looked at, and has gone on since
     return _plan_changed(found.plan, found.state, txid)
+
+
+def _journaled_state(store, txid):
+    """The state of ``txid`` in the journal, None when that does not tell"""
+    try:
+        return {item["txid"]: item["state"] for item in store.journal()}.get(txid)
+    except JournalUnreadable:
+        return None
 
 
 def _find_record(store, txid):
@@ -2634,10 +2727,7 @@ def _find_record(store, txid):
     close, or its entry
     """
     entry = store.load(txid)
-    try:
-        journaled = {item["txid"]: item["state"] for item in store.journal()}.get(txid)
-    except JournalUnreadable:
-        journaled = None
+    journaled = _journaled_state(store, txid)
     if (entry or {}).get("state") == "interrupted" or (
         entry is None and journaled == "interrupted"
     ):
@@ -2648,7 +2738,7 @@ def _find_record(store, txid):
         refusal = Refusal(
             "record-missing",
             _("The record of %(txid)s is missing.") % {"txid": txid},
-            _("See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."),
+            removal_guide_text(),
         )
         # As long as the journal lists it as open or invalid, every preview
         # without root is refused
@@ -2677,9 +2767,11 @@ def _find_rollback(env, store, txid):
     refusals += blocking_refusals(
         others, entry["change_ids"], overlapping_only=entry["state"] != "applied"
     )
-    if refusals:
-        return _Found(entry, plan=Plan("rollback", refusals=refusals), tx=tx)
-    return _Found(entry, plan=_inverse_plan(env, tx), tx=tx)
+    plan = Plan("rollback", refusals=refusals) if refusals else _inverse_plan(env, tx)
+    # As long as the journal lists a finished change as open, the Host Check
+    # offers this rollback, and every preview without root is refused
+    lagging = entry["state"] == "applied" and _journaled_state(store, txid) in OPEN_STATES
+    return _Found(entry, plan=plan, tx=tx, lagging=lagging)
 
 
 def _later_refusals(record, others):
@@ -2781,19 +2873,43 @@ def _find_abandon(env, store, txid):
             return _Found(entry, plan=Plan("rollback", refusals=[refusal]))
         tx = None
         details = [entry["error"]] + _invalid_details(env, store, txid, params)
-        details.append(_("See 'Removing blueVM by hand' in docs/BLUEVM-HOST.md."))
-        command = MANUAL_REMOVAL.get(entry["operation"])
-        manual = [command] if command else []
     else:
         tx = Transaction.load(store, entry)
-        details = _step_details(env, tx) + _repair_notes(env, tx, tx.started())
-        manual = _manual_undo(env, tx, tx.started())
-    if manual:
-        details.append(_("These commands would finish the job by hand:"))
-        details += ["  " + command for command in manual]
+        details = _step_details(env, tx)
+    details += _by_hand_lines(env, tx, entry)
     text = _("Mark %(txid)s as abandoned; nothing else on the host changes") % {"txid": txid}
     change = Change("record:" + txid, "record", "abandon", txid, params, text, details=details)
     return _Found(entry, plan=Plan("rollback", changes=[change]), tx=tx)
+
+
+def _by_hand_lines(env, tx, entry):
+    """
+    What is left to do by hand when the record ``entry`` is closed. ``tx`` is
+    None for one that cannot be read.
+    """
+    if entry["operation"] == "remove-hooks" and _hook_is_gone(env):
+        # The commands of the undo would bring it back
+        return [_("The hook is gone already, so nothing is left to do by hand.")]
+    if tx is None:
+        lines = [removal_guide_text()]
+        command = MANUAL_REMOVAL.get(entry["operation"])
+        commands = [command] if command else []
+    else:
+        lines = _repair_notes(env, tx, tx.started())
+        commands = _manual_undo(env, tx, tx.started())
+    if commands:
+        lines.append(_("These commands would finish the job by hand:"))
+        lines += ["  " + command for command in commands]
+    return lines
+
+
+def _hook_is_gone(env):
+    """HookState.gone, or False when nobody can tell"""
+    try:
+        return importlib.import_module(".hooks", __package__).hook_state(env).gone
+    except Exception as e:
+        log.info("The state of the hook is not known: %s", e)
+        return False
 
 
 def _foreign_refusal(env, store, entry):

@@ -168,6 +168,13 @@ class Host:
     def json(self, *argv, wanted=hostcli.EXIT_OK, **kwargs):
         return json.loads(self.call(self.env(**kwargs), *argv, "--json", wanted=wanted)[0])
 
+    def killed(self, command, point, **where):
+        """bluevm-host is killed at a ``point`` of ``command``; what it did until then stays"""
+        plan = fakes.FaultPlan().at(point, crash=True, **where)
+        fakes.run_cli(self.env(answer="y", faults=plan), [command], expect_crash=True)
+        shutil.rmtree(self.root)
+        os.rename(plan.frozen, self.root)
+
     def check(self, wanted=hostcli.EXIT_OK, **kwargs):
         """Run "check", whose exit status must be ``wanted``"""
         report = self.json("check", wanted=wanted, **kwargs)
@@ -514,6 +521,8 @@ EXITS = {
     },
     "configured": NEVER_CHANGED,
     "changed": {
+        # The pages of the lost VM, which only root sees
+        ("check",): (WARNINGS, 0),
         ("history", "TXID"): (0, NEEDS_ROOT),
         **{("rollback", *args): (0, NEEDS_ROOT) for args in READ_ONLY["rollback"]},
         **{
@@ -1022,6 +1031,7 @@ def _part_e(pc):
     assert "8192 huge pages are still reserved for the VM %s" % VM in out
     pc.vms.destroy(VM)
     assert pc.pool() == 8192
+    _says(pc.check(WARNINGS).text, "Huge pages of a VM that does not run are still reserved")
     pc.run("hugepages", "free", "--stale", answer="y")
     assert (pc.pool(), pc.ledgers()) == (0, [])
     pc.run("install-hooks", answer="y")
@@ -1091,10 +1101,7 @@ class Orphan:
 
     def __init__(self, pc):
         self.pc = pc
-        plan = fakes.FaultPlan().at("runner:before", path="/usr/bin/dracut *", crash=True)
-        fakes.run_cli(pc.env(answer="y", faults=plan), ["setup-vfio"], expect_crash=True)
-        shutil.rmtree(pc.root)
-        os.rename(plan.frozen, pc.root)
+        pc.killed("setup-vfio", "runner:before", path="/usr/bin/dracut *")
         pc.build.write(_image() + ".tmp", b"half of an image", mode=0o600)
         pc.build.process(self.PID, "dracut", "/usr/bin/bash")
         self._lock = os.open(pc.local(txn.SETUP_LOCK), os.O_RDWR)
@@ -1490,11 +1497,69 @@ def test_bluevm_hostflow_killed(path):
         pc.seams["monotonic"].sleep(seconds)
 
     out = pc.run("rollback", "--last", wanted=PLAN_CHANGED, answer="y", sleep=sleep)
-    _says(out, "The plan is not the expected one any more")
+    _says(out, "Something changed while this command waited", "The plan above is the new one")
     assert pc.early()
     pc.run("rollback", "--last", answer="y")
     assert pc.tree() == before
     assert pc.transactions("setup-vfio", "rolled-back") == [txid]
+
+
+def _named(text):
+    """The commands of bluevm-host that ``text`` tells the owner to run, in its order"""
+    return [words.split() for words in re.findall("'sudo bluevm-host ([^']+)'", text)]
+
+
+# The command that is killed: what ran before it, and where it is then
+KILLED = {
+    "setup-vfio": (["install-hooks"], "runner:before", "/usr/bin/dracut *"),
+    "remove-vfio": (["setup-vfio"], "runner:before", "/usr/bin/dracut *"),
+    "install-hooks": ([], "fsync-dir", HOOK),
+}
+
+
+@pytest.mark.parametrize("command", list(KILLED))
+@pytest.mark.parametrize("way", ["--last", "named"])
+def test_bluevm_hostflow_unfinished(path, command, way):
+    # What works beside an unfinished change is what "check" says, and the
+    # commands that the answers name lead from there back to the start
+    pc = PC(path)
+    start = pc.tree()
+    before, point, where = KILLED[command]
+    for done in before:
+        pc.run(done, "--yes")
+    pc.killed(command, point, path=where)
+    unfinished = pc.newest(command, "applying")
+
+    # owner-10. The restart that setup-vfio still needs would come with one
+    # half of remove-vfio.
+    check = pc.check(ERRORS)
+    [result] = check.found("setup-transactions")
+    assert "Restart the computer." not in check.advice()
+    sentence = "Only (.*)the hugepages commands work until this change is undone\\."
+    works = re.match(sentence, result["detail"]).group(1)
+    named = _named(result["advice"])[:1]
+    for operation in txn.OPERATION_CHANGE_IDS:
+        refused = operation not in works
+        out = pc.run(operation, wanted=REFUSED if refused else 0, answer="y")
+        assert ("(open-transaction)" in out) is refused, operation
+        named += _named(out)[:1] if refused else []
+    assert ("remove-hooks" in works) is (command != "install-hooks")
+    for args in (["alloc", "--gib", "2"], ["status"], ["free"], ["free", "--stale"]):
+        pc.run("hugepages", *args, answer="y")
+
+    # guide-5. A remove-hooks that came later cannot be undone before this
+    # change, so --last does not mean that one.
+    for later in pc.transactions("remove-hooks"):
+        out = pc.run("rollback", later, wanted=REFUSED, answer="y")
+        named += _named(out)[:1]
+    assert named == [["rollback", unfinished]] * len(named)
+    words = ["rollback", "--last"] if way == "--last" else named[0]
+    assert "Roll back %s (%s, " % (unfinished, command) in pc.run(*words, answer="y")
+    assert pc.transactions(command, "rolled-back") == [unfinished]
+    outs = [pc.run("rollback", "--last", answer="y") for _record in range(3)]
+    assert "Nothing to do" in outs[-1]
+    pc.reboot()
+    assert _differences(start, pc.tree()) == []
 
 
 @pytest.mark.parametrize("mode", [mode for mode in fakes.FakeDracut.MODES if mode != "noise"])
@@ -1688,7 +1753,7 @@ def test_bluevm_hostflow_uninstalled(path, state):
             assert "Already undone: " in pc.run("rollback", "--last", answer="y")
         assert "Nothing to do" in pc.run("rollback", "--last", answer="y")
     else:
-        assert "bluevm-host has not changed this host yet." in check.text
+        assert "No change is recorded." in check.text
         left = []
     assert not any(os.path.exists(pc.local(path)) for path in left)
     pc.configure()
@@ -1774,10 +1839,31 @@ def test_bluevm_hostflow_lost_vm(path):
     assert pc.pool() == 8192
     assert pc.vms.start(VM) is None
     assert pc.pool() == 8192
+    assert pc.check().status("hugepages-capacity") == ["ok"]
     pc.vms.destroy(VM, hook=False)
     pc.later(minutes=1)
-    pc.run("hugepages", "free", "--stale", answer="y")
+    # owner-07: nothing else returns these 16 GiB, and check says what does
+    check = pc.check(WARNINGS)
+    assert check.problems() == [("hugepages-capacity", "warning")]
+    [advice] = check.advice()
+    [command] = _named(advice)
+    pc.run(*command, answer="y")
     assert (pc.pool(), pc.ledgers()) == (0, [])
+    assert pc.check().status("hugepages-capacity") == ["ok"]
+
+
+def test_bluevm_hostflow_not_remapped(path):
+    # owner-04: Linux switches interrupt remapping off, as after a kernel
+    # update. All that blueVM made is in place, and no VM can have the card.
+    pc = PC(path)
+    pc.add_vm()
+    pc.configure()
+    assert pc.check().problems() == []
+    pc.build.interrupts(remapped=False)
+    for user in (False, True):
+        check = pc.check(ERRORS, user=user)
+        assert check.problems() == [("iommu", "error")]
+        _says(check.text, "Interrupt remapping is off")
 
 
 def test_bluevm_hostflow_disk_names(path):
