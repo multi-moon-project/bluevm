@@ -106,8 +106,10 @@ def run_history(env, args, out):
     obj["files"] = [{"path": path, "size": size} for path, size in files]
     if entry["state"] in txn.RECORD_STATES:
         obj["record"] = entry
-    for line in _head_lines(entry, pending) + _detail_lines(store, entry, files):
-        out.line(line)
+    if out.shows_text:
+        # A step may look into a boot image for its lines
+        for line in _head_lines(entry, pending) + _detail_lines(store, entry, files):
+            out.line(line)
     return finish(hostcli.EXIT_OK)
 
 

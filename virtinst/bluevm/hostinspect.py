@@ -1610,16 +1610,18 @@ def package_managers(env):
 
 def service_state(env, unit):
     """
-    (enabled, active, masked) of the systemd unit ``unit``, each True or
-    False, or None when systemctl gives no answer. As long as a unit is
-    masked, systemd refuses to enable or start it.
+    (enabled, active, masked) of the systemd unit ``unit``: two times True
+    or False, then "masked", "masked-runtime" for a mask that the next
+    restart ends, or "". None when systemctl gives no answer. As long as a
+    unit is masked, systemd refuses to enable or start it.
     """
     enabled = _query(env, "systemctl", "is-enabled", unit)
     active = _query(env, "systemctl", "is-active", unit)
+    state = None if enabled is None else enabled.stdout.strip()
     return (
         None if enabled is None else enabled.returncode == 0,
         None if active is None else active.returncode == 0,
-        None if enabled is None else enabled.stdout.strip() == "masked",
+        state if state in (None, "masked", "masked-runtime") else "",
     )
 
 

@@ -1796,6 +1796,14 @@ def test_bluevm_setupcheck_libvirt_socket(tmp_path):
             "Run 'sudo systemctl unmask virtqemud.socket', then '%s'." % advice,
             None,
         )
+        # A mask that is only in /run ends by itself
+        _socket(builder, "masked-runtime", active)
+        assert _facts(_one(env, "libvirt-service")) == (
+            WARNING,
+            "virtqemud.socket is masked: somebody has switched it off until the next restart.",
+            "Restart the computer.",
+            None,
+        )
     _socket(builder, "enabled", "active")
     assert _one(env, "libvirt-service").status == OK
 

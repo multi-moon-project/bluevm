@@ -998,6 +998,8 @@ class InitramfsStep(txn.Step):
         self._in_effect = False
         # The result of _plain_kernels()
         self._fallbacks = None
+        # True when the undo of a remove-vfio brings early binding back
+        self._binds_again = None
         # Seconds spent waiting for other builders
         self._waited = 0
         # True when an undo has said what to do about a full or read-only disk
@@ -1682,13 +1684,10 @@ class InitramfsStep(txn.Step):
     def undo_notes(self, env):
         notes = []
         if self.purpose == CONFIGURE and self.restart_required:
-            text = _(
-                "The configuration files stay. After the restart, 'bluevm-host check' shows "
-                "which driver the GPU has."
-            )
+            text = _("The configuration files stay.") + " " + _open_driver_note()
             notes += host_driver_notes() if self.config_created else [text]
         if self.purpose == REGENERATE and self.restart_required:
-            notes.append(_bound_again_note())
+            notes.append(self._removal_undone_note(env))
         plain = self._plain_kernels()
         built = {each.kver for each in self._queued_after(env) + self._later}
         for kernel in self.kernels:
@@ -1697,6 +1696,27 @@ class InitramfsStep(txn.Step):
                     built.add(kernel.kver)
         text = _("%(kver)s is no fallback any more: its image gets early binding too.")
         return notes + [text % {"kver": kver} for kver in sorted(plain & built)]
+
+    def _earlier_images(self, env):
+        """The paths where the images from before the change are, for those that come back"""
+        for kernel in self.kernels:
+            action = self._undo_action(env, kernel)
+            if action == _KEEP:
+                yield kernel.image
+            elif action == _RESTORE:
+                yield self.transaction.txdir + "/" + kernel.backup
+
+    def _removal_undone_note(self, env):
+        """
+        The note for the undo of a remove-vfio. The configuration comes back
+        with its file, or with an image that held it without the file. The
+        preview looks: after the undo the backups are gone.
+        """
+        if self._binds_again is None:
+            self._binds_again = self.before_sha256 is not None or any(
+                image_file(env, image, MODPROBE_CONF) for image in self._earlier_images(env)
+            )
+        return _bound_again_note() if self._binds_again else _open_driver_note()
 
     def undo(self, env, txdir):
         self._waited = 0
@@ -2018,17 +2038,19 @@ class InitramfsStep(txn.Step):
 
     def restart_lines(self, env):
         if self.purpose == REGENERATE and self.status == "undone":
-            return [_bound_again_note()]
+            return [self._removal_undone_note(env)]
         if self.status != "applied":
             return []
         if not self.from_record:
             return self.after_restart
-        if self.purpose == REGENERATE:
+        config = None if self.purpose == REGENERATE else env.hostfs.read_text(MODPROBE_CONF)
+        if config is None:
+            # A later remove-vfio has given the GPU back
             return []
         boot = hostinspect.boot_snapshot(env)
         fallback = self.transaction.record.get("fallback")
         look = functools.partial(image_facts, env)
-        return _recovery_lines(boot, _rescue_of(env, boot), fallback, look)
+        return _recovery_lines(boot, _rescue_of(env, boot), fallback, _config_ids(config), look)
 
     def history_lines(self):
         lines = [
@@ -2138,10 +2160,15 @@ def _bound_again_note():
     )
 
 
-def _fallback_title(boot, rescue, fallback, look):
+def _open_driver_note():
+    """The note for a rollback that does not decide which driver the GPU gets"""
+    return _("After the restart, 'bluevm-host check' shows which driver the GPU has.")
+
+
+def _fallback_title(boot, rescue, fallback, ids, look):
     """
     The title of the boot entry of ``fallback``, or None when it does not
-    start or its image does not leave the GPU to the host.
+    start or its image does not leave the GPU, with the ``ids``, to the host.
     ``look(image)`` returns the ImageFacts of an image, or None.
     """
     kernel = _KERNEL_PREFIX + fallback if fallback not in (None, RESCUE) else None
@@ -2151,17 +2178,17 @@ def _fallback_title(boot, rescue, fallback, look):
     if not any(titles):
         return None
     facts = look(_image_of(kernel[len(_KERNEL_PREFIX) :]))
-    if facts is None or not facts.readable or facts.config or not facts.keeps_display:
+    if facts is None or not facts.readable or facts.takes(ids) or not facts.keeps_display:
         return None
     return printable(next(filter(None, titles)))
 
 
-def _recovery_lines(boot, rescue, fallback, look):
+def _recovery_lines(boot, rescue, fallback, ids, look):
     """
     The way back when the desktop does not come up after setup-vfio, step by
     step; the arguments are those of _fallback_title()
     """
-    title = _fallback_title(boot, rescue, fallback, look)
+    title = _fallback_title(boot, rescue, fallback, ids, look)
     second = "2. " + escape_advice()
     if title is not None:
         second = _(
@@ -2981,14 +3008,14 @@ def _interrupts_warning(snapshot):
     return ["%s %s" % (text, advice)]
 
 
-def _after_restart(snapshot, fallback):
+def _after_restart(snapshot, fallback, ids):
     """The end of the result: what to do before the restart, and the way back"""
     monitor = _(
         "Before you restart, check that the monitor is plugged into the motherboard. The graphics "
         "card will not show a picture any more."
     )
     look = snapshot.images.get
-    return [monitor] + _recovery_lines(snapshot.boot, snapshot.rescue, fallback, look)
+    return [monitor] + _recovery_lines(snapshot.boot, snapshot.rescue, fallback, ids, look)
 
 
 def _monitor_note():
@@ -3069,7 +3096,8 @@ def plan_setup_vfio(snapshot, gpu=None):
     refusals += _boot_refusals(snapshot, fallback, sha256)
     no_space = _disk_refusals(snapshot, waiting, backup_bytes, fallback) if waiting else []
     refusals += no_space if steps or snapshot.privileged else []
-    recorded, warnings = _checked_fallback(snapshot, fallback, {_id_of(state) for state in states})
+    ids = {_id_of(state) for state in states}
+    recorded, warnings = _checked_fallback(snapshot, fallback, ids)
     warnings = _interrupts_warning(snapshot) + warnings
     # While another change of these files is unfinished, the engine has to
     # say so, whatever the files and images look like
@@ -3091,7 +3119,7 @@ def plan_setup_vfio(snapshot, gpu=None):
                 config_created=not all(config.exists for config in snapshot.configs),
                 before_sha256=_content_sha256(snapshot.configs[0]),
                 after_sha256=sha256,
-                after_restart=_after_restart(snapshot, recorded),
+                after_restart=_after_restart(snapshot, recorded, ids),
             )
         )
     return Plan(

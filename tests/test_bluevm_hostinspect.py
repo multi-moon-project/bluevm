@@ -1746,17 +1746,17 @@ def test_bluevm_hostinspect_package_managers_forged_status(tmp_path):
 
 def test_bluevm_hostinspect_service_state(tmp_path):
     env, builder = _host(tmp_path, euid=1000)
-    assert hostinspect.service_state(env, "virtqemud.socket") == (True, True, False)
-    assert hostinspect.service_state(env, "libvirtd.service") == (False, False, False)
-    assert hostinspect.service_state(env, "nothing.service") == (False, False, False)
+    assert hostinspect.service_state(env, "virtqemud.socket") == (True, True, "")
+    assert hostinspect.service_state(env, "libvirtd.service") == (False, False, "")
+    assert hostinspect.service_state(env, "nothing.service") == (False, False, "")
     for enabled, active, expected in (
-        ("enabled", "inactive", (True, False, False)),
-        ("disabled", "active", (False, True, False)),
-        ("masked", "inactive", (False, False, True)),
+        ("enabled", "inactive", (True, False, "")),
+        ("disabled", "active", (False, True, "")),
+        ("masked", "inactive", (False, False, "masked")),
         # Its socket stays open until somebody stops it
-        ("masked", "active", (False, True, True)),
+        ("masked", "active", (False, True, "masked")),
         # Until the next restart only, which ends it by itself
-        ("masked-runtime", "inactive", (False, False, False)),
+        ("masked-runtime", "inactive", (False, False, "masked-runtime")),
     ):
         units = {"virtqemud.socket": {"enabled": enabled, "active": active}}
         fakes.FakeSystemctl(env).state.save({"units": units, "reloads": []})

@@ -105,10 +105,8 @@ BOUND_AGAIN = (
     "After the restart the GPU goes to vfio-pci again. To give it back to the host, run 'sudo "
     "bluevm-host remove-vfio' before you restart."
 )
-NEUTRAL = (
-    "The configuration files stay. After the restart, 'bluevm-host check' shows which driver the "
-    "GPU has."
-)
+OPEN_DRIVER = "After the restart, 'bluevm-host check' shows which driver the GPU has."
+NEUTRAL = "The configuration files stay. " + OPEN_DRIVER
 # What a successful setup-vfio says after "Restart required."
 PLUG_IN = (
     "Before you restart, check that the monitor is plugged into the motherboard. The graphics card "
@@ -2272,6 +2270,18 @@ def _stays(kver):
     return "%s keeps its current image as a fallback until a kernel update removes it." % kver
 
 
+# From an old guide; nobody knows what such a command does
+OLD_GUIDES = (
+    "options vfio-pci ids=8086:1533,10DE:2482\n",
+    "install vfio-pci /usr/local/bin/override\n",
+)
+
+
+def _with_guide(text):
+    """A rescue image with ``text`` in a modprobe file that is not blueVM's"""
+    return fakes.FakeImage("rescue", {"/etc/modprobe.d/vfio.conf": text}).to_bytes()
+
+
 def test_bluevm_vfio_fallback_image(hosts):
     # As root the image that stays is looked into: it may give the card to
     # vfio-pci, lack the host's graphics driver, be damaged, or not boot
@@ -2279,12 +2289,8 @@ def test_bluevm_vfio_fallback_image(hosts):
         return fakes.FakeImage("rescue", files, modules).to_bytes()
 
     given = ["%s has early binding already." % RESCUE_IMAGE, WARN_NONE_LEFT]
-    path = "/etc/modprobe.d/vfio.conf"
-    cases = [
+    cases = [(_with_guide(text), given) for text in OLD_GUIDES] + [
         (image({MODPROBE_CONF: "x"}), given),
-        # From an old guide; nobody knows what such a command does
-        (image({path: "options vfio-pci ids=8086:1533,10DE:2482\n"}), given),
-        (image({path: "install vfio-pci /usr/local/bin/override\n"}), given),
         (b"damaged", ["lsinitrd cannot read %s." % RESCUE_IMAGE, WARN_NONE_LEFT]),
     ]
     for data, warnings in cases:
@@ -8215,6 +8221,30 @@ def test_bluevm_vfio_notes_bound_again(hosts):
     assert _drivers(host, RTX, AUDIO) == [VFIO, VFIO]
 
 
+def test_bluevm_vfio_notes_bound_again_image(hosts):
+    # Nothing was set up: remove-vfio only built the images again because
+    # lsinitrd cannot read one of them
+    host = hosts(prepare=_write(_image(OLD), "damaged", 0o600))
+    txid = host.apply(*REMOVE)
+    assert _notes(host, "rollback", txid) == ["Restart required.", OPEN_DRIVER]
+    assert _after(host.json("rollback", txid, "--yes")["result"]) == [OPEN_DRIVER]
+    host.reboot()
+    assert _drivers(host, RTX, AUDIO) == ["nouveau", "snd_hda_intel"]
+    # Somebody took the files away before, but not from the newest image
+    host = _set_up(hosts)
+    for path in vfio.CONFIG_PATHS:
+        host.build.remove(path)
+    _put_image(host.build, OLD, _plain(OLD))
+    txid = host.apply(*REMOVE)
+    assert _notes(host, "rollback", txid) == ["Restart required.", BOUND_AGAIN]
+    # Also after a power cut, when that image is back already
+    host = _crash(host, ("rollback", txid, "--yes"), "rename", path=_image(OLD))
+    assert _notes(host, "rollback", txid) == ["Restart required.", BOUND_AGAIN]
+    assert _after(host.json("rollback", txid, "--yes")["result"]) == [BOUND_AGAIN]
+    host.reboot()
+    assert _drivers(host, RTX, AUDIO) == [VFIO, VFIO]
+
+
 def test_bluevm_vfio_notes_interrupts(hosts, monkeypatch):
     # As the Host Check has it. No refusal: a new BIOS or kernel can bring it
     # back. Another version of the check may not know it.
@@ -8266,11 +8296,12 @@ def test_bluevm_vfio_recovery(hosts):
     def no_driver(build):
         build.write(RESCUE_IMAGE, fakes.FakeImage("rescue", modules=()).to_bytes(), 0o600)
 
+    guides = [_write(RESCUE_IMAGE, _with_guide(text)) for text in OLD_GUIDES]
     assert bootargs.boot_menu_step().startswith("1. ")
     cases = [(hosts(), RESCUE_FIRST), (hosts(rescue=False), _recovery(_choose(OLD)))]
     # With a rescue entry that does not start, the older kernel keeps its image
     cases.append((hosts(prepare=no_modules), _recovery(_choose(OLD))))
-    for prepare in (no_title, no_driver):
+    for prepare in (no_title, no_driver, *guides):
         cases.append((hosts(prepare=prepare), _recovery(ESCAPE)))
     cases.append((hosts(kernels=(NEW,), rescue=False), _recovery(ESCAPE)))
     for host, wanted in cases:
@@ -8283,25 +8314,47 @@ def test_bluevm_vfio_recovery_history(hosts):
     # "history" looks at the host as it is now
     host = hosts()
     txid = host.apply(*SETUP)
-    # Somebody makes a new rescue entry, which gets early binding
+    # Somebody makes a new rescue entry, which gets early binding from the
+    # files of blueVM or from another one. A file for other devices is fine.
     rescue = host.read(RESCUE_IMAGE)
-    host.build.write(RESCUE_IMAGE, host.read(_image(NEW)), mode=0o600)
-    assert _history(host, txid)[-4:] == _recovery(ESCAPE)
-    host.build.write(RESCUE_IMAGE, rescue, mode=0o600)
+    for data in (host.read(_image(NEW)), *map(_with_guide, OLD_GUIDES)):
+        host.build.write(RESCUE_IMAGE, data, mode=0o600)
+        assert _history(host, txid)[-4:] == _recovery(ESCAPE)
+    for data in (_with_guide("options vfio-pci ids=8086:1533\n"), rescue):
+        host.build.write(RESCUE_IMAGE, data, mode=0o600)
+        assert _history(host, txid)[-4:] == RESCUE_FIRST
     host.build.remove("/usr/lib/modules/" + OLD)
     assert _history(host, txid)[-4:] == _recovery(ESCAPE)
     # Once the change is undone there is no way back to show, and there is
-    # none for a remove-vfio
+    # none for a remove-vfio, nor for a setup-vfio whose files it took away
     host = hosts(rescue=False)
     txid = host.apply(*SETUP)
     host.reboot()
     removed = host.apply(*REMOVE)
-    assert "If the desktop" not in host.run("history", removed)
+    for each in (removed, txid):
+        assert host.json("history", each)["transaction"]["state"] == "applied"
+        assert "If the desktop" not in host.run("history", each)
     host.run("rollback", removed, "--yes")
     assert _history(host, txid)[-4:] == _recovery(_choose(OLD))
     assert "vfio-pci again" not in host.run("history", removed)
     host.run("rollback", txid, "--yes")
     assert "If the desktop" not in host.run("history", txid)
+
+
+def test_bluevm_vfio_recovery_history_json(hosts):
+    # The JSON has none of these lines, so nothing is read for them
+    host = hosts()
+    txid = host.apply(*SETUP)
+    for argv, looks in (
+        (["history", txid], True),
+        (["history", txid, "--json"], False),
+        (["--debug", "history", txid, "--json"], True),
+    ):
+        host.env.runner.calls.clear()
+        code, out, err = fakes.run_cli(host.env, argv)
+        assert code == hostcli.EXIT_OK, err
+        assert bool(host.env.runner.calls) == looks
+        assert (RESCUE_FIRST[2] in out + err) == looks
 
 
 #########################
@@ -8436,6 +8489,9 @@ def test_bluevm_vfio_progress_silent(hosts, diary):
     assert READING not in fakes.run_cli(host.user().env, ["check", "--setup-only"])[2]
     for argv in (("history",), ("rollback", txid, "--dry-run"), ("test-other", "--dry-run")):
         assert diary(host, *argv) == []
+    # That the files come back is enough to know what the restart brings
+    txid = host.apply(*REMOVE)
+    assert diary(host, "rollback", txid, "--dry-run") == []
 
 
 def test_bluevm_vfio_progress_json(hosts, diary):
@@ -8454,6 +8510,11 @@ def test_bluevm_vfio_progress_others(hosts, diary):
     host.run(*SETUP)
     host.env.faults = _Hook(UNDO_IMAGES, lambda: _busy_builder(host, 30))
     assert diary(host, *UNDO) == [OTHERS, *_restores(NEW, OLD), LOOK]
+    # One that never ends is asked for again, but no longer waited for
+    host = hosts()
+    host.run(*SETUP)
+    host.env.faults = _Hook(UNDO_IMAGES, lambda: _busy_builder(host))
+    assert _stderr(host, *UNDO, wanted=INCOMPLETE).count(OTHERS) == 1
 
 
 def _signals(host, *signums, nth=1):

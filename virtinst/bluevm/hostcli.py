@@ -344,6 +344,11 @@ class Output:
         self.changing = False
         self._told = set()
 
+    @property
+    def shows_text(self):
+        """False when nobody sees line() and error(), so a caller can save itself the work"""
+        return self.debug or not self.json_mode
+
     def line(self, text=""):
         """A line of human text"""
         if not self.json_mode:
@@ -353,7 +358,7 @@ class Output:
 
     def error(self, text):
         """A line of human text about a problem: stderr, not with --json"""
-        if not self.json_mode or self.debug:
+        if self.shows_text:
             write_best_effort(self.env.stderr, text + "\n")
 
     def progress(self, text, once=False, first=False):

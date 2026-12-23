@@ -661,6 +661,15 @@ def check_libvirt_service(env, _conn):
                 None,
             )
         )
+    elif masked == "masked-runtime":
+        found.append(
+            (
+                STATUS_WARNING,
+                _("%(unit)s is masked: somebody has switched it off until the next restart.")
+                % {"unit": _LIBVIRT_SOCKET},
+                _("Restart the computer."),
+            )
+        )
     elif masked:
         found.append(
             (
