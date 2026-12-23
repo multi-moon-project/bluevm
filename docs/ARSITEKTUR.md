@@ -104,7 +104,7 @@ Host Linux  ── iGPU ──► monitor utama
 
 Kalau ada fungsi GPU yang masih dipegang driver host, tab Setup tidak menyalakan VM. Start dari jalur lain ditolak hook dengan pesan "PCI device ... is driven by the host driver ...". Tanpa hook, atau kalau hanya fungsi selain gambar yang belum terikat, libvirt yang menolak dengan pesan "Unmanaged PCI device ... must be manually detached from the host". Jangan ikuti pesan libvirt itu dengan `virsh nodedev-detach` saat desktop berjalan. Itulah pelepasan driver di tengah sesi yang bisa membuat desktop macet, dan justru itu yang dihindari blueVM. Jalankan `bluevm-host check` dan ikuti sarannya, biasanya `setup-vfio` lalu restart.
 
-Hanya VM yang XML-nya dibuat pembuat profil sejak W0 memakai `managed='no'`, untuk semua fungsi kartu, juga kartu dengan lebih dari dua fungsi (misalnya kartu NVIDIA dengan port USB-C). VM yang dibuat sebelum W0 tidak diubah otomatis dan masih memakai `managed='yes'`.
+Hanya VM yang XML-nya dibuat pembuat profil sejak W0 memakai `managed='no'`, untuk semua fungsi kartu, juga kalau fungsinya lebih dari dua. Kartu yang punya kontroler USB sendiri (biasanya untuk port USB-C) belum bisa dipakai blueVM: host selalu mengambil kontroler itu saat boot, jadi wizard menolak kartunya. VM yang dibuat sebelum W0 tidak diubah otomatis dan masih memakai `managed='yes'`.
 
 ## Pembagian resource
 

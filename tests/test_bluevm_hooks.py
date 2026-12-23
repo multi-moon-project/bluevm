@@ -35,7 +35,7 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hooks, hostcli, hostrun, provisioning, qemuhook, setupcheck, txn
+from virtinst.bluevm import hooks, hostcli, hostrun, provisioning, qemuhook, setupcheck, txn, vfio
 from virtinst.bluevm.detect import PCIAddress
 from virtinst.bluevm.hostcheck import CheckResult
 from virtinst.bluevm.profile import BLUEVM_XMLNS
@@ -2795,9 +2795,8 @@ def test_bluevm_hooks_check_guard_refused(hosts, prepare, device, words):
 
 REFUSES = "libvirt refuses to start win11 until %s is on vfio-pci (driver: %s)"
 SLOT_ADVICE = (
-    "See the gpu-binding result of the graphics card. Do not detach the card by hand ('virsh "
-    "nodedev-detach') while the host runs; that is the runtime detach blueVM avoids. Follow the "
-    "advice above and restart."
+    "Follow the advice of 'Passthrough GPU binding' above and restart. Do not detach the card by "
+    "hand ('virsh nodedev-detach') while the host runs; that is the runtime detach blueVM avoids."
 )
 TAKE_CARD_OUT = (
     "Take this card out of the VM: 'sudo virsh edit win11'. Do not detach it by hand ('virsh "
@@ -3116,6 +3115,12 @@ def test_bluevm_hooks_check_guard_reference_card(hosts):
         assert found == ((ERROR, lines, [SLOT_ADVICE]) if lines else (OK, [PASSES], []))
         found = _check_guard(hosts, prepare, _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes"))
         assert found == (WARNING, [_managed_text(RTX, RTX_AUDIO)], [MANAGED_ADVICE])
+
+
+def test_bluevm_hooks_check_guard_slot_advice(hosts):
+    # The advice names the other check by the title that the user sees
+    title = vfio.check_gpu_binding(hosts.reference(fresh=False), None)[0].title
+    assert title == "%s at %s" % (SLOT_ADVICE.split("'")[1], RTX)
 
 
 def test_bluevm_hooks_check_guard_two_cards(hosts):

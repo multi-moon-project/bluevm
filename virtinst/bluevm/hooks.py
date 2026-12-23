@@ -1470,9 +1470,9 @@ class _DomainGuard:
             return self._take_card_out(names, cards[slot])
         if slot in cards:
             return _(
-                "See the gpu-binding result of the graphics card. Do not detach the card by hand "
-                "('virsh nodedev-detach') while the host runs; that is the runtime detach blueVM "
-                "avoids. Follow the advice above and restart."
+                "Follow the advice of 'Passthrough GPU binding' above and restart. Do not detach "
+                "the card by hand ('virsh nodedev-detach') while the host runs; that is the "
+                "runtime detach blueVM avoids."
             )
         if self.function(bdf)["driver"] not in _UNUSED:
             # As the wizard, which starts no VM that takes a device from a
