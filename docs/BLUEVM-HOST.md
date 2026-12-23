@@ -192,7 +192,7 @@ Sekarang update Fedora yang menunggu boleh dipasang: restart dari desktop dan bi
 ### Langkah 8: Sambungkan DisplayPort, lalu buat VM
 
 1. Sambungkan RTX 3070 Ti ke monitor yang sama dengan kabel DisplayPort. PC boleh tetap menyala, dan kabel HDMI tetap terpasang. Kalau monitor tidak punya input DisplayPort, kabari Claude dulu.
-2. Fedora tetap tampil di input HDMI. Kalau layar gelap karena monitor pindah sendiri, pilih lagi input HDMI dengan tombol di monitor. Selama dipasang, Windows tampil di sebuah jendela di Fedora; di input DisplayPort baru setelah driver NVIDIA terpasang di dalamnya. Bagian ini belum diuji di PC asli.
+2. Fedora tetap tampil di input HDMI. Kalau layar gelap karena monitor pindah sendiri, pilih lagi input HDMI dengan tombol di monitor. Selama dipasang, Windows tampil di sebuah jendela di Fedora; di input DisplayPort biasanya baru setelah driver NVIDIA terpasang di dalamnya. Bagian ini belum diuji di PC asli.
 3. Buat VM-nya dan pasang Windows dengan panduan [Membuat VM Windows 11](PANDUAN-WIZARD.md). Untuk memori, pilih **Balanced: 16 GiB for Windows** di sana; sisanya untuk Fedora. Panduan ini selesai di sini.
 
 Sebelum mengembalikan RTX ke Fedora, cabut kabel DisplayPort-nya. Kalau tidak, kotak login bisa muncul di layar yang tidak terlihat. Cabut juga kabel itu kalau jendela atau penunjuk mouse hilang di Windows asli.

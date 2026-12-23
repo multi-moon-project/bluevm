@@ -24,6 +24,7 @@ blueVM adalah fork dari [virt-manager](https://github.com/virt-manager/virt-mana
 | [CLAUDE.md](CLAUDE.md) | Sasaran siap-pakai, cara kerja pengembangan, dan gerbang verifikasi untuk agen coding |
 | [docs/PANDUAN-DUALBOOT.md](docs/PANDUAN-DUALBOOT.md) | Panduan orang awam memasang Fedora di samping Windows pada hardware acuan |
 | [docs/BLUEVM-HOST.md](docs/BLUEVM-HOST.md) | Panduan orang awam menyiapkan Fedora untuk VM Windows: memasang blueVM, menyerahkan GPU ke VM, membatalkannya, dan apa yang dilakukan kalau layar gelap. Rincian yang jarang dipakai ada di [lampirannya](docs/BLUEVM-HOST-LAMPIRAN.md) |
+| [docs/PANDUAN-WIZARD.md](docs/PANDUAN-WIZARD.md) | Panduan orang awam membuat VM Windows 11 dengan blueVM: memasang Windows dan drivernya, mengulang dari awal, menghapus VM, dan apa yang dilakukan kalau ada masalah |
 | [docs/PINDAH-KE-FEDORA.md](docs/PINDAH-KE-FEDORA.md) | Panduan memindahkan pengembangan blueVM dari Windows ke Fedora, termasuk catatan untuk sesi Claude berikutnya |
 | [README.virt-manager.md](README.virt-manager.md) | README asli virt-manager |
 

@@ -952,7 +952,7 @@ Setelah Fedora berjalan, kabari Claude dengan foto hasil Tahap 7. Langkah beriku
 1. Memindahkan pengembangan blueVM ke Fedora: memasang git, VS Code, dan Claude Code, mengambil folder **blueVM** (dari GitHub, dari backup, atau dari partisi Windows), lalu menjalankan semua tes. Semua langkahnya ada di [panduan pindah ke Fedora](PINDAH-KE-FEDORA.md). Setelah ini blueVM dikembangkan di Fedora. Windows asli tetap ada untuk hal yang memang butuh Windows asli.
 2. Menjalankan blueVM dari folder source (tanpa dipasang) dan **Host Check** di hardware asli.
 3. Menyiapkan VFIO supaya RTX 3070 Ti bisa diserahkan ke VM. Langkahnya ada di panduan [Menyiapkan Fedora untuk VM Windows](BLUEVM-HOST.md).
-4. Membuat VM Windows 11 dan memasang Looking Glass untuk menampilkan layarnya.
+4. Membuat VM Windows 11 dan memasang Looking Glass untuk menampilkan layarnya. Cara membuat VM-nya ada di panduan [Membuat VM Windows 11](PANDUAN-WIZARD.md).
 
 Soal lisensi: menurut ketentuan lisensi Windows, satu lisensi berlaku untuk satu instalasi, baik di PC fisik maupun di VM. Windows 11 di dalam VM blueVM adalah instalasi terpisah dari Windows asli di PC ini, jadi butuh lisensinya sendiri.
 
