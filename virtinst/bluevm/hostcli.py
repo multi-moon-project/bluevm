@@ -167,9 +167,11 @@ class Operation:
     are argument lists that the help shows, and that the tests run.
     ``apply`` replaces the transaction engine: "hugepages" has one, because
     its changes are no transactions, and so do tests.
-    ``by_hand(env)`` belongs to a command that has to be a way out also when
-    it fails: the translated text and the command that do its job without
-    bluevm-host, or None when there is nothing to do. It never raises.
+    ``by_hand(env, result)`` belongs to a command that has to be a way out
+    also when it fails: the translated text and the command that do its job
+    without bluevm-host, or None when there is nothing to do. ``result`` is
+    the TxResult of a run that did not do the job, or None without one. The
+    command comes after its manual steps. It never raises.
     """
 
     def __init__(
@@ -629,9 +631,9 @@ def _apply_transaction(env, op, argv, plan, replan):
     return txn.apply(env, txn.TxStore(env), op.name, argv, plan, replan=replan)
 
 
-def _by_hand(env, op):
+def _by_hand(env, op, result=None):
     """The text and the command of ``op`` for the user, or []"""
-    return list(op.by_hand(env) or ()) if op.by_hand is not None else []
+    return list(op.by_hand(env, result) or ()) if op.by_hand is not None else []
 
 
 def _advise_by_hand(env, op, plan):
@@ -644,11 +646,12 @@ def _advise_by_hand(env, op, plan):
 
 def _finish_by_hand(env, op, result):
     """Add _by_hand() to the manual steps of ``result`` when the command did not do its job"""
-    way = _by_hand(env, op) if result.exit_code in _NOT_DONE else []
+    way = _by_hand(env, op, result) if result.exit_code in _NOT_DONE else []
     if way:
         text, command = way
-        if not result.manual_steps:
-            result.messages.append(text)
+        # With other steps, the last message is the one that introduces them
+        position = -1 if result.manual_steps else len(result.messages)
+        result.messages.insert(position, text)
         # Last: the other steps may bring back what it removes
         result.manual_steps.append(command)
 

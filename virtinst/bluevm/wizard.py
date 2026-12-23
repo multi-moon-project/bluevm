@@ -131,6 +131,7 @@ _DEFAULT_POOL_NAME = "default"
 _DISK_FORMAT = "qcow2"
 _VFIO_DRIVER = "vfio-pci"
 _SUBCLASS_AUDIO = 0x0403
+_SUBCLASS_USB = 0x0C03
 _MIB = 1024 * 1024
 _GIB = 1024 * _MIB
 _KIB = 1024
@@ -299,10 +300,30 @@ def _iommu_reason(gpu):
     )
 
 
+def _has_host_usb(gpu):
+    """
+    True when the host has the USB controller of a GPU with a USB-C port. Its
+    driver is built into the kernel, so setup-vfio refuses such a GPU.
+    """
+    return any(
+        (info.pci_class or 0) >> 8 == _SUBCLASS_USB
+        and info.driver_known
+        and info.driver != _VFIO_DRIVER
+        for info in gpu.functions
+    )
+
+
 def _gpu_choice(gpu, hfs):
     boot_vga = provisioning.boot_vga_state(hfs, gpu.address)
     reason = None
-    if boot_vga is True:
+    # First what the user cannot change
+    if _has_host_usb(gpu):
+        reason = _(
+            "This GPU has a USB controller, for a USB-C port. The host takes the controller at "
+            "every boot, so blueVM cannot give this GPU to a VM yet. The VM needs an NVIDIA GPU "
+            "without a USB controller."
+        )
+    elif boot_vga is True:
         reason = _(
             "The firmware uses this GPU for its boot display, so it must stay with the host. "
             "Make the integrated GPU the primary display in the firmware setup, then check again."

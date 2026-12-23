@@ -330,7 +330,7 @@ class GPUChoice:
     name: str
     functions: list[FunctionInfo]  # GPUInfo.passthrough_addresses order
     boot_vga: bool | None          # provisioning.boot_vga_state()
-    ready: bool                    # IOMMU_READY and boot_vga is not True
+    ready: bool                    # not_ready_reason is None
     not_ready_reason: str | None   # translated
 
     passthrough_addresses -> list[PCIAddress]
@@ -382,8 +382,17 @@ anything. Its rules:
     - False otherwise.
 
     This settles v1's contradiction (T-20).
-  - A GPU with `boot_vga is True` is not ready. The reason is the text in
-    section 3.9, the same rule as Phase 4's guard code `boot-vga`.
+  - A GPU is not ready for the first of these reasons that applies:
+    1. It has a USB controller, for a USB-C port: a function of class
+       0x0c03xx in its slot, whose driver is known and is not vfio-pci. The
+       host takes that function at every boot, and Phase 4 binds a card at
+       boot only, so it refuses such a card too (`builtin-driver`, S7R-02 in
+       FASE4-BLUEVM-HOST.md). An unknown driver, as on a remote connection,
+       is no reason. This one comes first, because the user cannot repair it.
+    2. `boot_vga is True`, the same rule as Phase 4's guard code `boot-vga`.
+    3. `iommu_status` is not IOMMU_READY.
+
+    The texts for the first two are in section 3.9.
 - **Host memory**, in this fixed order:
   1. `hfs` gives `/proc/meminfo` `MemTotal` through
      `provisioning.meminfo_value_kib` (source "meminfo").
@@ -890,6 +899,10 @@ def gpu_handoff_text(results, address, driver) -> str
 - **Boot VGA** (the GPU is not offered): "The firmware uses this GPU for its
   boot display, so it must stay with the host. Make the integrated GPU the
   primary display in the firmware setup, then check again."
+- **USB-C port** (the GPU is not offered): "This GPU has a USB controller, for
+  a USB-C port. The host takes the controller at every boot, so blueVM cannot
+  give this GPU to a VM yet. The VM needs an NVIDIA GPU without a USB
+  controller."
 
 W6 writes the guide section "Prepare the GPU for the VM" (in
 `docs/PANDUAN-WIZARD.md`). It states:
@@ -2958,6 +2971,11 @@ of these:
     ready; a missing `boot_vga` file gives False; a missing device directory
     gives None.
   - Host memory comes from meminfo.
+- **USB-C port (S7R-02).** A GPU with a USB controller on a host driver or on
+  none is not ready, with the text of section 3.9, also when the boot display
+  and the IOMMU are reasons too. With the controller on vfio-pci, or with an
+  unknown driver, it is no reason. The GPU of the reference host, which has a
+  display and an audio function only, is ready with every driver.
 - **Without HostFS.** Host memory comes from nodeinfo: the test driver
   reports 31,796 MiB for `<memory>32559108</memory>`, so the result is
   32,559,104 KiB ([V]).

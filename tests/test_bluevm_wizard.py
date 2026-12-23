@@ -551,6 +551,55 @@ def test_bluevm_wizard_facts_iommu(monkeypatch):
     assert choice(IOMMU_READY, name=None, vendor_id=None).name == "Unknown device"
 
 
+def test_bluevm_wizard_facts_usb_c(tmp_path, monkeypatch):
+    """
+    A GPU whose USB controller, for a USB-C port, stays with the host is no
+    choice, because no restart gives that controller to vfio-pci
+    """
+    conn = wizard_conn()
+    tree = _host(tmp_path)
+
+    def choice(driver, known=True, status=IOMMU_READY, pci_class=0x0C0330):
+        gpu = _gpu_info(status)
+        usb = {"pci_class": pci_class, "driver": driver, "driver_known": known}
+        gpu.functions += [
+            PCIDeviceInfo("", GPU_AUDIO, pci_class=0x040300, driver="snd_hda_intel"),
+            PCIDeviceInfo("", PCIAddress(0, 1, 0, 2), **usb),
+        ]
+        monkeypatch.setattr(wizard, "find_gpus", lambda *_args: [gpu])
+        [found] = gather_host_facts(conn, hostfs=tree.hostfs, topology=topo(APU)).gpus
+        assert found.ready == (found.not_ready_reason is None)
+        return found.not_ready_reason
+
+    reason = (
+        "This GPU has a USB controller, for a USB-C port. The host takes the controller at every "
+        "boot, so blueVM cannot give this GPU to a VM yet. The VM needs an NVIDIA GPU without a "
+        "USB controller."
+    )
+    assert choice("xhci_hcd") == reason
+    assert choice("ehci-pci", pci_class=0x0C0320) == reason
+    # Without a driver now: the next boot changes that
+    assert choice(None) == reason
+    assert choice("vfio-pci") is None
+    # A remote connection can leave the driver open
+    assert choice(None, known=False) is None
+    # Nobody has to repair the IOMMU or the boot display first for nothing
+    tree.fixture_device("0000:01:00.0", "nouveau", "1")
+    assert choice("xhci_hcd", status=IOMMU_NONE) == reason
+    assert choice("vfio-pci").startswith("The firmware uses this GPU for its boot display")
+
+
+def test_bluevm_wizard_facts_reference_gpu(tmp_path):
+    """The GPU of the reference computer has no USB controller, so it stays a choice"""
+    conn = wizard_conn()
+    for drivers in (("nouveau", "snd_hda_intel"), ("vfio-pci", "vfio-pci"), (None, None)):
+        tree = _host(tmp_path / str(drivers[0]), *drivers)
+        gpu = gather_host_facts(conn, hostfs=tree.hostfs, topology=topo(APU)).gpu(GPU)
+        assert [function.pci_class for function in gpu.functions] == [0x030000, 0x040300]
+        assert [function.driver for function in gpu.functions] == [name or "" for name in drivers]
+        assert (gpu.ready, gpu.not_ready_reason) == (True, None)
+
+
 def test_bluevm_wizard_facts_only_nvidia(tmp_path):
     """The integrated GPU of the host is never offered"""
     facts = gather_host_facts(

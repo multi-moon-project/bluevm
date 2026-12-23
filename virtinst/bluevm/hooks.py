@@ -565,17 +565,34 @@ def _copies_command(found):
     return "sudo rm -f " + " ".join(shlex.quote(path) for path in found.copies)
 
 
-def _removal_by_hand(env):
-    """For hostcli.Operation: the text and the command, None without a hook of blueVM"""
+def _removal_by_hand(env, result, had_hook):
+    """
+    For hostcli.Operation: the text and the command, None when there is
+    nothing of blueVM for libvirt to run. ``had_hook`` is True when this run
+    found a hook of blueVM before it changed anything.
+    """
+    gone = False
+    leftovers = []
     try:
         found = hook_state(env)
+        if found.exists and not found.ours:
+            return None
+        gone = found.state is not None and not found.exists
+        # Not every stray: only the names that bluevm-host itself gives
+        leftovers = [path for path in env.writer.temp_files(HOOK_PATH) if path in found.strays]
     except Exception as e:
         # It may be what stopped remove-hooks. rm does not need to know.
         log.info("The state of the hook is not known: %s", e)
+    incomplete = result is not None and result.exit_code == hostcli.EXIT_RESTORE_INCOMPLETE
+    # What completes the restore brings back the hook that this run removed
+    if gone and not leftovers and not (incomplete and had_hook):
+        return None
+    if result is not None and result.manual_steps:
+        text = _("If you do not want the hook back, run the last command below too.")
     else:
-        if found.state is not None and not found.ours:
-            return None
-    return _("To remove the hook by hand, run this command:"), txn.MANUAL_REMOVAL["remove-hooks"]
+        text = _("To remove the hook by hand, run this command:")
+    paths = [shlex.quote(path) for path in leftovers]
+    return text, " ".join([txn.MANUAL_REMOVAL["remove-hooks"], *paths])
 
 
 def _common_notes(found):
@@ -878,13 +895,21 @@ def remove_hooks_operation():
     # Of this run: the engine inspects the host again while it holds the
     # setup lock, and must not wait for libvirt then
     names = {}
+    had_hook = False
+
+    def inspect(env, _args):
+        nonlocal had_hook
+        facts = inspect_remove(env, names)
+        had_hook = facts.hook.ours
+        return facts
+
     return hostcli.Operation(
         "remove-hooks",
         _("Remove the libvirt hook of blueVM, for example when VMs do not start because of it"),
-        inspect=lambda env, _args: inspect_remove(env, names),
+        inspect=inspect,
         plan=plan_remove,
         examples=((), ("--dry-run",)),
-        by_hand=_removal_by_hand,
+        by_hand=lambda env, result: _removal_by_hand(env, result, had_hook),
     )
 
 
@@ -1088,6 +1113,10 @@ def _is_class(function, number):
     return function["pci_class"] is not None and function["pci_class"] >> 16 == number
 
 
+def _is_usb(function):
+    return (function["pci_class"] or 0) >> 8 == _CLASS_USB
+
+
 def check_host_devices(env, _conn):
     """What the hook keeps from the VMs, a note; WARNING when it cannot know all of it"""
     inventory = qemuhook.host_inventory(env.hostfs)
@@ -1208,17 +1237,37 @@ class _DomainGuard:
 
     def _cards(self, domain):
         """
-        The graphics cards that the VM takes: {slot: True for one of NVIDIA,
-        the only ones that setup-vfio binds and gpu-binding tells about}.
-        Only the VM's own devices count: a CPU with graphics can have a USB
-        controller in the slot of its display.
+        The graphics cards that the VM takes: {slot: None, or why the card
+        has to go because blueVM cannot bind it at boot}. Only the VM's own
+        devices count: a CPU with graphics can have a USB controller in the
+        slot of its display.
         """
         cards = {}
         for bdf, _origin, _managed in domain.pci_hostdevs:
             if _is_class(self.function(bdf), _CLASS_DISPLAY):
-                vendor = self.env.hostfs.read_text("%s/%s/vendor" % (_PCI_DEVICES, bdf))
-                cards[_slot(bdf)] = vendor == "0x%04x" % VENDOR_NVIDIA
+                cards[_slot(bdf)] = self._never_bound(domain, bdf)
         return cards
+
+    def _never_bound(self, domain, card):
+        """The answer of _cards() for the display function ``card``"""
+        slot = _slot(card)
+        vendor = self.env.hostfs.read_text("%s/%s/vendor" % (_PCI_DEVICES, card))
+        if vendor != "0x%04x" % VENDOR_NVIDIA:
+            taken = [bdf for bdf, _origin, _managed in domain.pci_hostdevs if _slot(bdf) == slot]
+            if all(self._is_ready(bdf) for bdf in taken):
+                # Somebody else binds it
+                return None
+            return _("blueVM binds only NVIDIA cards to vfio-pci at boot.")
+        # Like setup-vfio, which refuses the card then: the whole slot counts,
+        # also what the VM leaves out
+        for bdf in ["%s.%d" % (slot, number) for number in range(8)]:
+            if _is_usb(self.function(bdf)) and not self._is_ready(bdf):
+                return _(
+                    "This card has a USB controller, for a USB-C port. The host takes the "
+                    "controller at every boot, so a restart does not help, and blueVM cannot give "
+                    "such a card to a VM yet."
+                )
+        return None
 
     def result(self, name, xml):
         """The CheckResult of the VM ``name``"""
@@ -1319,38 +1368,42 @@ class _DomainGuard:
                     "controller from the host at every start, also with managed='no'"
                 )
                 found.add(STATUS_WARNING, text % values)
-            elif not managed and not self._is_ready(bdf, function):
+            elif not managed and not self._is_ready(bdf):
                 text = _(
                     "libvirt refuses to start %(name)s until %(bdf)s is on vfio-pci (driver: "
                     "%(driver)s)"
                 )
-                advice = self._bind_advice(names, function, cards.get(_slot(bdf)))
+                advice = self._bind_advice(names, bdf, cards)
                 found.add(STATUS_ERROR, text % values, advice)
 
-    def _is_ready(self, bdf, function):
+    def _is_ready(self, bdf):
         """True when libvirt gives the function to a VM as it is"""
         # The kernel makes vfio-dev for every driver of the VFIO family
         directory = "%s/%s/vfio-dev" % (_PCI_DEVICES, bdf)
-        return function["driver"] == _VFIO_DRIVER or self.env.hostfs.isdir(directory)
+        return self.function(bdf)["driver"] == _VFIO_DRIVER or self.env.hostfs.isdir(directory)
 
     @staticmethod
-    def _bind_advice(names, function, nvidia):
-        """``nvidia`` is the answer of _cards(), None for a function of no graphics card"""
-        if nvidia:
+    def _take_card_out(names, reason):
+        """The advice for a graphics card with a ``reason`` of _cards()"""
+        # Not managed='yes', which would only bring the warning of _managed()
+        text = _(
+            "Take this card out of the VM: '%(edit)s'. Do not detach it by hand ('virsh "
+            "nodedev-detach') while the host runs; that is the runtime detach blueVM avoids."
+        )
+        return reason + " " + text % names
+
+    def _bind_advice(self, names, bdf, cards):
+        """How the function ``bdf`` gets to vfio-pci, or that the VM cannot have it"""
+        slot = _slot(bdf)
+        if cards.get(slot):
+            return self._take_card_out(names, cards[slot])
+        if slot in cards:
             return _(
                 "See the gpu-binding result of the graphics card. Do not detach the card by hand "
                 "('virsh nodedev-detach') while the host runs; that is the runtime detach blueVM "
                 "avoids. Follow the advice above and restart."
             )
-        if nvidia is False:
-            # Not managed='yes', which would only bring the warning of _managed()
-            text = _(
-                "blueVM binds only NVIDIA cards to vfio-pci at boot. Take this card out of the VM: "
-                "'%(edit)s'. Do not detach it by hand ('virsh nodedev-detach') while the host "
-                "runs; that is the runtime detach blueVM avoids."
-            )
-            return text % names
-        if function["driver"] not in _UNUSED:
+        if self.function(bdf)["driver"] not in _UNUSED:
             # As the wizard, which starts no VM that takes a device from a
             # host driver, whatever "managed" says
             return _take_out(names)
@@ -1366,21 +1419,27 @@ class _DomainGuard:
         for bdf, origin, managed in domain.pci_hostdevs:
             # Nothing binds the USB controller of a USB-C port at boot, so
             # managed='no' would keep the VM from starting
-            usb = (self.function(bdf)["pci_class"] or 0) >> 8 == _CLASS_USB
+            usb = _is_usb(self.function(bdf))
             if managed and origin != "disk nvme" and _slot(bdf) in cards and not usb:
                 slots.setdefault(_slot(bdf), []).append(bdf)
-        for functions in slots.values():
+        for slot, functions in slots.items():
             text = _(
                 "%(name)s passes %(bdf)s with managed='yes', so when the VM starts while early "
                 "binding is not active, for example after an escape or fallback boot or after "
                 "remove-vfio and a restart, libvirt can take it from its host driver."
             )
-            advice = _(
-                "Set managed='no' on the VM's GPU hostdevs, as current blueVM profiles do "
-                "('%(edit)s')."
-            )
             values = dict(names, bdf=", ".join(functions))
-            found.add(STATUS_WARNING, text % values, advice % names)
+            if cards[slot]:
+                # The next advice, once the whole card has managed='no' as in
+                # the profiles
+                advice = self._take_card_out(names, cards[slot])
+            else:
+                advice = _(
+                    "Set managed='no' on the VM's GPU hostdevs, as current blueVM profiles do "
+                    "('%(edit)s')."
+                )
+                advice %= names
+            found.add(STATUS_WARNING, text % values, advice)
 
 
 def check_domain_guard(env, conn):
