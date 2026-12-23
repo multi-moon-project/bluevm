@@ -1371,6 +1371,75 @@ the reloads also with 262-3)
 - Evidence: `grubby/build/pkgdiff.txt`; `initramfs/dracut.diff.111-4-to-111-5.txt`;
   `misc/out/hugepages/kernel-7.3.10-*.txt`; `misc/out/rpmlock-updates/`; `hook/selinux/05`.
 
+### Rehearsals of the finished commands and of the application
+
+On 23 Dec 2026 two agents ran the finished `bluevm-host` and the application in Fedora 45 VMs with SELinux enforcing and
+Secure Boot on, one as the owner with the checklist of the design (section 14, parts A to F), one in the windows of
+virt-manager. The card was an emulated PCI device with two functions behind an emulated AMD IOMMU, and a script stood in for
+Windows. A second agent confirmed the findings about the application in another VM. This says nothing about the RTX, the
+monitor or GNOME.
+
+**F9.37 The rescue entry dies with the kernel it was made from.** (high; VM)
+- `/boot/vmlinuz-0-rescue-<machine-id>` is a copy of the kernel that was installed first, and its image works only with
+  `/lib/modules/<that version>`. After dnf had removed that kernel (`installonly_limit`), the start of the rescue entry
+  ended in emergency mode: `/boot/efi` is vfat, and the vfat module was gone. The root account is locked, so there is no
+  login, and Enter only repeats it.
+- With Fedora's limit of three kernels this comes with the third kernel update on a PC that has one kernel.
+- The version is in the header of the file, which every user can read (`file /boot/vmlinuz-0-rescue-*`).
+- `module_blacklist=vfio_pci`, typed at the normal entry, works all the same.
+- Evidence: `owner.20261223-002225.txt` line 3938 to 3998; `screen2.png`, `screen3.png` of that run.
+
+**F9.38 Interrupt remapping can be off although the IOMMU groups are there.** (high; VM, and the kernel source)
+- VFIO then refuses every device: "vfio_iommu_type1_attach_group: No interrupt remapping support" in the kernel log, and
+  "failed to setup container ... Operation not permitted" from QEMU.
+- The names of the interrupt chips in `/proc/interrupts` start with `IR-` only when remapping is on: 26 lines in the VM with
+  kernel 7.2.13, none with 7.3.10, 43 on the reference PC with 7.2.11.
+- Linux 7.3 looks for the I/O APIC of the southbridge by the PCI class of its device, an SMBus or an ISA bridge
+  (drivers/iommu/amd/init.c, `check_sb_ioapic()`); 7.2 compared the device number 00:14.0. The emulated IOMMU has no PCI
+  device there, so 7.3 switches remapping off in such a VM. The reference PC has its SMBus controller at 00:14.0 (class
+  0c05) and its first I/O APIC serves the interrupts 0 to 23, so 7.3 should find it; only a start with 7.3 shows it.
+- Evidence: `owner.20261222-214829.txt` lines 5802 to 5932; `owner.20261223-002225.txt` lines 4019 and 4055.
+
+**F9.39 What a start does with the card, and who answers first.** (high; VM)
+- After `setup-vfio` both functions were on vfio-pci at every normal start, with 7.2.11, 7.2.13 and 7.3.10, also from images
+  that kernel-install made after `setup-vfio`. They stayed there after every stop, a forced power-off and a loss of power,
+  and after 20 of 20 start and stop cycles.
+- The hook answers before libvirt's own check, from virt-manager and from virsh. Without the hook, and when no driver holds
+  the card, libvirt refuses with "Unmanaged PCI device ... must be manually detached from the host". No refusal changed a
+  driver. A transient copy with managed='yes' left the card on vfio-pci under early binding.
+- The healthy rescue entry gives function .0 to nouveau and .1 to vfio-pci; `BOOT_IMAGE=(hd0,gpt2)/vmlinuz-0-rescue-<id>`.
+
+**F9.40 Times and sizes of early binding.** (medium: a busy PC, 4 CPUs in the VM)
+- One image has 151 MB, its backup 144 to 177 MiB; `/var/lib/bluevm` has 294 MB with two kernels, and `/boot` 1.3 to 1.4 GiB
+  free. `setup-vfio` took 80 to 257 s in all, `remove-vfio` 67 to 221 s; the undo of `remove-vfio` copies the backup back
+  and takes seconds. The plan needs 7 to 38 s, and `check` as root 12 to 77 s, because lsinitrd reads the images.
+- A rollback restores an image byte for byte. `remove-vfio` builds a new one with the same 3425 entries as the untouched one.
+
+**F9.41 The hook, SELinux and libvirt.** (high; VM)
+- Over all starts only `execute` and `execute_no_trans` of `virtqemud_t` on `virt_hook_t` were logged, all with
+  `permissive=1`; nothing for `/run/bluevm`, the ledger or the pages. Booleans and permissive domains were the same before and
+  after all of parts A to F.
+- The reload of `install-hooks` is enough: an open virt-manager stays connected, and the next start runs the hook. A libvirt
+  that was not running found the hook at its next start.
+- `sudo ausearch` without a terminal (a script, a pipe, SSH) reads its input instead of the log and finds nothing, which looks
+  like an all-clear; `--input-logs` is needed there.
+- After the first start of a VM the ISO files in the owner's Downloads folder belong to `qemu:qemu` with the label
+  `virt_content_t`, and stay so. The owner can still move and delete them.
+
+**F9.42 pkexec and libvirt's password.** (high; VM)
+- In an active local session pkexec shows blueVM's own message and asks again for every command; a wrong password gives exit
+  127. Over SSH it refuses without asking, with 127 too.
+- libvirt waits 30 s for the password. After that virt-manager and virsh say "error from service: Timeout was reached".
+
+**F9.43 What the application leaves to libvirt.** (high; VM)
+- Quitting virt-manager while a VM starts does not stop the start. After a loss of power while a VM runs nothing needs
+  cleaning: no pages, no ledger, and the VM is shut off.
+- Fedora's grub-boot-success.timer rewrites /boot/grub2/grubenv two minutes after a login (mode 0644 becomes 0600), which a
+  comparison of files before and after has to know.
+- `sudo dnf distro-sync virt-manager virt-manager-common` brings Fedora's packages back in one step.
+- Evidence for F9.39 to F9.43: the transcripts of both runs, kept outside this repository (`transcripts/owner.*`,
+  `transcripts/gui*`).
+
 ### What stays open
 
 - **Needs root or a restart on the reference PC:** its real boot entries, grubenv and grub.cfg, unified kernel images,
@@ -1380,11 +1449,10 @@ the reloads also with 262-3)
   start and stop cycles, a refused start, and a copy of a VM with managed='yes'.
 - **Needs a desktop in daily use:** 12288 huge pages after long uptime with PSI, zram and oomd events; which program
   holds the nouveau node; GNOME's password dialog; a logout while the helper works.
-- **Not checked by anyone yet:** SELinux labels of the boot files after grubby; a start from an image that
-  kernel-install made after `setup-vfio`; suspend while the inhibitor is held; more than one NUMA node; ostree and a
-  real run of sdubby; BIOS starts and /boot on btrfs; a power cut in the middle of a grubby call; dracut's fsfreeze of
-  /boot (only read); package scripts of a libvirt or selinux-policy update; a guest that shuts itself down, and
-  migration.
+- **Not checked by anyone yet:** SELinux labels of the boot files after grubby; suspend while the inhibitor is held;
+  more than one NUMA node; ostree and a real run of sdubby; BIOS starts and /boot on btrfs; a power cut in the middle
+  of a grubby call; dracut's fsfreeze of /boot (only read); package scripts of a libvirt or selinux-policy update; a
+  guest that shuts itself down, and migration.
 
 ---------------------------------------------------------------------------------------------------
 

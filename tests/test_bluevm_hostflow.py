@@ -840,13 +840,15 @@ def _part_c(pc):
     assert pc.tree() == start
 
     # 1
-    plans = [pc.json("setup-vfio", "--dry-run", user=user)["plan"] for user in (False, True)]
-    assert plans[0]["digest"] == plans[1]["digest"]
+    outs = [pc.run("setup-vfio", "--dry-run", user=user) for user in (False, True)]
+    plans = [re.findall(r"^Plan: .*$", out, re.MULTILINE) for out in outs]
+    assert len(plans[0]) == 1
+    assert plans[0] == plans[1]
 
     # 2
     inhibit = fakes.FakeInhibit()
     out = pc.run("setup-vfio", answer="y", inhibit=inhibit)
-    assert plans[0]["digest"] in out
+    assert plans[0][0] in out
     _says(out, "Restart required.")
     assert [what for what, _why in inhibit.calls] == ["shutdown:sleep"]
     assert pc.early()
