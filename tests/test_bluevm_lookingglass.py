@@ -341,15 +341,25 @@ def test_bluevm_lookingglass_defaults(monkeypatch, scene, popen):
         vm.open(popen=None)
     assert not vm.started()
 
-    # In production popen is subprocess.Popen, looked up at that moment, and
-    # the environment is that of blueVM
+    # In production popen is subprocess.Popen, looked up at that moment, the
+    # environment is that of blueVM, and local_hostfs() gives the host's files
+    asked = []
+
+    def local_hostfs(*args):
+        asked.append(args)
+        return vm.hostfs
+
+    monkeypatch.setattr(lookingglass, "local_hostfs", local_hostfs)
     monkeypatch.setattr(lookingglass, "tripwire_armed", lambda: False)
     monkeypatch.setattr(lookingglass, "_GOOD_ANSWERS", {})
     monkeypatch.setattr(subprocess, "Popen", popen)
     monkeypatch.setenv("HOME", vm.environ["HOME"])
     popen.calls.clear()
-    assert lookingglass.open_screen(vm.conn, vm.dom, vm.log_path, hostfs=vm.hostfs)
+    assert lookingglass.open_screen(vm.conn, vm.dom, vm.log_path)
+    assert asked == [(vm.conn, None)]
     assert [argv[:2] for argv, _kwargs in popen.calls] == [[vm.client, "--help"], [vm.client, "-f"]]
+    # The Setup tab asks for the client alone
+    assert detect_client() == probe_client(vm.client) == dataclasses.replace(B7, path=vm.client)
     assert all(kwargs["env"]["HOME"] == vm.environ["HOME"] for _argv, kwargs in popen.calls)
 
 
@@ -480,6 +490,14 @@ def test_bluevm_lookingglass_short_options_missing(probe, option):
     # The text elsewhere in the table is no option
     answer = _replace(answer, b"| looking-glass-client   |", b"| %s                     |" % option)
     assert probe(answer) == dataclasses.replace(B7, error="client-unknown")
+
+
+def test_bluevm_lookingglass_short_options_enough(probe):
+    # blueVM needs no other option than these three
+    lines = _recorded("b7-help.txt").split(b"\n")
+    rows = [line for line in lines if re.search(rb"\| -[fcp] ", line)]
+    assert len(rows) == 3
+    assert probe(b"\n".join(lines[:1] + rows)) == B7
 
 
 def test_bluevm_lookingglass_syntax_error_is_bad_config(probe):
@@ -671,13 +689,17 @@ def test_bluevm_lookingglass_answer_limit(monkeypatch):
         reader, writer = os.pipe()
         with open(reader, "rb") as stream, open(writer, "wb", buffering=0) as other_end:
             other_end.write(text)
+            # The time is up, also for a program that never stops to print
+            assert read_answer(stream, time.monotonic() - 1) is None
             # At once, although the other end is still open
             assert read_answer(stream, time.monotonic() + 1) == b"12345678"
 
 
-def test_bluevm_lookingglass_probe_argv_is_help_only(popen, folders):
+def test_bluevm_lookingglass_probe_argv_is_help_only(monkeypatch, popen, folders):
     path = looking_glass_client(folders.own, _recorded("b7-help.txt"))
     folders.environ["SSH_ASKPASS_REQUIRE"] = "force"
+    # The number of a program that has ended can belong to another one
+    monkeypatch.setattr(os, "killpg", None)
     probe_client(path, popen, folders.environ)
     [(argv, kwargs)] = popen.calls
     # Never --version, which B7 does not know: it would start
@@ -1042,9 +1064,10 @@ def _facts(**changes):
         # The state cannot be read: the client will tell
         (lgshm.ShmFacts(exists=None, enforcing=True, error="Permission denied"), None),
         (lgshm.ShmFacts(enforcing=True), "shm-missing"),
-        # Prepared, but this user is not in the group wheel
+        # Prepared, but this user is not in the group wheel, whatever the size
         (_facts(user_rw=False), "shm-no-admin"),
         (_facts(user_rw=False, size=0), "shm-no-admin"),
+        (_facts(user_rw=False, size=1), "shm-no-admin"),
         # The file that QEMU makes itself
         (_facts(uid=OTHER_QEMU, gid=OTHER_QEMU, mode=0o644, user_rw=False), "shm-denied"),
         (_facts(uid=0, mode=0o600, user_rw=False), "shm-denied"),
@@ -1096,8 +1119,13 @@ def test_bluevm_lookingglass_popen_arguments(scene, popen):
     vm.environ.update(
         WAYLAND_DISPLAY="wayland-0", GSETTINGS_SCHEMA_DIR="/schemas", SSH_ASKPASS_REQUIRE="force"
     )
-    before = time.monotonic()
-    session = vm.open()
+    times = []
+
+    def timed(argv, **kwargs):
+        times.append(time.monotonic())
+        return popen(argv, **kwargs)
+
+    session = vm.open(popen=timed)
     [_probe, (argv, kwargs)] = popen.calls
     memory = ["-f", "/dev/shm/looking-glass"]
     assert argv == [vm.client] + memory + ["-c", "127.0.0.3", "-p", "5900"]
@@ -1122,10 +1150,26 @@ def test_bluevm_lookingglass_popen_arguments(scene, popen):
         os.fstat(log_fd)
     assert session.process is popen.processes[-1]
     assert session.client == dataclasses.replace(B7, path=vm.client)
+    assert session.vm_name == vm.dom.name()
     assert session.log_path == vm.log_path
-    assert before <= session.started <= time.monotonic()
+    # Right before the start, so without the time that the probe took
+    assert times[0] < session.started <= times[1]
     assert not session.stop_requested
     assert not session.silent
+
+
+@pytest.mark.parametrize("version", ["B8-rc1", "B7-895-432f4a0c"])
+def test_bluevm_lookingglass_opens_unknown_version(scene, version):
+    # blueVM has no rules for this client, and starts it like the one it knows
+    vm = scene()
+    answer = _replace(_recorded("b7-help.txt"), b"(B7)", b"(%s)" % version.encode())
+    looking_glass_client(vm.folders.own, answer, RUN)
+    session = vm.open()
+    [argv] = vm.started()
+    memory = ["-f", "/dev/shm/looking-glass"]
+    assert argv == [vm.client] + memory + ["-c", "127.0.0.1", "-p", "5900"]
+    assert session.client == ClientInfo(vm.client, version, rules=None, error=None)
+    assert session.process.poll() is None
 
 
 def test_bluevm_lookingglass_client_process(scene):
@@ -1199,6 +1243,25 @@ def test_bluevm_lookingglass_way_in_messages(scene, edits, way):
     assert vm.open().way == way
 
 
+@pytest.mark.parametrize(
+    ("edits", "way"), [((), WAY_CONSOLE), ((NO_PICTURE,), None)], ids=["console", "none"]
+)
+def test_bluevm_lookingglass_opens_undefined_vm(scene, edits, way):
+    # The VM was undefined while it runs. libvirt then refuses to read the
+    # setup record, and the Setup tab, which the other ways lead to, does not
+    # show the VM.
+    vm = scene(*edits, spoil=["no-client"])
+    vm.dom.undefine()
+    assert vm.dom.isActive()
+    assert vm.dom.UUIDString() not in [one.uuid for one in provisioning.list_setup_vms(vm.conn)]
+    error = vm.error()
+    assert error.code == "no-client"
+    assert error.text == message("no-client", way=way).text
+    vm.install()
+    assert vm.open().way == way
+    assert len(vm.started()) == 1
+
+
 def test_bluevm_lookingglass_libvirt_error(scene):
     # Not a problem of the VM screen, so it has no message here
     vm = scene(spoil=["vm-off"])
@@ -1210,18 +1273,22 @@ def test_bluevm_lookingglass_libvirt_error(scene):
 
 def test_bluevm_lookingglass_cannot_start(monkeypatch, scene, popen):
     vm = scene(NO_PICTURE)
-    way = message("cannot-start", way=WAY_SET_UP, error="x").text[1:]
+
+    def expected(error, path):
+        # message() cuts the path when the folder of the test has a long one
+        return message("cannot-start", way=WAY_SET_UP, error="%s: %s" % (error, path)).text
+
     # The log cannot be made: its folder is gone, or its name is a folder
     log_path = vm.log_path
     vm.log_path = log_path + "/missing/looking-glass.log"
     error = vm.error()
     assert error.code == "cannot-start"
-    assert error.text == "No such file or directory: %s" % vm.log_path + way
+    assert error.text == expected("No such file or directory", vm.log_path)
     vm.log_path = log_path
     os.mkdir(log_path)
     error = vm.error()
     assert error.code == "cannot-start"
-    assert error.text == "Is a directory: %s" % log_path + way
+    assert error.text == expected("Is a directory", log_path)
     os.rmdir(log_path)
 
     # Another program makes a file of that name in the moment after blueVM
@@ -1232,18 +1299,25 @@ def test_bluevm_lookingglass_cannot_start(monkeypatch, scene, popen):
         patch.setattr(os, "unlink", lambda _path: None)
         error = vm.error()
     assert error.code == "cannot-start"
-    assert error.text == "File exists: %s" % log_path + way
+    assert error.text == expected("File exists", log_path)
     assert _text(log_path) == "not from blueVM"
 
-    # The program was fine when it was asked, and is not any more
-    def refuse(argv, **kwargs):
-        if argv[1:] == ["--help"]:
-            return popen(argv, **kwargs)
-        raise OSError(errno.ENOEXEC, os.strerror(errno.ENOEXEC), argv[0])
+    # The program was fine when it was asked, and is not any more. Too many
+    # processes are an error without a file.
+    for reason, text in [
+        (OSError(errno.ENOEXEC, os.strerror(errno.ENOEXEC), vm.client), "Exec format error"),
+        (OSError(errno.EAGAIN, os.strerror(errno.EAGAIN)), "Resource temporarily unavailable"),
+        (OSError("no number"), "no number"),
+    ]:
 
-    error = vm.error(popen=refuse)
-    assert error.code == "cannot-start"
-    assert error.text == "Exec format error: %s" % vm.client + way
+        def refuse(argv, reason=reason, **kwargs):
+            if argv[1:] == ["--help"]:
+                return popen(argv, **kwargs)
+            raise reason
+
+        error = vm.error(popen=refuse)
+        assert error.code == "cannot-start"
+        assert error.text == expected(text, vm.client)
 
     # The log cannot be limited: then the client does not run on
     def prlimit(*_args):
@@ -1253,7 +1327,7 @@ def test_bluevm_lookingglass_cannot_start(monkeypatch, scene, popen):
     with pytest.raises(ScreenError) as info:
         vm.open()
     assert info.value.code == "cannot-start"
-    assert info.value.text == "Operation not permitted" + way
+    assert info.value.text == expected("Operation not permitted", log_path)
     assert len(vm.started()) == 1
     assert popen.processes[-1].returncode == -signal.SIGKILL
 
@@ -1482,7 +1556,7 @@ class _Deaf:
 
 def test_bluevm_lookingglass_stop_gives_up():
     process = _Deaf()
-    session = lookingglass.Session(process, B7, "/log", 0.0, WAY_CONSOLE)
+    session = lookingglass.Session(process, B7, "vm", "/log", 0.0, WAY_CONSOLE)
     assert stop_session(session) is False
     assert process.signals == [0, 5]
     assert process.clock == 10
@@ -1542,6 +1616,11 @@ def test_bluevm_lookingglass_picture_way_table():
         assert way(none, state, 2) == WAY_NEWER
         assert way(none, state, None) == WAY_NEWER
     assert set(states.values()) | {WAY_CONSOLE} == set(WAYS)
+    # libvirt cannot read the record of a VM that was undefined while it runs
+    for marker in markers:
+        assert way(none, None, marker) is None
+        assert way("", None, marker) is None
+        assert way(vga, None, marker) == WAY_CONSOLE
 
 
 FORCE_OFF = (
@@ -1617,7 +1696,7 @@ def test_bluevm_lookingglass_no_forbidden_advice():
 
 
 def test_bluevm_lookingglass_message_texts():
-    guide = os.path.join(utils.TOPDIR, "docs", "PANDUAN-LOOKING-GLASS.md")
+    guide = quote(os.path.join(utils.TOPDIR, "docs", "PANDUAN-LOOKING-GLASS.md"))
     known = lgshm.KNOWN_VERSION
     broken = ClientInfo("/opt/lg", error="client-broken", detail="it printed nothing")
     texts = {
@@ -1668,6 +1747,9 @@ def test_bluevm_lookingglass_message_quotes():
         assert text.count("xxx") == quoted.count("xxx") * count, code
     text = message("cannot-start", error=evil).text
     assert text.startswith(quoted + ". Check the file")
+    # Each line of the log for itself
+    lines = message("client-broken", client=client, log_lines=[evil, "a line"]).log_lines
+    assert lines == (quoted, "a line")
 
 
 def test_bluevm_lookingglass_quote():

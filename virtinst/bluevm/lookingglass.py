@@ -37,6 +37,8 @@ import subprocess
 import time
 import typing
 
+import libvirt
+
 import virtinst
 
 from ..buildconfig import BuildConfig
@@ -150,6 +152,7 @@ class Session:
 
     process: the subprocess.Popen of the client
     client: its ClientInfo
+    vm_name: the name of the VM, after which libvirt names the log of QEMU
     started: the time.monotonic() of the start
     way: the picture_way() of the VM. It cannot change while the client
         runs, because blueVM changes the display of a VM only while it is off.
@@ -159,9 +162,10 @@ class Session:
 
     process: subprocess.Popen
     client: ClientInfo
+    vm_name: str
     log_path: str
     started: float
-    way: str
+    way: typing.Optional[str]
     stop_requested: bool = False
     silent: bool = False
 
@@ -237,10 +241,16 @@ def picture_way(guest, record_state):
     """
     How the user can see Windows without the VM screen, one of WAYS. ``guest``
     is parsed from the live XML while the VM runs, ``record_state`` comes
-    from provisioning.read_record_state().
+    from provisioning.read_record_state(), None when libvirt refused that.
+
+    libvirt refuses it for a VM that was undefined while it runs. The Setup
+    tab does not show such a VM, and once it is off it is gone. So it has no
+    way, None, unless it has an emulated display.
     """
     if provisioning.has_emulated_display(guest):
         return WAY_CONSOLE
+    if record_state is None:
+        return None
     # The Setup tab brings the emulated display back. It offers that only for
     # a marker that it supports and with a good record, which a missing or
     # damaged one can become, but not one of a newer blueVM.
@@ -397,8 +407,8 @@ def message(code, client=None, way=None, automatic=False, **parts):
     screen by itself.
 
     ``parts`` are the values that do not come from ``client``: ``error``,
-    ``reason`` (the only one that is not quoted: a text of blueVM) and, for
-    the ScreenError, ``log_lines`` and ``log_path``.
+    ``reason``, which is not quoted because it is a text of blueVM, and for
+    the ScreenError ``log_lines``, each one quoted, and ``log_path``.
     """
     client = client or ClientInfo()
     title, text = _message_texts()[code]
@@ -425,9 +435,8 @@ def message(code, client=None, way=None, automatic=False, **parts):
         )
     if code in _WITH_WAY and way is not None:
         sentences.append(_way_text(way))
-    return ScreenError(
-        code, title, " ".join(sentences), parts.get("log_lines", ()), parts.get("log_path")
-    )
+    log_lines = [quote(line) for line in parts.get("log_lines", ())]
+    return ScreenError(code, title, " ".join(sentences), log_lines, parts.get("log_path"))
 
 
 ##############
@@ -726,10 +735,13 @@ def _check_memory(conn, hostfs):
         raise message("shm-empty")
 
 
-def _error_text(error):
-    """The text of an OSError with its file, without the number that str() has"""
-    text = error.strerror or str(error)
-    return "%s: %s" % (text, error.filename) if error.filename else text
+def _error_text(error, path):
+    """
+    The text of an OSError with its file, without the number that str() has.
+    ``path`` is the file for an error that names none, as when there are too
+    many processes or open files.
+    """
+    return "%s: %s" % (error.strerror or str(error), error.filename or path)
 
 
 def _new_log(log_path):
@@ -776,8 +788,10 @@ def _start_client(argv, log_path, environ, popen):
         os.close(log_fd)
     try:
         _limit_log(process)
-    except OSError:
+    except OSError as e:
         _kill(process)
+        # prlimit() names no file, and the user has to know which one it is
+        e.filename = log_path
         raise
     return process
 
@@ -788,8 +802,9 @@ def open_screen(conn, dom, log_path, *, automatic=False, hostfs=None, environ=No
     client writes into a new file ``log_path``. ``automatic`` means that
     blueVM does this by itself, without a click of the user.
 
-    ScreenError for the first thing that is missing. Then no client was
-    started. An error of libvirt itself passes through.
+    ScreenError for the first thing that is missing. Then no client runs. An
+    error of libvirt passes through, except one about the setup record, which
+    only the messages need.
     """
     if _is_root():
         raise message("root")
@@ -802,7 +817,11 @@ def open_screen(conn, dom, log_path, *, automatic=False, hostfs=None, environ=No
         raise message("vm-off")
     if not is_bluevm_guest(guest) or provisioning.display_mode(guest) != provisioning.DISPLAY_LG:
         raise message("not-looking-glass")
-    _record, record_state = provisioning.read_record_state(conn, dom)
+    try:
+        _record, record_state = provisioning.read_record_state(conn, dom)
+    except libvirt.libvirtError as e:
+        log.debug("Cannot read the setup record of %s: %s", guest.name, e)
+        record_state = None
     way = picture_way(guest, record_state)
     environ = os.environ if environ is None else environ
     client = detect_client(environ, popen)
@@ -816,8 +835,9 @@ def open_screen(conn, dom, log_path, *, automatic=False, hostfs=None, environ=No
     try:
         process = _start_client(argv, log_path, environ, popen or default_popen)
     except OSError as e:
-        raise message("cannot-start", client=client, way=way, error=_error_text(e)) from e
-    return Session(process, client, log_path, started, way)
+        error = _error_text(e, client.path)
+        raise message("cannot-start", client=client, way=way, error=error) from e
+    return Session(process, client, guest.name, log_path, started, way)
 
 
 def stop_session(session):

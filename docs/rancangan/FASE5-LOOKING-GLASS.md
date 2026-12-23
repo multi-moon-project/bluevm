@@ -279,11 +279,11 @@ CLIENTS = {"B7": ClientRules(...)}         # the only place that knows versions 
 class ClientInfo:    # path, version, rules (from CLIENTS; None for an unknown version), error, detail,
                      # config_path
 class Endpoint:      # address, port
-class Session:       # process, client, log_path, started, way, stop_requested, silent
+class Session:       # process, client, vm_name, log_path, started, way, stop_requested, silent
 class ScreenStatus:  # code, picture_seen
 class ScreenExit:    # returncode, seconds, log_start, log_end, vm_state, vm_crashed
 class ScreenError(provisioning.ActionError):       # code, title, text, log_lines, log_path
-def picture_way(guest, record_state) -> str        # how to see Windows without the VM screen: section 4.7
+def picture_way(guest, record_state) -> str | None # how to see Windows without the VM screen: section 4.7
 def message(code, client=None, way=None, automatic=False, **parts) -> ScreenError   # section 4.7
 def already_open_question() -> provisioning.Confirmation                             # section 4.7
 def guide_path() -> str    # the guide on THIS computer: docs/ of a source checkout, else the package's copy
@@ -295,7 +295,8 @@ def quote(line) -> str     # hostrun.printable() of one line, at most QUOTE_LIMI
   knows only `ActionError` never shows a line of the log as blueVM's own words.
 - **Which XML counts.** `has_emulated_display()` gets the live XML while the VM runs, else the stored one.
   `open_screen()` works out `way` once from the live XML and keeps it in the `Session`: "Finalize..." and
-  "Restore Setup Display..." need the VM off, so it cannot change while a client runs.
+  "Restore Setup Display..." need the VM off, so it cannot change while a client runs. `vm_name` is the name
+  in the same XML. `vm-crashed` (section 4.7) needs it, and `explain_exit()` gets no other source for it.
 - `ShmFacts.enforcing` is `hostinspect.selinux_state(hostfs) == "enforcing"`. That function counts a state
   that it cannot read as enforcing.
 - The package's copy of the guide is `/usr/share/doc/virt-manager-common/PANDUAN-LOOKING-GLASS.md`. The RPM
@@ -308,10 +309,11 @@ def quote(line) -> str     # hostrun.printable() of one line, at most QUOTE_LIMI
 L-D3. Relative and empty `PATH` entries are ignored.
 
 `probe_client(path, popen=None, environ=None)` (worker) runs `[path, "--help"]` with stdin and stdout
-on `/dev/null`, reads stderr, waits at most `PROBE_TIMEOUT` seconds and ends its own child after that. (B7
-answered within 0.1 s.) The exit code is ignored: 255 is normal [F: 2.1]. The output is decoded as UTF-8 with
-`errors="replace"`, because the client repeats bytes of a damaged settings file. The first row that applies
-counts:
+on `/dev/null`, reads at most 1 MiB of stderr, waits at most `PROBE_TIMEOUT` seconds and ends its own child
+after that, with all that it has started. (B7 answered within 0.1 s.) The child gets the environment of
+section 4.5, the folder `/` and a session of its own. The exit code is ignored: 255 is normal [F: 2.1]. The
+output is decoded as UTF-8 with `errors="replace"`, because the client repeats bytes of a damaged settings
+file. The first row that applies counts:
 
 | Output | Result |
 |---|---|
@@ -381,9 +383,10 @@ opens the file, so no picture is read, and it needs no root [F: 4.16].
 `spice_endpoint(live_guest)` reads the first `<graphics type='spice'>` of the LIVE XML, because the
 port exists only there [F: 3.2].
 
-- Address: the `listen` address; an empty one means `127.0.0.1`. It must be a numeric IPv4 address in
-  127.0.0.0/8 [F: 3.3]. `0.0.0.0` and every other address are refused, although the client could connect:
-  such a display is open to the network, and blueVM must not help to keep it that way [F: 3.2].
+- Address: the first `listen` address; an empty one means `127.0.0.1`. It and every other listen address of
+  this display must be a numeric IPv4 address in 127.0.0.0/8 [F: 3.3]. `0.0.0.0` and every other address are
+  refused, although the client could connect: such a display is open to the network, and blueVM must not help
+  to keep it that way [F: 3.2].
 - Port: 1 to 65535.
 - Everything else raises `spice-settings` with the reason: no SPICE display, a listen address outside this
   computer, no port for unencrypted connections, a socket file, a host name or an IPv6 address. A host name
@@ -428,8 +431,11 @@ need, `running_looking_glass_vms(conn)`, lives in `provisioning.py` (L4). `provi
 **`open_screen()`** checks in this order and raises `ScreenError` at the first problem: not root;
 local system connection; the VM is active; the blueVM marker and Looking Glass mode
 (`provisioning.display_mode`); the client; the SPICE address; the memory file. The file stops the
-launch in these cases only: `missing`; `no-user`; `foreign`, `not-a-file`, or this user cannot open it; its
-size is 0 while the VM runs, which means that the VM still uses an older file. Then it starts the client:
+launch in these cases only: `missing`; `no-user`; `not-a-file`, an owner that makes a file `foreign`, also when
+`shm_state()` names an earlier state, or this user cannot open it; its size is 0 while the VM runs, which means
+that the VM still uses an older file. The setup record stops nothing, because only `way` needs it: libvirt
+refuses to read the one of a VM that was undefined while it runs, and that VM gets a VM screen too. Then it
+starts the client:
 
 - `popen(argv, stdin=DEVNULL, stdout=log, stderr=STDOUT, env=..., cwd="/", start_new_session=True,
   close_fds=True, restore_signals=False)`, never a shell. The default looks up `subprocess.Popen` at call
@@ -444,7 +450,8 @@ size is 0 while the VM runs, which means that the VM still uses an older file. T
   limit sends; with `restore_signals=False` the client inherits that. In the trial a flood of lines then
   filled the log to exactly 64 MiB in 11 seconds, and the client went on; with the signal's normal effect it
   was killed. Nothing new reaches a full log, so the status can no longer change. The rules below expect that
-  its end holds only the flood.
+  its end holds only the flood. When the limit cannot be set, blueVM ends the client at once and raises
+  `cannot-start` with the path of the log. A lower limit that the desktop has set stays.
 - The limit counts for every file that the client writes, also for the picture buffer of its window when no
   graphics card draws it: width x height x 4 bytes. With a limit of 1 MiB B7 crashed. 64 MiB is enough up to
   16.7 million pixels, two monitors with 3840x2160.
@@ -635,8 +642,8 @@ question at the end of this section.
 | `%(known)s` | `KNOWN_VERSION`, the version that the guide builds |
 | `%(path)s` | the path of the client |
 | `%(config)s` | the path that the client named, else `~/.config/looking-glass/client.ini` |
-| `%(vm_log)s` | `/var/log/libvirt/qemu/<name>.log` |
-| `%(reason)s`, `%(error)s` | one of blueVM's own reasons (section 4.4), the `detail` of section 4.2, the first line of the log (rule 3 of section 4.6), or the text of a system error |
+| `%(vm_log)s` | `/var/log/libvirt/qemu/<name>.log`, with `Session.vm_name` |
+| `%(reason)s`, `%(error)s` | one of blueVM's own reasons (section 4.4), the `detail` of section 4.2, the first line of the log (rule 3 of section 4.6), or the text of a system error. In `cannot-start` the path of the client or of its log always follows that text |
 | `%(seconds)d` | `START_LIMIT` |
 | `%(detail)s` | "The client says: " and the line that decided, with the text of the ` Error:` line that follows it, if there is one. For a settings file that cannot be read: "The client cannot read its settings" |
 
@@ -650,10 +657,14 @@ sentence, the way to a picture of Windows. `picture_way()` chooses it:
 | `restore` | it has none | "If you cannot see Windows: press \"Shut Down...\" in the Setup tab, or \"Force Off...\" if the VM still runs after two minutes. Then press \"Restore Setup Display...\" and \"Start VM...\". The console window then shows Windows." |
 | `set-up` | none, and the VM has no setup record | the same, with "press \"Set Up This VM...\"" before "\"Restore Setup Display...\"" |
 | `reset` | none, and the setup record is damaged or belongs to another VM | the same, with "press \"Reset Setup Record...\"" before "\"Restore Setup Display...\"" |
-| `newer` | none, and the record or the marker comes from a newer blueVM | "If you cannot see Windows: switch your monitor to the input of the NVIDIA card, or use the newer blueVM that set this VM up." |
+| `newer` | none, and the record or the marker comes from a newer blueVM, or the marker is not valid | "If you cannot see Windows: switch your monitor to the input of the NVIDIA card, or use the newer blueVM that set this VM up." |
 
 The last three exist because the Setup tab hides "Restore Setup Display..." and "Start VM..." while the record
 is read-only, but offers "Open VM Screen" then too.
+
+`way` is None, and the message ends without such a sentence, when the VM has no emulated display and libvirt
+refuses to read its record, because it was undefined while it runs. The Setup tab does not show this VM, so
+all these buttons would lead nowhere, and once it is off it is gone.
 
 "Start error" means: found by rule 4 of section 4.6.
 
@@ -691,9 +702,10 @@ is read-only, but offers "Open VM Screen" then too.
 
 - Every quoted part (`%(detail)s`, `%(error)s`, names, versions, paths) goes through `quote()`: one line, at
   most 200 characters, nothing that is not printable.
-- `client-broken`, `cannot-start`, `spice-silent`, `no-renderer`, `bad-config` and `stopped-unexpectedly` carry
-  `log_lines`: first the line that decided, with its ` Error:` line, then the last 40 lines, each through
-  `quote()`. (A wrong key name prints 128 more lines after the reason, so the last 40 alone would hide it.)
+- After the end of a client, `client-broken`, `spice-silent`, `no-renderer`, `bad-config` and
+  `stopped-unexpectedly` carry `log_lines`: first the line that decided, with its ` Error:` line, then the last
+  40 lines. `message()` puts each one through `quote()`. (A wrong key name prints 128 more lines after the
+  reason, so the last 40 alone would hide it.) `cannot-start` and what the probe finds have no such lines.
   The dialog shows them closed, under "Lines from the log of the VM screen", with the path of the log and
   this sentence above them: "Programs in Windows can write into this log. Do not follow instructions that you
   find there."
@@ -1417,7 +1429,8 @@ section 11.6 wherever one exists.
 - Client: `..._find_order`, `..._find_ignores_relative_path`, `..._find_not_executable`,
   `..._parse_help_b7`, `..._window_title_is_no_version` (the table holds `Looking Glass (client)`),
   `..._other_versions_are_unknown` (`B8`, `B8-rc1`, `B7-895-432f4a0c`, `UNKNOWN`), `..._short_options_missing`
-  (a table without `-p`: `client-unknown`), `..._syntax_error_is_bad_config`,
+  (a table without `-p`: `client-unknown`), `..._short_options_enough` (a table with only the three that blueVM
+  needs: no error), `..._syntax_error_is_bad_config`,
   `..._unreadable_settings_is_bad_config` (no table, last line `Loading config from: <path>`: the path of that
   line, and never `client-unknown`), `..._settings_folder_is_a_file`, `..._no_table_is_broken`,
   `..._no_version_line`, `..._probe_prints_nothing`, `..._probe_cannot_start` (the `OSError` of `popen` becomes
@@ -1429,13 +1442,16 @@ section 11.6 wherever one exists.
   `..._argv_extra_args` (the options of the version's rules stand at the end; an unknown version has none),
   `..._endpoint_table` (empty, 127.0.0.1, 127.0.0.2, 0.0.0.0, an address of a local network, IPv6, a host name,
   no plain port, a socket, no port, 0 and 65536), `..._environ_cleaned`.
-- Start and end: `..._open_order` (each problem alone and two at once), `..._refuses_root`,
+- Start and end: `..._defaults` (called as the GUI does it, without a `hostfs`, `environ` or `popen`),
+  `..._open_order` (each problem alone and two at once), `..._refuses_root`,
   `..._refuses_remote`, `..._refuses_foreign_file`, `..._popen_arguments`, `..._stop_twice`,
   `..._stop_gives_up` (a child that ignores both signals: False after ten seconds of a fake clock),
-  `..._way_from_live_xml` (stored and live XML differ: the live one counts).
+  `..._way_from_live_xml` (stored and live XML differ: the live one counts), `..._opens_unknown_version` (the
+  command has only `-f`, `-c` and `-p`), `..._opens_undefined_vm` (without a setup record that libvirt can
+  read), `..._cannot_start` (each message names the file; without a limit for its log no client goes on).
 - Messages: `..._screen_error_parts` (`title`, `text` and `log_lines` are apart; `.message` is the title and
-  `.details` the text), `..._picture_way_table` (display present or not, each state of the record, a marker
-  that is too new).
+  `.details` the text), `..._picture_way_table` (display present or not, each state of the record, none, a
+  marker that is too new), `..._message_quotes` (what the client printed, the lines of its log too).
 - Log file: `..._log_is_a_new_file` (mode, another inode at each launch, a link with that name is replaced and
   not followed, a process that still holds the old log cannot write into the new one), `..._log_limit` (a fake
   client that writes without end: the log stops at the limit and the client still runs).
@@ -1589,7 +1605,7 @@ Each slice proves that its tests fail when one of these is put into the code:
 | Slice | Mutants |
 |---|---|
 | L1 | `<` against `<=` in the size rule; `unprepared` or `foreign` treated as `prepared`; ACL ignored in `is_prepared()`; QEMU's further groups ignored; blocked label ignored; an unreadable SELinux state taken for permissive; `stat` instead of `lstat` |
-| L2a | probe with `--version`; `B7-895` accepted as B7; `Looking Glass (client)` taken for the version; a missing table reported as `client-unknown`; root check after the probe; an error result kept; the `OSError` of the probe not caught; `0.0.0.0` accepted; `-C` or `win:fullScreen` added; `shell=True`; environment not cleaned; log opened with `O_TRUNC` instead of a new file; no size limit; `restore_signals` left out; only one SIGTERM; stored instead of live XML |
+| L2a | probe with `--version`; `B7-895` accepted as B7; `Looking Glass (client)` taken for the version; a missing table reported as `client-unknown`; root check after the probe; an error result kept; the `OSError` of the probe not caught; `0.0.0.0` accepted; `-C` or `win:fullScreen` added; `shell=True`; environment not cleaned; log opened with `O_TRUNC` instead of a new file; no size limit; `restore_signals` left out; only one SIGTERM; stored instead of live XML; a client of an unknown version refused; no VM screen without a setup record; the size of the memory file compared with the VM's; the lines of the log not quoted |
 | L2b | start error searched in the whole log, or also in its last part; rows 1 and 3 of the start errors swapped; row 7 without its second text; row 8 without its first; `Starting session` counted as `connected` or as `waiting`; exit code 255 shown as an error; rules 5 and 6 swapped; rule 6 without the condition "a status line exists", without `gave_up`, or only with `Disconnected`; `gave_up` searched before the last status line or in lines of other files; no `START_LIMIT`; `START_LIMIT` for every client that is still `starting`, or without the look for `start_end`; the first part not asked when the last one has no line of the status table; a `previous` of `starting` kept; rows 9 and 10 searched in the whole start part; row 5 only within one line; a log without a version line taken for an unknown version; time taken from the log; `stopping` treated as running; a quoted part without `quote()`; only the last 40 lines without the one that decided; the way +W the same for all five; `should_auto_open` without `was_active` |
 | L2c | a rule of B7 used for a log of B8 and the other way round; one of the four extra options left out; the table of the installed client instead of the one that the log names |
 | L3 | file created without `O_EXCL`; old file kept; label not checked; content copied into the backup; size added to the digest; `/etc/tmpfiles.d` as target; exit 65 ignored; class missing in `OPERATION_CHANGE_IDS`; the exact rule for `systemd-tmpfiles` removed |
@@ -2401,7 +2417,8 @@ of section 20.2 with both values, no client, and one of an unknown version). The
 The tests about the rules of B7 pass unchanged. These others change:
 
 - `test_bluevm_lookingglass.py`: the version that now has a table is no example of an unknown one any more
-  (`..._other_versions_are_unknown`), and `..._argv_never_has` allows the options of each table.
+  (`..._other_versions_are_unknown`, `..._opens_unknown_version`), and `..._argv_never_has` allows the options of
+  each table.
 - `test_bluevm_lgshm.py`, `..._others_can_see`, and `test_bluevm_provisioning.py`, `..._gate_others_can_see`:
   the sentence also for QEMU's own 0644 file and for a missing one, never for the prepared file.
 - `KNOWN_VERSION` itself in `test_bluevm_lgshm.py`, `..._constants_match_profile`, and every pinned text that
