@@ -608,7 +608,7 @@ def plan_lines(plan):
                 lines.append("    " + _("How to fix: %s") % printable(refusal.advice))
         if plan.notes:
             # Some of them tell what a change does: nobody may take it for done
-            lines.append(_("About these changes:"))
+            lines.append(_("Nothing was changed. About these changes:"))
             lines += ["  " + printable(note) for note in plan.notes]
         return lines
     lines = [_("bluevm-host will make these changes:"), ""]

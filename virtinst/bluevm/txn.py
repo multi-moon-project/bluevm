@@ -1932,16 +1932,17 @@ def container_refusal(env):
     )
 
 
-def _gets_label(change):
+def _gets_label(env, change):
     """
     True when the engine labels what ``change`` is about: not what goes or
-    stays, and no image that dracut builds
+    stays. dracut labels an image itself, but when it fails, the engine puts
+    the backup back.
     """
     undo = change.params.get("undo")
-    if change.kind == "initramfs":
-        return undo == "restore"
-    if change.action == "ensure":
+    if undo == "done" and change.target.startswith("/"):
         # An undo looks at the label of what is back already
+        return env.hostfs.exists(change.target)
+    if change.action == "ensure":
         return undo in (None, "done")
     return change.action in ("create", "update")
 
@@ -1954,7 +1955,7 @@ def label_refusal(env, plan):
     """
     if not plan.changes or plan.satisfied or not env.labeler.enabled():
         return None
-    if env.hostfs.exists(JOURNAL) and not any(_gets_label(change) for change in plan.changes):
+    if env.hostfs.exists(JOURNAL) and not any(_gets_label(env, each) for each in plan.changes):
         return None
     try:
         env.labeler.tool()

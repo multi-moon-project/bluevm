@@ -495,6 +495,7 @@ class _Planner:
         # No change may lose it: it keeps VT-d off for the integrated graphics
         self.igfx_off = any(_has_word(args, "igfx_off") for args in self.places.values())
         self.refusals = []
+        self.restart_notes = []
 
     def decide(self):
         """
@@ -513,6 +514,9 @@ class _Planner:
             self._check_change(step, _without_passthrough())
             notes.append(note)
         if step is None:
+            if self.refusals or self.snapshot.blocked:
+                # What they ask for comes first, and a restart may not help
+                notes = [note for note in notes if note not in self.restart_notes]
             return None, [note for note in notes if note]
         self._check_new_cmdline()
         self._check_grub_defaults(step)
@@ -637,10 +641,11 @@ class _Planner:
                 self._refuse_default(_run_advice(command), ["iommu"])
             if booted == [_PASSTHROUGH]:
                 return step, _("iommu=pt is already set.")
-            return step, _(
+            text = _(
                 "Restart to apply the kernel parameters: iommu=pt is configured, but this boot "
                 "was started without it."
             )
+            return step, self._ask_restart(text)
         if any(setting != booted for setting in settings) or booted not in _NO_PASSTHROUGH:
             code = "entries-differ"
             if any(set(setting) - {"iommu=off"} for setting in settings):
@@ -686,14 +691,21 @@ class _Planner:
             self._refuse_default(self._way_out(stale=True))
         if self.vendor == "amd":
             present = [arg for arg in _OFF["amd"] if arg in self.booted]
-            return _(
+            text = _(
                 "Restart to apply the kernel parameters: this boot still uses %(parameters)s, "
                 "which turns the IOMMU off."
             ) % {"parameters": " ".join(present)}
-        return _(
-            "Restart to apply the kernel parameters: intel_iommu=on is configured, but this "
-            "boot was started with other parameters."
-        )
+        else:
+            text = _(
+                "Restart to apply the kernel parameters: intel_iommu=on is configured, but this "
+                "boot was started with other parameters."
+            )
+        return self._ask_restart(text)
+
+    def _ask_restart(self, note):
+        """``note``, which asks for a restart and which a refused plan leaves out"""
+        self.restart_notes.append(note)
+        return note
 
     # What keeps a change away
 

@@ -1058,7 +1058,7 @@ def test_bluevm_hugepagecmd_alloc_too_small_advice(tmp_path, total, wish, advice
 def test_bluevm_hugepagecmd_alloc_memory_texts(tmp_path):
     host = Host(tmp_path, 28 * GIB, 20 * GIB)
     undo = (
-        "About these changes:\n"
+        "Nothing was changed. About these changes:\n"
         "  Undo: 'sudo bluevm-host hugepages free', or a restart of the computer.\n"
     )
     assert host.read(*DEFAULT, "--dry-run")[:2] == (

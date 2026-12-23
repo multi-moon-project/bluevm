@@ -1132,7 +1132,8 @@ def test_bluevm_hostcli_refusal(tmp_path, demo):
         "  Refused (demo-refused): The demo cannot run here \\x1b[2J.\n"
         "    How to fix: Do something else.\n"
     )
-    assert out == refused + "About these changes:\n  Restart required \\x1b[2J.\n"
+    heading = "Nothing was changed. About these changes:\n"
+    assert out == refused + heading + "  Restart required \\x1b[2J.\n"
     plan = _demo_plan({"present": False}, None)
     plan.notes = []
     assert hostcli.plan_lines(plan) == refused.splitlines()

@@ -4594,29 +4594,41 @@ def test_bluevm_txn_no_restorecon_and_records(hosts):
 
 def _needs_labels(env, *argv):
     """
-    True when ``argv`` fails on this host without restorecon: the engine
-    refuses it then, and only then
+    True when ``argv`` fails on this host without restorecon, or its way back
+    does after dracut has failed: the engine refuses it then, and only then
     """
     fakes.SysfsBuilder(env.root, env).remove(RESTORECON)
     make = _copies(env)
-    with pytest.MonkeyPatch.context() as patch:
-        patch.setattr(txn, "label_refusal", lambda _env, _plan: None)
-        code, _out, _err = fakes.run_cli(make(), argv)
-    if code == hostcli.EXIT_OK:
+    codes = []
+    for mode in (None, "rename"):
+        each = make()
+        fakes.FakeDracut(each).script(mode)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(txn, "label_refusal", lambda _env, _plan: None)
+            codes.append(fakes.run_cli(each, argv)[0])
+    if codes == [hostcli.EXIT_OK] * 2:
         _run(make(), *argv)
         return False
     failed = (hostcli.EXIT_ERROR, hostcli.EXIT_FAILED_RESTORED, hostcli.EXIT_RESTORE_INCOMPLETE)
-    assert code in failed
+    assert codes[0] in failed or codes[1] == hostcli.EXIT_RESTORE_INCOMPLETE
     assert _refusals(make(), *argv) == [NO_RESTORECON]
     return True
 
 
 def test_bluevm_txn_needs_labels(hosts, ops):
-    # Not for what only goes: an emergency exit works without restorecon
+    # Not for what only goes or stays: an emergency exit works without restorecon
     _exits(ops)
     ops.images()
+    stray = "/etc/modprobe.d/.bluevm-bluevm-vfio.conf.0123abcd.tmp"
+
+    def tidy(env):
+        return _plan("test-stray", env, [txn.FileStep(stray, remove=True)])
+
+    ops.add("test-stray", tidy)
     env = hosts(prepare=_with_images)
-    created, removed, changed = [_apply(env, *argv) for argv in (OTHER_CHANGE, EXIT_B, IMAGES)]
+    _put(env, stray, "")
+    changes = (OTHER_CHANGE, EXIT_B, IMAGES, ("test-stray", "--yes"))
+    created, removed, changed, tidied = [_apply(env, *argv) for argv in changes]
     make = _copies(env)
     needed = {
         MIXED: True,
@@ -4626,6 +4638,7 @@ def test_bluevm_txn_needs_labels(hosts, ops):
         ("rollback", removed, "--yes"): True,
         ("rollback", changed, "--yes"): True,
         ("rollback", changed, "--abandon", "--yes"): False,
+        ("rollback", tidied, "--yes"): False,
     }
     assert {argv: _needs_labels(make(), *argv) for argv in needed} == needed
     # As long as there is no journal, the directories of the store get theirs
@@ -4637,10 +4650,11 @@ def test_bluevm_txn_needs_labels(hosts, ops):
 
 @pytest.mark.parametrize("name", ["vfio", "hooks"])
 def test_bluevm_txn_needs_labels_commands(tmp_path, monkeypatch, name):
-    # The ways out of blueVM work as they did, also the one that lets dracut
-    # build every image again
+    # The hook goes also without restorecon. With images nothing begins: when
+    # dracut fails, their backups have to come back.
     monkeypatch.setattr(os, "fsync", lambda fd: None)
-    if name == "vfio":
+    images = name == "vfio"
+    if images:
         env = vfiotests.Hosts(tmp_path)(selinux="enforcing").env
         setup, remove = "setup-vfio", "remove-vfio"
     else:
@@ -4649,15 +4663,53 @@ def test_bluevm_txn_needs_labels_commands(tmp_path, monkeypatch, name):
     _run(env, setup, "--yes")
     make = _copies(env)
     txid = _only_txid(env)
-    assert not _needs_labels(make(), remove, "--yes")
-    # Only the undo of setup-vfio brings something back: the earlier images
-    assert _needs_labels(make(), "rollback", txid, "--yes") == (name == "vfio")
+    undo = ("rollback", txid, "--yes")
+    assert _needs_labels(make(), remove, "--yes") == images
+    assert _needs_labels(make(), *undo) == images
+    # An undo that stopped behind its last image, which is back without the
+    # label, or behind the hook, which is gone
+    last = _image(vfiotests.OLD) if images else HOOK
+    env = _crash(make(), undo, "fsync-dir", path=last)
+    assert _needs_labels(env, *undo) == images
+    if not images:
+        # Somebody removed it with the command that remove-hooks prints
+        env = make()
+        os.unlink(_local(env, HOOK))
+        assert not _needs_labels(env, *undo)
     env = make()
     _run(env, remove, "--yes")
     make = _copies(env)
     [removal] = [name for name in fakes.txid_dirs(env.root) if name != txid]
     assert _needs_labels(make(), setup, "--yes")
     assert _needs_labels(make(), "rollback", removal, "--yes")
+
+
+def test_bluevm_txn_needs_labels_builds(tmp_path, monkeypatch):
+    # Other programs built the images since, so there is nothing but dracut to
+    # run. When it deletes an image and fails, the backup has to come back.
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    host = vfiotests.Hosts(tmp_path)(selinux="enforcing")
+    txid = host.apply("setup-vfio", "--yes")
+    make = _copies(host.env)
+
+    def built(change):
+        env = make()
+        for kver in (vfiotests.OLD, vfiotests.NEW):
+            image = fakes.FakeImage.read(env, _image(kver))
+            change(image)
+            _put(env, _image(kver), image.to_bytes())
+        return env
+
+    def lines(env, *argv):
+        changes = _json(env, *argv, "--dry-run")["plan"]["changes"]
+        return {(change["kind"], change["params"].get("undo")) for change in changes}
+
+    env = built(lambda image: image.files.clear())
+    assert lines(env, "setup-vfio") == {("initramfs", None)}
+    assert _needs_labels(env, "setup-vfio", "--yes")
+    env = built(lambda image: image.modules.append("ext4"))
+    assert lines(env, "rollback", txid) == {("file", None), ("initramfs", "rebuild")}
+    assert _needs_labels(env, "rollback", txid, "--yes")
 
 
 #############

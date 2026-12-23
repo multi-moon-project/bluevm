@@ -365,6 +365,10 @@ INTEL_RESTART = (
     "Restart to apply the kernel parameters: intel_iommu=on is configured, but this boot was "
     "started with other parameters."
 )
+PT_RESTART = (
+    "Restart to apply the kernel parameters: iommu=pt is configured, but this boot was started "
+    "without it."
+)
 
 # The table of section 6.1, row by row: (the CPU, (the arguments of this
 # boot, of /etc/kernel/cmdline and of GRUB_CMDLINE_LINUX), other facts, what
@@ -507,6 +511,54 @@ def test_bluevm_bootargs_planner(name):
         assert _decide(vendor, *places, entries=entries, **facts) == decision
 
 
+def _asks_restart(notes):
+    """Those of ``notes`` that a restart applies the kernel parameters"""
+    return [note for note in notes if note.startswith("Restart to apply the kernel parameters: ")]
+
+
+BOTH = ON + " " + PT
+# Hosts whose files are right, but whose default boot entry is not: (the CPU,
+# the places, the arguments of the entry, the option, the notes of a normal
+# user, who sees no boot entry, and those that a refused plan still has)
+STALE = {
+    "amd": ("amd", ("iommu=off", "", "a"), "iommu=off", False, [AMD_RESTART % "iommu=off"], []),
+    "intel": ("intel", ("", ON, ON), "", False, [INTEL_RESTART], []),
+    "both": ("intel", ("", BOTH, BOTH), "", True, [INTEL_RESTART, PT_RESTART], []),
+    # What the second parameter refuses counts for the note of the first one
+    "passthrough": ("intel", ("", BOTH, BOTH), ON, True, [INTEL_RESTART, PT_RESTART], []),
+    "passthrough-booted": (
+        "intel",
+        (PT, BOTH, BOTH),
+        ON,
+        True,
+        [INTEL_RESTART, "iommu=pt is already set."],
+        ["iommu=pt is already set."],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", sorted(STALE))
+def test_bluevm_bootargs_refused_asks_no_restart(name):
+    vendor, places, stale, iommu_pt, notes, left = STALE[name]
+
+    def decide(**facts):
+        plan = bootargs.plan_setup_iommu(_snapshot(vendor, *places, **facts), iommu_pt)
+        assert not plan.changes
+        return [refusal.code for refusal in plan.refusals], plan.notes
+
+    assert _asks_restart(notes)
+    assert decide() == decide(entries=[places[1]]) == ([], notes)
+    assert decide(entries=[stale]) == (["entries-differ"], left)
+    # Something else comes first, also where a restart would help. The refusal
+    # for the records of other runs is the engine's.
+    refusal = txn.Refusal("elsewhere", "message", "advice")
+    for entries in (None, [places[1]], [stale]):
+        assert decide(entries=entries, general=[refusal]) == (["elsewhere"], left)
+        assert decide(entries=entries, unfinished=[refusal]) == ([], left)
+    reasons = [hostinspect.REASON_NO_ENTRIES]
+    assert decide(reasons=reasons) == (reasons, left)
+
+
 def test_bluevm_bootargs_firmware():
     for vendor, message, advice in (
         (
@@ -571,11 +623,7 @@ PASSTHROUGH = {
         "amd",
         ("", PT, PT),
         {"group_count": 9},
-        ACTIVE["amd"]
-        + [
-            "Restart to apply the kernel parameters: iommu=pt is configured, but this boot was "
-            "started without it."
-        ],
+        ACTIVE["amd"] + [PT_RESTART],
     ),
     "set-with-intel": ("intel", (PT, None, PT), {}, (ON, "", "")),
     # Another value, or not everywhere the same one
@@ -586,11 +634,7 @@ PASSTHROUGH = {
         "amd",
         ("iommu=soft", None, PT + " a"),
         {"group_count": 9, "entries": None},
-        [
-            ACTIVE["amd"][0],
-            "Restart to apply the kernel parameters: iommu=pt is configured, but this boot was "
-            "started without it.",
-        ],
+        ACTIVE["amd"] + [PT_RESTART],
     ),
     "off-in-file": ("amd", ("", None, "iommu=off a"), {"group_count": 9}, "entries-differ"),
     "twice": ("amd", (PT + " " + PT, None, PT + " " + PT), {"group_count": 9}, "duplicate-args"),
@@ -759,6 +803,7 @@ def _agreed(env):
             if "may turn it off" in lines[0]:
                 assert plan["notes"][1] == result.advice
         return None, result.advice, plan["changes"]
+    assert _asks_restart(plan["notes"]) == []
     [refusal] = plan["refusals"]
     if refusal["code"] in problems:
         # The check leads back to itself, not to the command
@@ -1085,6 +1130,7 @@ def test_bluevm_bootargs_tokens():
         advice += [note for note in plan.notes if not note.startswith(checks.LOST % "")]
         assert "amd_iommu=on" not in " ".join(advice), (vendor, places, entries)
         assert plan.refusals or plan.notes
+        assert not (plan.refusals and _asks_restart(plan.notes)), (vendor, places, entries)
         decided.update(refusal.code for refusal in plan.refusals)
         # Every user gets this plan, and only the boot entries refuse a change
         snapshot.entries = snapshot.default_index = None
@@ -1755,6 +1801,7 @@ DAMAGED_ARGS = {
     "iommu": 'dyndbg="module iommu +p"',
     "open-quote": 'x="a',
     "open-quote-words": 'dyndbg="file a.c +p',
+    "open-quote-third": 'a="b"c"',
 }
 # (the name of one, the arguments before it)
 DAMAGED_ROWS = [(name, "") for name in sorted(DAMAGED_ARGS)] + [("open-quote", OFF + " ")]
@@ -4345,8 +4392,9 @@ def test_bluevm_bootargs_unfinished(hosts, point):
     for each in (env, fakes.recover(env.root, euid=1000)):
         assert [refusal.code for refusal in bootargs.setup_refusals(each)] == ["open-transaction"]
         # Said once, also by an engine that puts it into every plan
-        refusals = _plan(each, wanted=hostcli.EXIT_REFUSED)["refusals"]
-        assert [refusal["code"] for refusal in refusals] == ["open-transaction"]
+        plan = _plan(each, wanted=hostcli.EXIT_REFUSED)
+        assert [refusal["code"] for refusal in plan["refusals"]] == ["open-transaction"]
+        assert _asks_restart(plan["notes"]) == []
         result = checks._one(each, "iommu-params")
         assert result.action is None
         if point == "runner:before":
@@ -4481,7 +4529,7 @@ def test_bluevm_bootargs_defaults_would_be_empty(hosts):
     out = _run(_as_user(env), "setup-iommu", "--dry-run", wanted=hostcli.EXIT_REFUSED)
     notes = "".join("  %s\n" % line for line in NEEDS_ROOT.splitlines())
     fix = "    How to fix: %s\n" % checks.ASK_ROOT
-    assert out.endswith(fix + "About these changes:\n" + notes)
+    assert out.endswith(fix + "Nothing was changed. About these changes:\n" + notes)
     # Another argument in its place can be exchanged again
     txid = _setup(env, "--iommu-pt")
     assert _args(env)[GRUB_DEFAULTS] == [PT]
