@@ -405,7 +405,7 @@ Aturan ini menjaga agar merge dari upstream tetap mudah.
    | `tests/data/testdriver/bluevm-*.xml` | Data uji test driver (iGPU + NVIDIA, kasus IOMMU bagus dan buruk). `bluevm-ref.xml` meniru host acuan untuk `bluevm-host check`, dengan ID NVMe/USB/NIC pengganti (vendor 0xfffe) |
    | `tests/data/bluevm/<jenis>/` | Data uji blueVM: `caps/` (XML capabilities), `compare/` (XML tahap instalasi/final), serta konfigurasi profile dan laporan provisi pengganti; data hardware acuan memakai ID asli |
 
-2. **Perubahan pada file upstream dibatasi pada titik sambung**, misalnya `subdir('bluevm')` di `meson.build`, item menu di `virtManager/manager.py`, atau tombol di `virtManager/createvm.py`. Tandai setiap perubahan dengan komentar `# blueVM:` supaya mudah ditemukan saat merge.
+2. **Perubahan pada file upstream dibatasi pada titik sambung**, misalnya `subdir('bluevm')` di `meson.build`, item menu di `virtManager/manager.py`, atau tombol di `virtManager/createvm.py`. Tandai setiap perubahan dengan komentar `# blueVM:` supaya mudah ditemukan saat merge. Perubahan lain di file upstream hanya kalau tidak ada jalan lain; yang ada sekarang: `virtinst/domcapabilities.py` mencatat XML kemampuan host yang sama hanya sekali di log, karena pemeriksaan blueVM memintanya berulang kali.
 3. **Daftarkan setiap file baru di `meson.build`.** Sistem build mendaftarkan file satu per satu, jadi file `.py` atau `.ui` yang tidak didaftarkan tidak akan ikut terpasang.
 4. **File `.ui` baru tidak boleh mensyaratkan GTK di atas 3.22.** Aturan ini diperiksa oleh `tests/test_dist.py`.
 5. **Rebranding (nama aplikasi, ikon, app ID) ditunda** sampai menjelang rilis, supaya merge di awal tetap ringan.
