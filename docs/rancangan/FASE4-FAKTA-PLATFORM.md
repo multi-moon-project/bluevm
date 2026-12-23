@@ -1543,13 +1543,34 @@ F9.49). All this says nothing about the RTX, the monitor or GNOME.
   `boot-one-a.20261223-074019.txt`.
 - Design: look before the first change, count what root can use, and read the mount options.
 
+**F9.50 What the reference PC showed.** (high; the PC itself, 23 December 2026: Ryzen 5 5500GT, RTX 3070 Ti, BIOS P4.00,
+Fedora 45, kernel 7.2.11-300, libvirt 12.6.0, QEMU 11.1.2, packages of commit `6e12be666`)
+
+- **Rescue entry** before any change: it starts, and the desktop comes up. After setup-vfio nobody has started it.
+- **setup-vfio:** two new files in /etc, one image rebuilt, a backup of 154.4 MiB, exit 0, less than a minute in all. After
+  the restart vfio-pci holds `.0` and `.1` from second 3.3 of the kernel's log, the RTX has no DRM node, and the picture
+  stays on the integrated GPU. Interrupt remapping is on (41 lines with `IR-`).
+- **install-hooks:** the reload of virtqemud was enough, and the first start ran the hook. The hook has the label
+  `virt_hook_t`.
+- **SELinux** over seven starts and seven stops: only `execute` and `execute_no_trans` of `virtqemud_t` on `virt_hook_t`, all with
+  `permissive=1`, as in F9.24. The mode stayed enforcing, Secure Boot on, the lockdown `integrity`.
+- **Huge pages:** 8192 pages of 2 MiB were there in every start, on a desktop in use with about 26 GiB available, and
+  `virsh start` took 2 to 3 seconds with them. After every stop the pool was 0 and no ledger was left.
+- **The card** with an installed Windows and the NVIDIA driver 32.0.16.1088: after seven of seven clean stops both functions
+  were on vfio-pci, and the kernel logged only the lines "resetting", "reset done" and "enabling device".
+- **Windows and the power button:** at the lock screen, with nobody signed in, Windows 11 26H2 (build 26300) ignored the ACPI
+  power button of `virsh shutdown` ten times in five minutes. With a channel `org.qemu.guest_agent.0` and the guest agent
+  that `virtio-win-guest-tools.exe` (0.1.302) installs, the agent was connected 14 to 25 s after the start, and one
+  `virsh shutdown` ended Windows in 12 to 28 s, five times out of five, at the same lock screen.
+- Evidence: the outputs of the window of 23 December 2026, kept outside the repository; the owner's screenshots for Windows.
+
 ### What stays open
 
 - **Needs root or a restart on the reference PC:** its real boot entries, grubenv and grub.cfg, unified kernel images,
   the rescue entry with its kernel version, the images in /boot, the hooks/ directory, unit states, journal and audit
   log.
-- **Needs the RTX:** early binding of the real card, nouveau with its firmware, picture and sound from the iGPU, 20
-  start and stop cycles, a refused start, and a copy of a VM with managed='yes'.
+- **Needs the RTX:** the rescue entry and the escape at the GRUB menu after setup-vfio, sound from the iGPU, 13 more start
+  and stop cycles (7 of 20 are done, F9.50), a refused start, and a copy of a VM with managed='yes'.
 - **Needs a desktop in daily use:** 12288 huge pages after long uptime with PSI, zram and oomd events; which program
   holds the nouveau node; GNOME's password dialog; a logout while the helper works.
 - **Not checked by anyone yet:** SELinux labels of the boot files after grubby; suspend while the inhibitor is held;
@@ -1568,13 +1589,13 @@ Updated on 22 Dec 2026. The numbers are the old ones, so that references to them
    are each enough in the normal case (F9.12). Still open: the images in /boot of the PC itself
    (`sudo lsinitrd | grep -E 'nouveau|vfio'`).
 2. **Open.** Does GNOME Shell (and F45's kmscon) open the nouveau DRM node of the RTX 3070 Ti, and does
-   managed='yes' detach/reattach survive 20 cycles? The design has chosen early vfio-pci binding; that was shown with
-   emulated devices only (F9.9), so the 20 cycles with the real card remain.
+   managed='yes' detach/reattach survive 20 cycles? The design has chosen early vfio-pci binding, which works with the
+   real card (F9.50). Of the 20 cycles with it, 7 are done.
 3. **Answered.** The libvirt system stack comes with a clean F45 Workstation, and virtqemud.service and its sockets are
    enabled (F8.1, F8.2).
 4. **Answered in a VM with the same policy package.** /etc/libvirt/hooks/qemu.d/bluevm gets virt_hook_t, virtqemud_t is
    permissive, and the hook causes records for its own start, none for the pools in /sys/kernel/mm/hugepages (F4.10,
-   F9.24). Still open: the same look on the PC after the first real start.
+   F9.24). The PC showed the same after its first real starts (F9.50).
 5. **Answered.** /etc/kernel/cmdline exists after a clean F45 install and is world-readable; /boot/loader/entries is
    0700 (F2.5). Where the file is missing, grubby seeds it from the last entry (F2.1).
 6. **Owner decision.** Support or refuse systemd-boot (sdubby), UKI and ostree installs? Refusing is the safe default.

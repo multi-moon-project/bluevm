@@ -4278,7 +4278,26 @@ SPICE window. Nobody accepted the licence terms, so it ended at that page.
   GB of memory and four vCPUs. The same VM without its TPM is refused there:
   "The PC must support TPM 2.0."
 
-The list stays, because all of it still has to be seen on the reference host:
+**What the reference host answered on 23 December 2026.** The owner made a VM with the wizard (packages of commit
+`6e12be666`) and installed Windows 11 26H2 in it with `docs/PANDUAN-WIZARD.md`: RTX 3070 Ti, 16 GiB, 10 vCPUs, a disk of
+70 GiB, Looking Glass mode, not finalised. The numbers are those of the list below.
+
+- Item 1: answered. Keyboard and mouse worked in Windows Setup and in the first-run pages, in the console window.
+- Item 2: answered. The owner missed the prompt once, and the firmware's boot menu came, as the guide says; from there the
+  DVD drive and Enter lead back to the prompt.
+- Item 3: answered for the console window: it showed the firmware, Windows Setup and the desktop, with a monitor on the
+  NVIDIA card. Nobody looked at what that monitor showed meanwhile.
+- Item 4: answered for 16 GiB and 10 vCPUs: Setup accepted the VM.
+- Item 5: answered: both drivers load from the virtio-win DVD, and the guest tools install.
+- Item 6: its first point is answered, in Looking Glass mode before finalisation: Windows Update installed the driver
+  32.0.16.1088 by itself while the emulated display was present, and Device Manager shows no warning sign.
+- Item 10: does not apply: with `managed='no'` and the early binding libvirt detaches nothing.
+- Item 16: answered: the start was refused until "Fix Permissions..." had run, and then QEMU read both ISO files, without an
+  SELinux denial.
+- Item 18: 7 of 20 cycles, all clean (F9.50 of the Phase 4 platform facts).
+- New: Windows ignores the virtual power button at the lock screen (UX-7 in PROGRESS).
+
+The list stays for what is not answered yet. Items 1 to 5 came from a test VM before; the reference host confirms them:
 
 1. Keyboard and mouse in Windows Setup and OOBE before vioinput is loaded:
    - implicit PS/2 on q35 through the SPICE console;

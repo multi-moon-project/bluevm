@@ -10,7 +10,7 @@ Panduan ini untuk PC Anda dengan Fedora 45 dan RTX 3070 Ti. Dengan perintah `blu
 
 Kerjakan [Langkah demi langkah](#langkah-demi-langkah) dari atas ke bawah. Bagian sesudahnya dibaca saat perlu.
 
-Urutan ini sudah dicoba di VM dengan Fedora 45, tetapi belum di PC ini. Karena itu langkah 3 dan 4 menyiapkan jalan kembali sebelum RTX diserahkan. Lama waktunya juga diukur di VM itu; di PC Anda bisa berbeda.
+Langkah 1 sampai 8 sudah dijalankan di PC acuan pada 23 Desember 2026. Cara membatalkannya baru dicoba di VM dengan Fedora 45. Langkah 3 dan 4 menyiapkan jalan kembali sebelum RTX diserahkan; jangan dilewati. Lama waktunya diukur di VM itu; di PC Anda bisa berbeda.
 
 **Siapkan dulu:**
 
