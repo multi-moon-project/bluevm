@@ -1139,7 +1139,7 @@ class KernelArgsStep(txn.Step):
         file; only its stderr says so. So verify_applied() has to look.
         """
         argv = [hostrun.resolve_tool(env, "grubby"), *_grubby_options(target, remove, add)]
-        errors = printable(env.runner.run(argv, mutating=True).stderr.strip())
+        errors = hostrun.one_line(env.runner.run(argv, mutating=True).stderr)
         if errors:
             log.info("grubby: %s", errors)
             self._grubby_errors.append(errors)

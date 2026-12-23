@@ -195,7 +195,7 @@ class CommandError(Exception):
             % {
                 "command": printable(" ".join(result.argv)),
                 "status": result.returncode,
-                "stderr": printable((result.stderr or "").strip()),
+                "stderr": one_line(result.stderr or ""),
             }
         )
         self.result = result
@@ -209,7 +209,7 @@ class CommandTimeout(CommandError):
         text = _("%(command)s did not finish in time") % {
             "command": printable(" ".join(self.result.argv))
         }
-        stderr = printable((self.result.stderr or "").strip())
+        stderr = one_line(self.result.stderr or "")
         return "%s: %s" % (text, stderr) if stderr else text
 
 
@@ -271,6 +271,12 @@ def printable(text):
         else:
             out.append("\\U%08x" % ord(char))
     return "".join(out)
+
+
+def one_line(text):
+    """The lines that a tool printed, joined to one for a message, each as printable() text"""
+    lines = [line.strip() for line in text.split("\n") if line.strip()]
+    return printable("; ".join([line.removesuffix(".") for line in lines[:-1]] + lines[-1:]))
 
 
 def _kind(argv):

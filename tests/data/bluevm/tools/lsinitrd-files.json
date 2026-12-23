@@ -1,0 +1,184 @@
+{
+ "tool": "dracut-111-4.fc45.x86_64",
+ "about": "Files of an image. They were started in /, as blueVM starts it.",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "blueVM's configuration",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/hostonly-with-config.img",
+   "host": {
+    "image": {
+     "files": {
+      "/etc/modprobe.d/bluevm-vfio.conf": [
+       "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+       "# bluevm-format: 1",
+       "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+       "options vfio-pci ids=10de:228b,10de:2482",
+       "softdep nouveau pre: vfio-pci",
+       "softdep snd_hda_intel pre: vfio-pci"
+      ],
+      "/etc/cmdline.d/20-force_drivers.conf": "rd.driver.pre=vfio_pci\n"
+     }
+    }
+   },
+   "stdout": [
+    "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+    "# bluevm-format: 1",
+    "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+    "options vfio-pci ids=10de:228b,10de:2482",
+    "softdep nouveau pre: vfio-pci",
+    "softdep snd_hda_intel pre: vfio-pci"
+   ],
+   "reads": [
+    "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+    "# bluevm-format: 1",
+    "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+    "options vfio-pci ids=10de:228b,10de:2482",
+    "softdep nouveau pre: vfio-pci",
+    "softdep snd_hda_intel pre: vfio-pci"
+   ]
+  },
+  {
+   "name": "the driver that starts first",
+   "call": "/usr/bin/lsinitrd -f /etc/cmdline.d/20-force_drivers.conf /work/img/hostonly-with-config.img",
+   "host": {
+    "image": {
+     "files": {
+      "/etc/modprobe.d/bluevm-vfio.conf": [
+       "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+       "# bluevm-format: 1",
+       "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+       "options vfio-pci ids=10de:228b,10de:2482",
+       "softdep nouveau pre: vfio-pci",
+       "softdep snd_hda_intel pre: vfio-pci"
+      ],
+      "/etc/cmdline.d/20-force_drivers.conf": "rd.driver.pre=vfio_pci\n"
+     }
+    }
+   },
+   "stdout": "rd.driver.pre=vfio_pci\n",
+   "reads": [
+    "rd.driver.pre=vfio_pci"
+   ]
+  },
+  {
+   "name": "an image without the file",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/hostonly-no-config.img",
+   "host": {
+    "image": {}
+   },
+   "reads": []
+  },
+  {
+   "name": "a normal user",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /boot/initramfs-7.2.11-300.fc45.x86_64.img",
+   "host": {
+    "image": {
+     "files": {
+      "/etc/modprobe.d/bluevm-vfio.conf": [
+       "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+       "# bluevm-format: 1",
+       "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+       "options vfio-pci ids=10de:228b,10de:2482",
+       "softdep nouveau pre: vfio-pci",
+       "softdep snd_hda_intel pre: vfio-pci"
+      ],
+      "/etc/cmdline.d/20-force_drivers.conf": "rd.driver.pre=vfio_pci\n"
+     }
+    },
+    "user": 1000
+   },
+   "exit": 2,
+   "stderr": [
+    "/usr/bin/lsinitrd: line 395: /boot/initramfs-7.2.11-300.fc45.x86_64.img: Permission denied",
+    "/usr/bin/lsinitrd: line 439: /boot/initramfs-7.2.11-300.fc45.x86_64.img: Permission denied",
+    "/usr/bin/lsinitrd: line 477: /boot/initramfs-7.2.11-300.fc45.x86_64.img: Permission denied",
+    "cpio: premature end of archive"
+   ],
+   "reads": null
+  },
+  {
+   "name": "half of an image prints the whole file",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/trunc-50.img",
+   "host": {
+    "image": {
+     "files": {
+      "/etc/modprobe.d/bluevm-vfio.conf": [
+       "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+       "# bluevm-format: 1",
+       "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+       "options vfio-pci ids=10de:228b,10de:2482",
+       "softdep nouveau pre: vfio-pci",
+       "softdep snd_hda_intel pre: vfio-pci"
+      ],
+      "/etc/cmdline.d/20-force_drivers.conf": "rd.driver.pre=vfio_pci\n"
+     },
+     "cut": true
+    }
+   },
+   "exit": 2,
+   "stdout": [
+    "# Managed by bluevm-host. Run \"bluevm-host remove-vfio\" to undo.",
+    "# bluevm-format: 1",
+    "# GPU 0000:01:00.0: 0000:01:00.0 10de:2482, 0000:01:00.1 10de:228b",
+    "options vfio-pci ids=10de:228b,10de:2482",
+    "softdep nouveau pre: vfio-pci",
+    "softdep snd_hda_intel pre: vfio-pci"
+   ],
+   "stderr": "cpio: premature end of file\n",
+   "reads": null
+  },
+  {
+   "name": "an image that ends in its microcode",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/trunc-100000bytes.img",
+   "host": {
+    "image": "only microcode"
+   },
+   "exit": 2,
+   "stderr": [
+    "cpio: premature end of file",
+    "ERROR: src/skipcpio/skipcpio.c:149:main(): fread",
+    "cpio: premature end of archive"
+   ],
+   "reads": null
+  },
+  {
+   "name": "an empty image",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/empty.img",
+   "host": {
+    "image": "empty"
+   },
+   "exit": 2,
+   "stderr": "cpio: premature end of archive\n",
+   "reads": null
+  },
+  {
+   "name": "no image",
+   "call": "/usr/bin/lsinitrd -f /etc/modprobe.d/bluevm-vfio.conf /work/img/does-not-exist.img",
+   "host": {
+    "image": "missing"
+   },
+   "exit": 1,
+   "stderr": [
+    "/work/img/does-not-exist.img does not exist",
+    "",
+    "Usage: lsinitrd [options] [<initramfs file> [<filename> [<filename> [...] ]]]",
+    "Usage: lsinitrd [options] -k <kernel version>",
+    "",
+    "-h, --help                  print a help message and exit.",
+    "-s, --size                  sort the contents of the initramfs by size.",
+    "-m, --mod                   list modules.",
+    "-f, --file <filename>       print the contents of <filename>.",
+    "--unpack                    unpack the initramfs, instead of displaying the contents.",
+    "                            If optional filenames are given, will only unpack specified files,",
+    "                            else the whole image will be unpacked. Won't unpack anything from early cpio part.",
+    "--unpackearly               unpack the early microcode part of the initramfs.",
+    "                            Same as --unpack, but only unpack files from early cpio part.",
+    "-v, --verbose               unpack verbosely.",
+    "-k, --kver <kernel version> inspect the initramfs of <kernel version>.",
+    ""
+   ],
+   "reads": null
+  }
+ ]
+}

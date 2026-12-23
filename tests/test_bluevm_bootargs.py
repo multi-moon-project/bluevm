@@ -2990,7 +2990,7 @@ FAILURES = {
     ),
     "every-entry": (
         [{"unwritable": [ENTRIES + "/*"]}],
-        [WRONG % _entry_id(kver) for kver in reversed(KERNELS)],
+        [WRONG % _entry_id(kver) for kver in reversed(KERNELS)] + ["; sed: cannot rename "],
     ),
     "file": (
         [{"unwritable": [CMDLINE]}],

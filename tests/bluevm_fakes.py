@@ -489,8 +489,10 @@ class FakeSystemctl:
 
     script() sets what the state file /.fake/systemctl.json holds:
     units: {name: {"enabled": <UnitFileState>, "active": <ActiveState>}} of
-    all units that exist. The default has a running virtqemud.service; on
-    Fedora it is "inactive" as soon as it had no work for two minutes.
+    all units that exist; an empty UnitFileState is that of a unit file with
+    a mistake that systemd cannot read past. The default has a running
+    virtqemud.service; on Fedora it is "inactive" as soon as it had no work
+    for two minutes.
     failing_reloads: how many coming reloads of a running unit fail with
     exit 1; the unit stays active.
     reloads: the units that were reloaded, in this order.
@@ -524,7 +526,7 @@ class FakeSystemctl:
     def _properties(unit):
         """What show knows of a unit, or of one that does not exist (None), in systemd's order"""
         state = unit or {"enabled": "", "active": "inactive"}
-        load = "masked" if state["enabled"] == "masked" else "loaded"
+        load = {"masked": "masked", "": "error"}.get(state["enabled"], "loaded")
         return [
             ("LoadState", load if unit else "not-found"),
             ("ActiveState", state["active"]),
@@ -536,6 +538,13 @@ class FakeSystemctl:
         if unit is None:
             message = "Failed to reload-or-try-restart %s: Unit %s not found.\n" % (name, name)
             return command_result(argv, 5, "", message)
+        if not unit["enabled"]:
+            message = (
+                "Failed to reload-or-try-restart %s: Unit %s failed to load properly, please "
+                "adjust/correct and reload service manager: Bad message\n"
+                "See system logs and 'systemctl status %s' for details.\n" % (name, name, name)
+            )
+            return command_result(argv, 1, "", message)
         if unit["active"] not in self.GOOD["is-active"]:
             return command_result(argv)
         failing = data.get("failing_reloads", 0)
@@ -561,6 +570,9 @@ class FakeSystemctl:
                 value = "not-found" if args[0] == "is-enabled" else "inactive"
                 return command_result(argv, 4, value + "\n")
             value = unit["enabled" if args[0] == "is-enabled" else "active"]
+            if not value:
+                message = "Failed to get unit file state for %s: Bad message\n" % args[1]
+                return command_result(argv, 1, "", message)
             bad = 1 if args[0] == "is-enabled" else 3
             return command_result(argv, 0 if value in self.GOOD[args[0]] else bad, value + "\n")
         if len(args) >= 4 and args[:2] == ["show", "-p"]:
@@ -2549,6 +2561,7 @@ class FakeRestorecon:
     DEFAULT = {"fail": [], "labels": {}}
     # (host path pattern, type of the policy); anything else is etc_t
     POLICY = (
+        ("/etc/default/grub", "bootloader_etc_t"),
         ("/etc/modprobe.d/*", "modules_conf_t"),
         ("/etc/libvirt/hooks", "virt_hook_t"),
         ("/etc/libvirt/hooks/*", "virt_hook_t"),
@@ -2585,11 +2598,16 @@ class FakeRestorecon:
         return "system_u:object_r:etc_t:s0"
 
     def _missing(self, argv, hostpath):
-        """The answer for a path that does not exist, or None"""
+        """The answer for a path that does not exist or that only root can reach, or None"""
         local = os.path.join(self.env.root, hostpath[1:])
+        text = "%s: open(%s) failed: No such file or directory\n"
+        try:
+            self.env.hostfs.check_access(hostpath, "stat")
+        except PermissionError:
+            text = "%s: open(%s) failed: Permission denied\n"
+            return command_result(argv, 255, "", text % (argv[0], hostpath))
         if os.path.lexists(local):
             return None
-        text = "%s: open(%s) failed: No such file or directory\n"
         if not os.path.isdir(os.path.dirname(local)):
             text = (
                 "%s: SELinux: Could not get canonical path for %s restorecon: "
@@ -3349,11 +3367,17 @@ def _cpio_match(pattern, name):
     return re.fullmatch("(?s)" + text, name) is not None
 
 
+def _listed(mode, count, size, name):
+    """A line of "cpio -tv" for a file of root"""
+    return "%s %3d root     root     %8d Sep  9 00:00 %s\n" % (mode, count, size, name)
+
+
 class FakeImage:
     """
     A fake initramfs image: JSON with the kernel version, the text of the
     configuration files, the paths of the modules and, when it has some,
-    {path: target} of links. The images that SysfsBuilder.kernel() and
+    {path: target} of links. A file that is only listed can have its size
+    in the place of the text. The images that SysfsBuilder.kernel() and
     rescue() write hold no configuration. An image that a killed cp cut off
     starts with CUT: lsinitrd still finds its files, but exits 2.
     """
@@ -3404,18 +3428,20 @@ class FakeImage:
         return any(os.path.basename(path).split(".")[0] == name for path in self.modules)
 
     def listing(self):
-        """What lsinitrd prints about it"""
-        top = "usr/lib/modules/%s/kernel/drivers/" % self.kver
-        found = [
-            ("-rw-r--r--", len(text.encode("utf-8")), path[1:]) for path, text in self.files.items()
-        ]
-        found += [("-rw-r--r--", 40960, top + path) for path in self.modules]
+        """What lsinitrd prints about its files and links, and the directories that hold them"""
+        top = "/usr/lib/modules/%s/kernel/drivers/" % self.kver
+        sizes = {top + path: 40960 for path in self.modules}
+        for path, text in self.files.items():
+            sizes[path] = text if isinstance(text, int) else len(text.encode("utf-8"))
+        found = {path[1:]: _listed("-rw-r--r--", 1, size, path[1:]) for path, size in sizes.items()}
         for path, target in self.links.items():
-            found.append(("lrwxrwxrwx", len(target), "%s -> %s" % (path[1:], target)))
-        return "".join(
-            "%s   1 root     root     %8d Sep  9 00:00 %s\n" % each
-            for each in sorted(found, key=lambda each: each[2])
-        )
+            name = "%s -> %s" % (path[1:], target)
+            found[path[1:]] = _listed("lrwxrwxrwx", 1, len(target), name)
+        for path in list(found):
+            while path:
+                path = os.path.dirname(path)
+                found.setdefault(path or ".", _listed("drwxr-xr-x", 2, 0, path or "."))
+        return "".join(found[path] for path in sorted(found))
 
     def extract(self, pattern):
         """What cpio prints for ``pattern``: the files that match, joined; nothing for a link"""
@@ -3432,12 +3458,13 @@ class FakeDracut:
     env.clock().
 
     script() gives what the coming calls do, one item per call, None for a
-    good run. "before" fails before anything is written, "full" because
-    /boot is full, "rename" leaves only the .tmp, "sync" fails without a
-    word after the image was replaced. "item" and "module" exit 0 without
-    the modprobe file or the module vfio-pci in the image; "noise" writes a
-    line that means nothing. "timeout" is killed before it writes to /boot,
-    "timeout-copy" while it does, and "killed" is that with SIGKILL.
+    good run. "before" fails before anything is written, because /var/tmp is
+    full, "full" because /boot is full, "rename" leaves only the .tmp,
+    "sync" fails without a word after the image was replaced. "item" and
+    "module" exit 0 without the modprobe file or the module vfio-pci in the
+    image; "noise" writes a line that means nothing. "timeout" is killed
+    before it writes to /boot, "timeout-copy" while it does, and "killed" is
+    that with SIGKILL.
     """
 
     MODES = (
@@ -3453,6 +3480,13 @@ class FakeDracut:
         "killed",
     )
     WORKDIR = "/var/tmp/dracut.dwO9tQp"
+    # What the shell says about the program that a SIGTERM to all of them ended
+    TERMINATED = {
+        "timeout": '$DRACUT_INSTALL ${dracutsysrootdir:+-r "$dracutsysrootdir"} '
+        '${initdir:+-D "$initdir"} ${loginstall:+-L "$loginstall"} ${_resolve_deps:+-l} '
+        '${DRACUT_FIPS_MODE:+-f} "$@"',
+        "timeout-copy": 'cp --reflink=auto "${DRACUT_TMPDIR}/initramfs.img" "$outfile"',
+    }
 
     def __init__(self, env):
         self.env = env
@@ -3501,24 +3535,31 @@ class FakeDracut:
         files = _modprobe_config(self.env, ("/etc/modprobe.d", "/usr/lib/modprobe.d"))
         forced = self._settings("force_drivers")
         errors = ""
-        command = "dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D %s/initramfs" % (
-            self.WORKDIR
-        )
+        install = "/usr/lib/dracut/dracut-install -D %s/initramfs" % self.WORKDIR
+        failed = "dracut[E]: FAILED:  %s --kerneldir /usr/lib/modules/%s -m %%s\n" % (install, kver)
         for item in self._settings("install_items"):
             text = None if mode == "item" else _root_text(self.env, item)
             if text is None:
                 files.pop(item, None)
                 errors += "dracut-install: ERROR: installing '%s'\n" % item
-                errors += "%s -a -f %s\n" % (command, item)
+                errors += "dracut[E]: FAILED: %s -a -f %s\n" % (install, item)
             else:
                 files[item] = text
         if forced:
-            names = ["rd.driver.pre=%s\n" % name.replace("-", "_") for name in forced]
-            files[FakeImage.FORCED] = "".join(names)
+            names = [name.replace("-", "_") for name in forced]
+            files[FakeImage.FORCED] = "".join("rd.driver.pre=%s\n" % name for name in names)
+            known = FakeImage(modules=FakeImage.HOST_MODULES + FakeImage.VFIO_MODULES)
+            for name in names:
+                if not known.has_module(name.replace("_", "-")) and not known.has_module(name):
+                    errors += "dracut-install: Failed to find module '%s'\n" % name
+                    errors += failed % name
         modules = list(FakeImage.HOST_MODULES)
         softdep = any(re.search(r"(?m)^softdep .*vfio-pci", text) for text in files.values())
         if mode == "module":
-            errors += "dracut-install: ERROR: installing 'vfio_pci'\n%s -m vfio_pci\n" % command
+            path = "/lib/modules/%s/kernel/drivers/vfio/pci/vfio-pci.ko.xz" % kver
+            errors += "dracut-install: dracut_install '/usr%s' '%s' ERROR\n" % (path, path)
+            errors += "dracut-install: dracut_install 'vfio_pci' ERROR\n"
+            errors += "dracut-install: ERROR: installing 'vfio_pci'\n" + failed % "vfio_pci"
         elif "vfio-pci" in forced or softdep:
             modules += FakeImage.VFIO_MODULES
         return FakeImage(kver, files, modules), errors
@@ -3535,18 +3576,22 @@ class FakeDracut:
                 "dracut[F]: and --no-kernel was not specified\n" % kver
             )
             return command_result(argv, 1, "", text)
-        if mode == "before":
-            return command_result(argv, 1, "", "dracut[F]: No such file or directory\n")
-        if mode == "timeout":
-            raise hostrun.CommandTimeout(command_result(argv, -signal.SIGTERM))
-        found, errors = self.build(kver, mode)
         exists = os.path.exists(self._local(image))
         target = image + ".tmp" if exists else image
+        if mode == "before":
+            text = "zstd: error 70 : Write error : cannot write block : No space left on device \n"
+            return command_result(argv, 1, "", text + "dracut[F]: Creation of %s failed\n" % target)
+        if mode in self.TERMINATED:
+            ended = "Terminated".ljust(27) + self.TERMINATED[mode] + "\n"
+            ended = command_result(argv, -signal.SIGTERM, "", ended)
+        if mode == "timeout":
+            raise hostrun.CommandTimeout(ended)
+        found, errors = self.build(kver, mode)
         if mode in ("timeout-copy", "killed"):
             found.whole = False
             self._write(target, found.to_bytes())
             if mode == "timeout-copy":
-                raise hostrun.CommandTimeout(command_result(argv, -signal.SIGTERM))
+                raise hostrun.CommandTimeout(ended)
             os.makedirs(self._local(self.WORKDIR), exist_ok=True)
             os.chmod(self._local("/var/tmp"), 0o1777)
             return command_result(argv, -signal.SIGKILL)
@@ -3571,15 +3616,81 @@ class FakeDracut:
 
 class FakeLsinitrd:
     """
-    lsinitrd -f <path> <image> and lsinitrd <image>. The path, without its
-    first "/", is a pattern for cpio. One that matches no file in the image
-    gives no output and exit 0. A normal user, who cannot read the 0600
-    images, and a damaged image get exit 2 with -f, 6 for the listing; a
-    missing image gives 1.
+    lsinitrd -f <path> <image> and lsinitrd <image>, started in "/" like
+    blueVM starts it, where it finds no version of dracut in the image. The
+    path, without its first "/", is a pattern for cpio. One that matches no
+    file in the image gives no output and exit 0. A normal user, who cannot
+    read the 0600 images, and a damaged image get exit 2 with -f, 6 for the
+    listing; a missing image gives 1. For the listing cpio reads the image
+    eight times and complains each time.
     """
+
+    RULE = "=" * 72 + "\n"
+    # The microcode comes before the image that dracut compresses
+    EARLY = "".join(
+        _listed(*each)
+        for each in (
+            ("drwxr-xr-x", 2, 0, "."),
+            ("-rw-r--r--", 1, 2, "early_cpio"),
+            ("drwxr-xr-x", 2, 0, "kernel"),
+            ("drwxr-xr-x", 2, 0, "kernel/x86"),
+            ("drwxr-xr-x", 2, 0, "kernel/x86/microcode"),
+            ("-rw-r--r--", 1, 128644, "kernel/x86/microcode/AuthenticAMD.bin"),
+        )
+    )
+    DRACUT_MODULES = (
+        "nss-softokn bash systemd fips fips-crypto-policies systemd-ask-password "
+        "systemd-battery-check systemd-initrd systemd-journald systemd-modules-load "
+        "systemd-pcrextend systemd-sysctl systemd-tmpfiles systemd-udevd i18n drm plymouth fs-lib "
+        "kernel-modules kernel-modules-extra rootfs-block terminfo udev-rules dracut-systemd "
+        "usrmount systemd-sysusers base shell-interpreter shutdown openssl"
+    )
+    USAGE = """\
+Usage: lsinitrd [options] [<initramfs file> [<filename> [<filename> [...] ]]]
+Usage: lsinitrd [options] -k <kernel version>
+
+-h, --help                  print a help message and exit.
+-s, --size                  sort the contents of the initramfs by size.
+-m, --mod                   list modules.
+-f, --file <filename>       print the contents of <filename>.
+--unpack                    unpack the initramfs, instead of displaying the contents.
+                            If optional filenames are given, will only unpack specified files,
+                            else the whole image will be unpacked. Won't unpack anything from \
+early cpio part.
+--unpackearly               unpack the early microcode part of the initramfs.
+                            Same as --unpack, but only unpack files from early cpio part.
+-v, --verbose               unpack verbosely.
+-k, --kver <kernel version> inspect the initramfs of <kernel version>.
+
+"""
 
     def __init__(self, env):
         self.env = env
+
+    def _errors(self, image, size, found):
+        """(what is said once, what cpio says each time) about an image, both "" for a good one"""
+        if self.env.euid != 0:
+            denied = "/usr/bin/lsinitrd: line %d: %s: Permission denied\n"
+            lines = [denied % (line, image) for line in (395, 439, 477)]
+            return "".join(lines), "cpio: premature end of archive\n"
+        if size == 0:
+            return "", "cpio: premature end of archive\n"
+        if found is None:
+            # Like an image that ends in its microcode
+            once = "cpio: premature end of file\nERROR: src/skipcpio/skipcpio.c:149:main(): fread\n"
+            return once, "cpio: premature end of archive\n"
+        return "", "" if found.whole else "cpio: premature end of file\n"
+
+    def _listing(self, image, size, found):
+        text = "Image: %s: %s\n%s" % (image, "166M" if size else "0", self.RULE)
+        if size and self.env.euid == 0:
+            text += "Early CPIO image\n" + self.RULE + self.EARLY + self.RULE
+        text += "Version: \n\nArguments: \n"
+        if found is None:
+            return text + "dracut modules:\n" + self.RULE * 2 + "\ndracut cmdline:\n"
+        text += "\ndracut modules:\n%s\n" % self.DRACUT_MODULES.replace(" ", "\n")
+        text += self.RULE + found.listing() + self.RULE + "\ndracut cmdline:\n"
+        return text + found.extract("etc/cmdline.d/*.conf")
 
     def __call__(self, argv, input_bytes):
         args = argv[1:]
@@ -3587,26 +3698,17 @@ class FakeLsinitrd:
         if path is None and (len(args) != 1 or args[0].startswith("-")):
             return command_result(argv, 1, "", "Unknown fake lsinitrd call: %s\n" % args)
         image = args[-1]
-        if not os.path.exists(os.path.join(self.env.root, image.lstrip("/"))):
-            usage = "Usage: lsinitrd [options] [<initramfs file> [<filename> [<filename> [...] ]]]"
-            return command_result(argv, 1, "", "%s does not exist\n\n%s\n" % (image, usage))
-        head = "Image: %s: 166M\n%s\n" % (image, "=" * 72)
-        if self.env.euid != 0:
-            denied = "/usr/bin/lsinitrd: line %d: " + image + ": Permission denied\n"
-            text = denied % 395 + "cpio: premature end of archive\n"
-            if path is not None:
-                return command_result(argv, 2, "", text)
-            return command_result(argv, 6, head + "dracut modules:\n", text)
-        found = FakeImage.read(self.env, image)
-        whole = found is not None and found.whole
-        errors = "" if whole else "cpio: premature end of file\n"
-        if path is not None:
-            text = found.extract(path.removeprefix("/")) if found is not None else ""
-            return command_result(argv, 0 if whole else 2, text, errors)
-        text = head + "Version: dracut-111-4.fc45\n\ndracut modules:\nbash\n" + "=" * 72 + "\n"
-        text += found.listing() if found is not None else ""
-        text += "=" * 72 + "\n\ndracut cmdline:\n"
-        return command_result(argv, 0 if whole else 6, text, errors)
+        local = os.path.join(self.env.root, image.lstrip("/"))
+        if not os.path.exists(local):
+            return command_result(argv, 1, "", "%s does not exist\n\n%s" % (image, self.USAGE))
+        size = os.path.getsize(local)
+        found = FakeImage.read(self.env, image) if self.env.euid == 0 else None
+        once, error = self._errors(image, size, found)
+        if path is None:
+            text = self._listing(image, size, found)
+            return command_result(argv, 6 if error else 0, text, once + error * 8)
+        text = found.extract(path.removeprefix("/")) if found is not None else ""
+        return command_result(argv, 2 if error else 0, text, once + error)
 
 
 SIMULATORS["dracut"] = FakeDracut

@@ -1,0 +1,346 @@
+{
+ "tool": "systemd-262-3.fc45.x86_64",
+ "about": "Units of the trial (t-...) and of libvirt",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "an enabled unit",
+   "call": "systemctl is-enabled virtqemud.socket",
+   "host": {
+    "units": {
+     "virtqemud.socket": {
+      "enabled": "enabled",
+      "active": "active"
+     }
+    }
+   },
+   "stdout": "enabled\n",
+   "reads": true
+  },
+  {
+   "name": "a disabled unit that runs",
+   "call": "systemctl is-enabled t-disabled-active.service",
+   "host": {
+    "units": {
+     "t-disabled-active.service": {
+      "enabled": "disabled",
+      "active": "active"
+     }
+    }
+   },
+   "exit": 1,
+   "stdout": "disabled\n",
+   "reads": false
+  },
+  {
+   "name": "a masked unit",
+   "call": "systemctl is-enabled t-masked.service",
+   "host": {
+    "units": {
+     "t-masked.service": {
+      "enabled": "masked",
+      "active": "inactive"
+     }
+    }
+   },
+   "exit": 1,
+   "stdout": "masked\n",
+   "reads": false
+  },
+  {
+   "name": "a unit without an [Install] section",
+   "call": "systemctl is-enabled t-static.service",
+   "host": {
+    "units": {
+     "t-static.service": {
+      "enabled": "static",
+      "active": "active"
+     }
+    }
+   },
+   "stdout": "static\n",
+   "reads": true
+  },
+  {
+   "name": "a unit that enables another one",
+   "call": "systemctl is-enabled t-indirect.service",
+   "host": {
+    "units": {
+     "t-indirect.service": {
+      "enabled": "indirect",
+      "active": "inactive"
+     }
+    }
+   },
+   "stdout": "indirect\n",
+   "reads": true
+  },
+  {
+   "name": "another name of a unit",
+   "call": "systemctl is-enabled t-alias-name.service",
+   "host": {
+    "units": {
+     "t-alias-name.service": {
+      "enabled": "alias",
+      "active": "inactive"
+     }
+    }
+   },
+   "stdout": "alias\n",
+   "reads": true
+  },
+  {
+   "name": "a missing unit is not enabled",
+   "call": "systemctl is-enabled t-missing.service",
+   "host": {
+    "units": {}
+   },
+   "exit": 4,
+   "stdout": "not-found\n",
+   "reads": false
+  },
+  {
+   "name": "a unit file with a mistake",
+   "call": "systemctl is-enabled t-badsyntax.service",
+   "host": {
+    "units": {
+     "t-badsyntax.service": {
+      "enabled": "",
+      "active": "inactive"
+     }
+    }
+   },
+   "exit": 1,
+   "stderr": "Failed to get unit file state for t-badsyntax.service: Bad message\n",
+   "reads": false
+  },
+  {
+   "name": "a unit that runs",
+   "call": "systemctl is-active virtqemud.socket",
+   "host": {
+    "units": {
+     "virtqemud.socket": {
+      "enabled": "enabled",
+      "active": "active"
+     }
+    }
+   },
+   "stdout": "active\n",
+   "reads": true
+  },
+  {
+   "name": "a unit that does not run",
+   "call": "systemctl is-active virtqemud.service",
+   "host": {
+    "units": {
+     "virtqemud.service": {
+      "enabled": "enabled",
+      "active": "inactive"
+     }
+    }
+   },
+   "exit": 3,
+   "stdout": "inactive\n",
+   "reads": false
+  },
+  {
+   "name": "a unit that is starting",
+   "call": "systemctl is-active t-activating.service",
+   "host": {
+    "units": {
+     "t-activating.service": {
+      "enabled": "disabled",
+      "active": "activating"
+     }
+    }
+   },
+   "exit": 3,
+   "stdout": "activating\n",
+   "reads": false
+  },
+  {
+   "name": "a unit that failed",
+   "call": "systemctl is-active t-failed.service",
+   "host": {
+    "units": {
+     "t-failed.service": {
+      "enabled": "enabled",
+      "active": "failed"
+     }
+    }
+   },
+   "exit": 3,
+   "stdout": "failed\n",
+   "reads": false
+  },
+  {
+   "name": "a missing unit does not run",
+   "call": "systemctl is-active t-missing.service",
+   "host": {
+    "units": {}
+   },
+   "exit": 4,
+   "stdout": "inactive\n",
+   "reads": false
+  },
+  {
+   "name": "the state of a unit that runs",
+   "call": "systemctl show -p ActiveState t-notify-reload.service",
+   "host": {
+    "units": {
+     "t-notify-reload.service": {
+      "enabled": "enabled",
+      "active": "active"
+     }
+    }
+   },
+   "stdout": "ActiveState=active\n",
+   "reads": "active"
+  },
+  {
+   "name": "the state of libvirt without work",
+   "call": "systemctl show -p ActiveState virtqemud.service",
+   "host": {
+    "units": {
+     "virtqemud.service": {
+      "enabled": "enabled",
+      "active": "inactive"
+     }
+    }
+   },
+   "stdout": "ActiveState=inactive\n",
+   "reads": "inactive"
+  },
+  {
+   "name": "the state of a unit that is starting",
+   "call": "systemctl show -p ActiveState t-activating.service",
+   "host": {
+    "units": {
+     "t-activating.service": {
+      "enabled": "disabled",
+      "active": "activating"
+     }
+    }
+   },
+   "stdout": "ActiveState=activating\n",
+   "reads": "activating"
+  },
+  {
+   "name": "the state of a unit that failed",
+   "call": "systemctl show -p ActiveState t-failed.service",
+   "host": {
+    "units": {
+     "t-failed.service": {
+      "enabled": "enabled",
+      "active": "failed"
+     }
+    }
+   },
+   "stdout": "ActiveState=failed\n",
+   "reads": "failed"
+  },
+  {
+   "name": "the state of a missing unit",
+   "call": "systemctl show -p ActiveState t-missing.service",
+   "host": {
+    "units": {}
+   },
+   "stdout": "ActiveState=inactive\n",
+   "reads": "inactive"
+  },
+  {
+   "name": "a reload",
+   "call": "systemctl try-reload-or-restart t-notify-reload.service",
+   "host": {
+    "units": {
+     "t-notify-reload.service": {
+      "enabled": "enabled",
+      "active": "active"
+     }
+    }
+   },
+   "reads": "reloaded"
+  },
+  {
+   "name": "a reload that fails",
+   "call": "systemctl try-reload-or-restart t-execreload-fails.service",
+   "host": {
+    "units": {
+     "t-execreload-fails.service": {
+      "enabled": "disabled",
+      "active": "active"
+     }
+    },
+    "failing_reloads": 2
+   },
+   "exit": 1,
+   "stderr": [
+    "Job for t-execreload-fails.service failed.",
+    "See \"systemctl status t-execreload-fails.service\" and \"journalctl -xeu t-execreload-fails.service\" for details."
+   ],
+   "reads": {
+    "error": "/usr/bin/systemctl try-reload-or-restart t-execreload-fails.service exited with status 1: Job for t-execreload-fails.service failed; See \"systemctl status t-execreload-fails.service\" and \"journalctl -xeu t-execreload-fails.service\" for details."
+   }
+  },
+  {
+   "name": "a reload of a unit that is starting",
+   "call": "systemctl try-reload-or-restart t-activating.service",
+   "host": {
+    "units": {
+     "t-activating.service": {
+      "enabled": "disabled",
+      "active": "activating"
+     }
+    }
+   },
+   "exit": 1,
+   "stderr": "Job for t-activating.service canceled.\n",
+   "reads": {
+    "error": "/usr/bin/systemctl try-reload-or-restart t-activating.service exited with status 1: Job for t-activating.service canceled."
+   }
+  },
+  {
+   "name": "a reload of a missing unit",
+   "call": "systemctl try-reload-or-restart t-missing.service",
+   "host": {
+    "units": {}
+   },
+   "exit": 5,
+   "stderr": "Failed to reload-or-try-restart t-missing.service: Unit t-missing.service not found.\n",
+   "reads": "not reloaded"
+  },
+  {
+   "name": "a reload of a unit file with a mistake",
+   "call": "systemctl try-reload-or-restart t-badsyntax.service",
+   "host": {
+    "units": {
+     "t-badsyntax.service": {
+      "enabled": "",
+      "active": "inactive"
+     }
+    }
+   },
+   "exit": 1,
+   "stderr": [
+    "Failed to reload-or-try-restart t-badsyntax.service: Unit t-badsyntax.service failed to load properly, please adjust/correct and reload service manager: Bad message",
+    "See system logs and 'systemctl status t-badsyntax.service' for details."
+   ],
+   "reads": {
+    "error": "/usr/bin/systemctl try-reload-or-restart t-badsyntax.service exited with status 1: Failed to reload-or-try-restart t-badsyntax.service: Unit t-badsyntax.service failed to load properly, please adjust/correct and reload service manager: Bad message; See system logs and 'systemctl status t-badsyntax.service' for details."
+   }
+  },
+  {
+   "name": "a reload of a unit that does not run",
+   "call": "systemctl try-reload-or-restart virtqemud.service",
+   "host": {
+    "units": {
+     "virtqemud.service": {
+      "enabled": "enabled",
+      "active": "inactive"
+     }
+    }
+   },
+   "why": "The exit status does not tell this from a reload, so blueVM asks for the state first and does not call it."
+  }
+ ]
+}

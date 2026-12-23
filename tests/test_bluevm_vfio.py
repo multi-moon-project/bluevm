@@ -2338,14 +2338,14 @@ def test_bluevm_vfio_cancel(hosts):
 
 # What the failure of dracut for the second kernel says
 FAILURES = {
-    "before": r"dracut could not build IMAGE: .*dracut\[F\]: No such file or directory",
+    "before": r"dracut could not build IMAGE: .*dracut\[F\]: Creation of IMAGE\.tmp failed",
     "full": r"No space left on device",
     "rename": r"Move of IMAGE failed",
     "sync": r"dracut could not build IMAGE: it ended with status 1 and gave no reason\. It does",
     "module": r"IMAGE does not hold the module vfio-pci\. dracut wrote: .*installing 'vfio_pci'",
-    "timeout": r"dracut could not build IMAGE: .*did not finish",
-    "timeout-copy": r"dracut could not build IMAGE",
-    "killed": r"dracut could not build IMAGE",
+    "timeout": r"dracut could not build IMAGE: .*did not finish in time: Terminated",
+    "timeout-copy": r"dracut could not build IMAGE: .*did not finish in time: Terminated +cp ",
+    "killed": r"(?m)dracut could not build IMAGE: it was ended by the signal SIGKILL\.$",
 }
 
 
@@ -2425,6 +2425,41 @@ def test_bluevm_vfio_dracut_output(hosts, monkeypatch):
     assert output.endswith("aaa; dracut[E]: the reason")
     assert len(output) == 603
     assert getattr(vfio, "_one_line")(["a" * 598, ""]) == "a" * 598 + "; "
+
+
+EXITED = "/usr/bin/dracut --force %s %s exited with status 1: " % (_image(OLD), OLD)
+
+
+@pytest.mark.parametrize(
+    ("status", "said", "wanted"),
+    [
+        (
+            1,
+            "",
+            "it ended with status 1 and gave no reason. It does that when the new image did not "
+            "reach the disk completely.",
+        ),
+        (-signal.SIGHUP, "", "it was ended by the signal SIGHUP."),
+        (
+            -signal.SIGTERM,
+            "Terminated   cp a b\n",
+            "it was ended by the signal SIGTERM. dracut wrote: Terminated   cp a b",
+        ),
+        (1, "a\n b\n", EXITED + "a; b"),
+        (1, "a" * 700 + "\n" + "b" * 300, EXITED + "..." + "a" * 298 + "; " + "b" * 300),
+    ],
+)
+def test_bluevm_vfio_dracut_failure_text(hosts, status, said, wanted):
+    # Only a dracut that ended by itself without a word says that the image
+    # did not reach the disk. The line that means nothing is no reason, and
+    # of the hundred lines about a full disk the end is enough.
+    host = hosts()
+    noise = "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n"
+    host.env.runner.handlers["dracut"] = lambda argv, _input: fakes.command_result(
+        argv, status, "", noise + said
+    )
+    messages = host.json(*SETUP, wanted=RESTORED)["result"]["messages"]
+    assert "The change failed: dracut could not build %s: %s" % (_image(OLD), wanted) in messages
 
 
 def _after_dracut(points, kver, count=4):

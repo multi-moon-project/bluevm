@@ -532,6 +532,10 @@ def test_bluevm_hostrun_command_errors():
     assert str(cancelled) == "SIGHUP"
     assert hostrun.signal_name(signal.SIGINT) == "SIGINT"
     assert hostrun.signal_name(4242) == "4242"
+    # Several lines, like those of a systemctl that cannot reload a unit
+    result = hostrun.CommandResult(["/usr/bin/x"], 1, "", "x failed.\n \n See\ta \nor b.\n", None)
+    assert str(hostrun.CommandError(result)).endswith(" status 1: x failed; See\\x09a; or b.")
+    assert str(hostrun.CommandTimeout(result)).endswith(" in time: x failed; See\\x09a; or b.")
     # Empty stderr
     result = hostrun.CommandResult(["/usr/bin/x"], 1, "", None, None)
     assert str(hostrun.CommandError(result)) == "/usr/bin/x exited with status 1: "

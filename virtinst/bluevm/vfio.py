@@ -1091,10 +1091,18 @@ class InitramfsStep(txn.Step):
     def _dracut_said(kernel):
         return _("dracut wrote: %s") % kernel.output if kernel.output else ""
 
-    @staticmethod
-    def _dracut_failure(kernel, error):
-        names = {"image": kernel.image, "error": error, "status": error.result.returncode}
-        if isinstance(error, hostrun.CommandTimeout) or kernel.output:
+    def _dracut_failure(self, kernel, error):
+        result = error.result
+        names = {"image": kernel.image, "status": result.returncode}
+        timeout = isinstance(error, hostrun.CommandTimeout)
+        if result.returncode < 0 and not timeout:
+            names["signal"] = hostrun.signal_name(-result.returncode)
+            text = _("dracut could not build %(image)s: it was ended by the signal %(signal)s.")
+            return " ".join([text % names, self._dracut_said(kernel)]).strip()
+        if timeout or kernel.output:
+            # dracut can write a hundred lines when a disk is full
+            said = [result.argv, result.returncode, "", kernel.output or "", result.duration]
+            names["error"] = type(error)(hostrun.CommandResult(*said))
             return _("dracut could not build %(image)s: %(error)s") % names
         return (
             _(

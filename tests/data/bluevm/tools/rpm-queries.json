@@ -1,0 +1,82 @@
+{
+ "tool": "rpm-6.1.0-1.fc45.x86_64",
+ "about": "Packages, the owners of files and the lock file",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "the lock file of rpm",
+   "call": "/usr/bin/rpm --eval %{_rpmlock_path}",
+   "stdout": "/usr/lib/sysimage/rpm/.rpm.lock\n",
+   "reads": "/usr/lib/sysimage/rpm/.rpm.lock"
+  },
+  {
+   "name": "an installed package",
+   "call": "/usr/bin/rpm -q libvirt-daemon-driver-qemu",
+   "host": {
+    "packages": {
+     "libvirt-daemon-driver-qemu": "libvirt-daemon-driver-qemu-12.6.0-2.fc45.x86_64"
+    }
+   },
+   "stdout": "libvirt-daemon-driver-qemu-12.6.0-2.fc45.x86_64\n",
+   "reads": true
+  },
+  {
+   "name": "a package that is not installed",
+   "call": "/usr/bin/rpm -q libvirt-daemon-kvm",
+   "host": {
+    "packages": {
+     "libvirt-daemon-kvm": null
+    }
+   },
+   "exit": 1,
+   "stdout": "package libvirt-daemon-kvm is not installed\n",
+   "reads": false
+  },
+  {
+   "name": "the owner of a file",
+   "call": "/usr/bin/rpm -qf --qf %{NAME} /usr/bin/grubby",
+   "host": {
+    "owners": {
+     "/usr/bin/grubby": [
+      "grubby"
+     ]
+    }
+   },
+   "stdout": "grubby",
+   "why": "blueVM's own query ends in \\n. It is not recorded; this one shows the names without it."
+  },
+  {
+   "name": "two owners of a file",
+   "call": "/usr/bin/rpm -qf --qf %{NAME} /usr/share/locktest/shared",
+   "host": {
+    "owners": {
+     "/usr/share/locktest/shared": [
+      "locktest-other",
+      "locktest-quick"
+     ]
+    }
+   },
+   "stdout": "locktest-otherlocktest-quick",
+   "why": "blueVM's own query ends in \\n. It is not recorded; this one shows the names without it."
+  },
+  {
+   "name": "a file without an owner",
+   "call": "/usr/bin/rpm -qf --qf %{NAME} /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "files": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": ""
+    }
+   },
+   "exit": 1,
+   "stdout": "file /etc/libvirt/hooks/qemu.d/bluevm is not owned by any package\n",
+   "why": "blueVM's own query ends in \\n. It is not recorded; this one shows the names without it."
+  },
+  {
+   "name": "no such file",
+   "call": "/usr/bin/rpm -qf --qf %{NAME} /usr/bin/no-such-tool",
+   "exit": 1,
+   "stderr": "error: file /usr/bin/no-such-tool: No such file or directory\n",
+   "why": "blueVM's own query ends in \\n. It is not recorded; this one shows the names without it."
+  }
+ ]
+}

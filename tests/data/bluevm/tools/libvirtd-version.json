@@ -1,0 +1,23 @@
+{
+ "tool": "libvirt-daemon-12.6.0-2.fc45.x86_64",
+ "about": "The version of libvirt with the daemon for all drivers",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "the version",
+   "call": "/usr/bin/libvirtd --version",
+   "host": {
+    "versions": {
+     "virtqemud": "missing",
+     "libvirtd": "12.6.0"
+    }
+   },
+   "stdout": "/usr/bin/libvirtd (libvirt) 12.6.0\n",
+   "reads": [
+    12,
+    6,
+    0
+   ]
+  }
+ ]
+}

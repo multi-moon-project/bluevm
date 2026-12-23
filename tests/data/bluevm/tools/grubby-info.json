@@ -1,0 +1,49 @@
+{
+ "tool": "grubby-8.40-91.fc45.x86_64",
+ "about": "The boot entries after a new installation",
+ "recorded": "22 December 2026 in a disposable Fedora 45 VM; every id is a placeholder",
+ "cases": [
+  {
+   "name": "the boot entries",
+   "call": "grubby --info=ALL",
+   "stdout": [
+    "index=0",
+    "kernel=\"/boot/vmlinuz-7.2.11-300.fc45.x86_64\"",
+    "args=\"ro rootflags=subvol=root rhgb quiet\"",
+    "root=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"",
+    "initrd=\"/boot/initramfs-7.2.11-300.fc45.x86_64.img $tuned_initrd\"",
+    "title=\"Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)\"",
+    "id=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64\"",
+    "index=1",
+    "kernel=\"/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0\"",
+    "args=\"ro rootflags=subvol=root rhgb quiet\"",
+    "root=\"UUID=0a1b2c3d-1111-4222-8333-444455556666\"",
+    "initrd=\"/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img\"",
+    "title=\"Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)\"",
+    "id=\"b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue\""
+   ],
+   "reads": [
+    {
+     "kernel": "/boot/vmlinuz-7.2.11-300.fc45.x86_64",
+     "args": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet",
+     "initrd": "/boot/initramfs-7.2.11-300.fc45.x86_64.img $tuned_initrd",
+     "title": "Fedora Linux (7.2.11-300.fc45.x86_64) 45 (Workstation Edition)",
+     "entry_id": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-7.2.11-300.fc45.x86_64"
+    },
+    {
+     "kernel": "/boot/vmlinuz-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0",
+     "args": "root=UUID=0a1b2c3d-1111-4222-8333-444455556666 ro rootflags=subvol=root rhgb quiet",
+     "initrd": "/boot/initramfs-0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0.img",
+     "title": "Fedora Linux (0-rescue-b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0) 45 (Workstation Edition)",
+     "entry_id": "b1e0b1e0b1e0b1e0b1e0b1e0b1e0b1e0-0-rescue"
+    }
+   ]
+  },
+  {
+   "name": "the entry that starts",
+   "call": "grubby --default-index",
+   "stdout": "0\n",
+   "reads": 0
+  }
+ ]
+}

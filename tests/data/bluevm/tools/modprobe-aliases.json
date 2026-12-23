@@ -1,0 +1,46 @@
+{
+ "tool": "kmod-34.2-6.fc45.x86_64",
+ "about": "The modules of kernel 7.2.11-300.fc45.x86_64 for a PCI function",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "a graphics card",
+   "call": "/usr/sbin/modprobe -R pci:v000010DEd00002482sv00001043sd00000000bc03sc00i00",
+   "stdout": "nouveau\n",
+   "reads": [
+    "nouveau"
+   ]
+  },
+  {
+   "name": "its audio function",
+   "call": "/usr/sbin/modprobe -R pci:v000010DEd0000228Bsv00001043sd00000000bc04sc03i00",
+   "stdout": "snd_hda_intel\n",
+   "reads": [
+    "snd_hda_intel"
+   ]
+  },
+  {
+   "name": "its USB controller",
+   "call": "/usr/sbin/modprobe -R pci:v000010DEd00001AD6sv00001043sd00000000bc0Csc03i30",
+   "stdout": "xhci_pci\n",
+   "reads": [
+    "xhci_pci"
+   ]
+  },
+  {
+   "name": "its USB-C controller",
+   "call": "/usr/sbin/modprobe -R pci:v000010DEd00001AD8sv00001043sd00000000bc0Csc80i00",
+   "stdout": "i2c_nvidia_gpu\n",
+   "reads": [
+    "i2c_nvidia_gpu"
+   ]
+  },
+  {
+   "name": "a device without a driver",
+   "call": "/usr/sbin/modprobe -R pci:v0000FFFFd0000FFFFsv0000FFFFsd0000FFFFbcFFscFFiFF",
+   "exit": 1,
+   "stderr": "modprobe: FATAL: Module pci:v0000FFFFd0000FFFFsv0000FFFFsd0000FFFFbcFFscFFiFF not found in directory /lib/modules/7.2.11-300.fc45.x86_64\n",
+   "reads": []
+  }
+ ]
+}

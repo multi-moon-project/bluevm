@@ -1,0 +1,211 @@
+{
+ "tool": "policycoreutils-3.11-2.fc45.x86_64",
+ "about": "Labels of the files that blueVM writes, with selinux-policy-targeted-45.23-1.fc45.noarch. The normal user's answer comes from a virtual machine that recorded both outputs as one.",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "the label of the policy",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "system_u:object_r:virt_hook_t:s0"
+    }
+   },
+   "reads": true
+  },
+  {
+   "name": "another SELinux user, the right type",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "unconfined_u:object_r:virt_hook_t:s0"
+    }
+   },
+   "reads": true
+  },
+  {
+   "name": "another SELinux user, a wrong type",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "unconfined_u:object_r:etc_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/libvirt/hooks/qemu.d/bluevm from unconfined_u:object_r:etc_t:s0 to unconfined_u:object_r:virt_hook_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "a type that the policy does not know",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "system_u:object_r:no_such_type_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/libvirt/hooks/qemu.d/bluevm from system_u:object_r:no_such_type_t:s0 to system_u:object_r:virt_hook_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "a type that an administrator may set",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "system_u:object_r:container_file_t:s0"
+    }
+   },
+   "stdout": "/etc/libvirt/hooks/qemu.d/bluevm not reset as customized by admin to system_u:object_r:container_file_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/etc/modprobe.d/bluevm-vfio.conf with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /etc/modprobe.d/bluevm-vfio.conf",
+   "host": {
+    "labels": {
+     "/etc/modprobe.d/bluevm-vfio.conf": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/modprobe.d/bluevm-vfio.conf from system_u:object_r:tmp_t:s0 to system_u:object_r:modules_conf_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/etc/dracut.conf.d/90-bluevm-vfio.conf with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /etc/dracut.conf.d/90-bluevm-vfio.conf",
+   "host": {
+    "labels": {
+     "/etc/dracut.conf.d/90-bluevm-vfio.conf": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/dracut.conf.d/90-bluevm-vfio.conf from system_u:object_r:tmp_t:s0 to system_u:object_r:etc_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/etc/default/grub with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /etc/default/grub",
+   "host": {
+    "labels": {
+     "/etc/default/grub": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/default/grub from system_u:object_r:tmp_t:s0 to system_u:object_r:bootloader_etc_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/etc/kernel/cmdline with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /etc/kernel/cmdline",
+   "host": {
+    "labels": {
+     "/etc/kernel/cmdline": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /etc/kernel/cmdline from system_u:object_r:tmp_t:s0 to system_u:object_r:etc_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/boot/initramfs-7.2.11-300.fc45.x86_64.img with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /boot/initramfs-7.2.11-300.fc45.x86_64.img",
+   "host": {
+    "labels": {
+     "/boot/initramfs-7.2.11-300.fc45.x86_64.img": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /boot/initramfs-7.2.11-300.fc45.x86_64.img from system_u:object_r:tmp_t:s0 to system_u:object_r:boot_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "a directory that was made in /run",
+   "call": "/usr/bin/restorecon -n -v /run/bluevm",
+   "host": {
+    "labels": {
+     "/run/bluevm": "system_u:object_r:tmpfs_t:s0"
+    }
+   },
+   "stdout": "Would relabel /run/bluevm from system_u:object_r:tmpfs_t:s0 to system_u:object_r:var_run_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "a directory that was made in /var/lib",
+   "call": "/usr/bin/restorecon -n -v /var/lib/bluevm",
+   "host": {
+    "labels": {
+     "/var/lib/bluevm": "system_u:object_r:root_t:s0"
+    }
+   },
+   "stdout": "Would relabel /var/lib/bluevm from system_u:object_r:root_t:s0 to system_u:object_r:var_lib_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "no such file",
+   "call": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/missing",
+   "host": {
+    "files": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": ""
+    }
+   },
+   "exit": 255,
+   "stderr": "/usr/bin/restorecon: open(/etc/libvirt/hooks/qemu.d/missing) failed: No such file or directory\n",
+   "reads": {
+    "error": "/usr/bin/restorecon -n -v /etc/libvirt/hooks/qemu.d/missing exited with status 255: /usr/bin/restorecon: open(/etc/libvirt/hooks/qemu.d/missing) failed: No such file or directory"
+   }
+  },
+  {
+   "name": "a normal user",
+   "call": "restorecon -n -v /etc/libvirt/hooks",
+   "host": {
+    "user": 1000,
+    "files": {
+     "/etc/libvirt/hooks/qemu": ""
+    }
+   },
+   "exit": 255,
+   "stderr": "restorecon: open(/etc/libvirt/hooks) failed: Permission denied\n",
+   "reads": {
+    "error": "/usr/bin/restorecon -n -v /etc/libvirt/hooks exited with status 255: restorecon: open(/etc/libvirt/hooks) failed: Permission denied"
+   }
+  },
+  {
+   "name": "a wrong type is corrected",
+   "call": "/usr/bin/restorecon /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "leaves": "system_u:object_r:virt_hook_t:s0",
+   "reads": null
+  },
+  {
+   "name": "a type that an administrator may set stays",
+   "call": "/usr/bin/restorecon /etc/libvirt/hooks/qemu.d/bluevm",
+   "host": {
+    "labels": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": "system_u:object_r:container_file_t:s0"
+    }
+   },
+   "leaves": "system_u:object_r:container_file_t:s0",
+   "reads": null
+  },
+  {
+   "name": "no such file to correct",
+   "call": "/usr/bin/restorecon /etc/libvirt/hooks/qemu.d/missing",
+   "host": {
+    "files": {
+     "/etc/libvirt/hooks/qemu.d/bluevm": ""
+    }
+   },
+   "exit": 255,
+   "stderr": "/usr/bin/restorecon: open(/etc/libvirt/hooks/qemu.d/missing) failed: No such file or directory\n",
+   "reads": {
+    "error": "/usr/bin/restorecon /etc/libvirt/hooks/qemu.d/missing exited with status 255: /usr/bin/restorecon: open(/etc/libvirt/hooks/qemu.d/missing) failed: No such file or directory"
+   }
+  },
+  {
+   "name": "no such directory",
+   "call": "/usr/bin/restorecon /etc/no-such-directory/missing",
+   "exit": 255,
+   "stderr": "/usr/bin/restorecon: SELinux: Could not get canonical path for /etc/no-such-directory/missing restorecon: No such file or directory.\n",
+   "reads": {
+    "error": "/usr/bin/restorecon /etc/no-such-directory/missing exited with status 255: /usr/bin/restorecon: SELinux: Could not get canonical path for /etc/no-such-directory/missing restorecon: No such file or directory."
+   }
+  }
+ ]
+}

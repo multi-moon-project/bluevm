@@ -1,0 +1,65 @@
+{
+ "tool": "polkit-127-5.fc45.x86_64",
+ "about": "Why pkexec did not start bluevm-host",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "the user closed the question",
+   "call": "/usr/bin/pkexec --disable-internal-agent /usr/bin/bluevm-host setup-iommu --yes --json --expect-plan 0123456789abcdef",
+   "host": {
+    "pkexec": "cancelled"
+   },
+   "exit": 126,
+   "stderr": "Error executing command as another user: Request dismissed\n",
+   "reads": "Authentication was cancelled."
+  },
+  {
+   "name": "three wrong passwords",
+   "call": "/usr/bin/pkexec --disable-internal-agent /usr/bin/bluevm-host setup-iommu --yes --json --expect-plan 0123456789abcdef",
+   "host": {
+    "pkexec": "wrong-password"
+   },
+   "exit": 127,
+   "stderr": [
+    "Error executing command as another user: Not authorized",
+    "",
+    "This incident has been reported."
+   ],
+   "reads": "Not authorized, or pkexec is missing. Details: Error executing command as another user: Not authorized"
+  },
+  {
+   "name": "nothing can ask for a password",
+   "call": "/usr/bin/pkexec --disable-internal-agent /usr/bin/bluevm-host setup-iommu --yes --json --expect-plan 0123456789abcdef",
+   "host": {
+    "pkexec": "no-agent"
+   },
+   "exit": 127,
+   "stderr": "Error executing command as another user: No authentication agent found.\n",
+   "reads": "Not authorized, or pkexec is missing. Details: Error executing command as another user: No authentication agent found."
+  },
+  {
+   "name": "LANGUAGE is en/x",
+   "call": "/usr/bin/pkexec --disable-internal-agent /usr/bin/bluevm-host check",
+   "host": {
+    "pkexec": "refused-value"
+   },
+   "exit": 127,
+   "stderr": [
+    "The value for environment variable LANGUAGE contains suspicious content",
+    "",
+    "This incident has been reported."
+   ],
+   "reads": "Not authorized, or pkexec is missing. Details: The value for environment variable LANGUAGE contains suspicious content"
+  },
+  {
+   "name": "no such program",
+   "call": "/usr/bin/pkexec --disable-internal-agent /usr/bin/no-such-helper check",
+   "host": {
+    "pkexec": "missing-helper"
+   },
+   "exit": 127,
+   "stderr": "Error accessing /usr/bin/no-such-helper: No such file or directory\n",
+   "reads": "Not authorized, or pkexec is missing. Details: Error accessing /usr/bin/no-such-helper: No such file or directory"
+  }
+ ]
+}

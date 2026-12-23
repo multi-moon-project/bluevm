@@ -1,0 +1,320 @@
+{
+ "tool": "dracut-111-4.fc45.x86_64",
+ "about": "How a build of an image ends. A wrapper in the place of mv and sync made them fail, and one that slowed cp down gave the time to end it.",
+ "recorded": "22 December 2026 in disposable Fedora 45 containers and VMs",
+ "cases": [
+  {
+   "name": "a good build",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "applied",
+    "says": []
+   }
+  },
+  {
+   "name": "a kernel without an image",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "files": {
+     "/boot/initramfs-7.2.11-300.fc45.x86_64.img": null
+    }
+   },
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "applied",
+    "says": []
+   }
+  },
+  {
+   "name": "a line that means nothing",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "noise"
+   },
+   "stderr": "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n",
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "applied",
+    "says": []
+   }
+  },
+  {
+   "name": "the user forces a driver that does not exist",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "files": {
+     "/etc/dracut.conf.d/user.conf": "force_drivers+=\" no-such-module \"\n"
+    }
+   },
+   "stderr": [
+    "dracut-install: Failed to find module 'no_such_module'",
+    "dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D /var/tmp/dracut.daU2aDq/initramfs --kerneldir /usr/lib/modules/7.2.11-300.fc45.x86_64 -m no_such_module"
+   ],
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "applied",
+    "says": [
+     "dracut built /boot/initramfs-7.2.11-300.fc45.x86_64.img but could not install everything: dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D /var/tmp/dracut.daU2aDq/initramfs --kerneldir /usr/lib/modules/7.2.11-300.fc45.x86_64 -m no_such_module"
+    ]
+   }
+  },
+  {
+   "name": "a mistake in a file of the user",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "files": {
+     "/etc/dracut.conf.d/aa-user.conf": "if then\n"
+    }
+   },
+   "stderr": [
+    "/etc/dracut.conf.d/aa-user.conf: line 1: syntax error near unexpected token `then'",
+    "/etc/dracut.conf.d/aa-user.conf: line 1: `if then'"
+   ],
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "applied",
+    "says": []
+   }
+  },
+  {
+   "name": "a file that is not copied",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "item"
+   },
+   "stderr": [
+    "dracut-install: ERROR: installing '/etc/modprobe.d/bluevm-vfio.conf'",
+    "dracut[E]: FAILED: /usr/lib/dracut/dracut-install -D /var/tmp/dracut.dwO9tQp/initramfs -a -f /etc/modprobe.d/bluevm-vfio.conf"
+   ],
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: /boot/initramfs-7.2.11-300.fc45.x86_64.img does not hold /etc/modprobe.d/bluevm-vfio.conf. dracut wrote: dracut-install: ERROR: installing '/etc/modprobe.d/bluevm-vfio.conf'; dracut[E]: FAILED: /usr/lib/dracut/dracut-install -D /var/tmp/dracut.dwO9tQp/initramfs -a -f /etc/modprobe.d/bluevm-vfio.conf"
+    ]
+   }
+  },
+  {
+   "name": "a module that is not copied",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "module"
+   },
+   "stderr": [
+    "dracut-install: dracut_install '/usr/lib/modules/7.2.11-300.fc45.x86_64/kernel/drivers/vfio/pci/vfio-pci.ko.xz' '/lib/modules/7.2.11-300.fc45.x86_64/kernel/drivers/vfio/pci/vfio-pci.ko.xz' ERROR",
+    "dracut-install: dracut_install 'vfio_pci' ERROR",
+    "dracut-install: ERROR: installing 'vfio_pci'",
+    "dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D /var/tmp/dracut.dbPFg3X/initramfs --kerneldir /usr/lib/modules/7.2.11-300.fc45.x86_64 -m vfio_pci"
+   ],
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: /boot/initramfs-7.2.11-300.fc45.x86_64.img does not hold the module vfio-pci. dracut wrote: dracut-install: dracut_install '/usr/lib/modules/7.2.11-300.fc45.x86_64/kernel/drivers/vfio/pci/vfio-pci.ko.xz' '/lib/modules/7.2.11-300.fc45.x86_64/kernel/drivers/vfio/pci/vfio-pci.ko.xz' ERROR; dracut-install: dracut_install 'vfio_pci' ERROR; dracut-install: ERROR: installing 'vfio_pci'; dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D /var/tmp/dracut.dbPFg3X/initramfs --kerneldir /usr/lib/modules/7.2.11-300.fc45.x86_64 -m vfio_pci"
+    ]
+   }
+  },
+  {
+   "name": "/var/tmp is full when the image is written",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "before"
+   },
+   "exit": 1,
+   "stderr": [
+    "zstd: error 70 : Write error : cannot write block : No space left on device ",
+    "dracut[F]: Creation of /boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp failed"
+   ],
+   "leaves": [
+    "old image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 exited with status 1: zstd: error 70 : Write error : cannot write block : No space left on device; dracut[F]: Creation of /boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp failed"
+    ]
+   }
+  },
+  {
+   "name": "/var/tmp is full while files are collected",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "before"
+   },
+   "exit": 1,
+   "stderr": [
+    "cp: error writing '/var/tmp/dracut.dzXW9J2/initramfs/lib64/libsqlite3.so.3.53.4': No space left on device",
+    "dracut-install: ERROR: 'cp --reflink=auto -fLp /lib64/libsqlite3.so.3.53.4 /var/tmp/dracut.dzXW9J2/initramfs/lib64/libsqlite3.so.3.53.4' failed with 1",
+    "dracut-install: ERROR: failed to install '/lib64/libsqlite3.so.0' for '/var/tmp/dracut.dzXW9J2/initramfs/usr/lib64/ossl-modules/fips.so'",
+    82,
+    "cp: error writing '/var/tmp/dracut.dzXW9J2/initramfs/lib64/libkcapi.so.1.5.1': No space left on device",
+    "dracut-install: ERROR: 'cp --reflink=auto -fLp /lib64/libkcapi.so.1.5.1 /var/tmp/dracut.dzXW9J2/initramfs/lib64/libkcapi.so.1.5.1' failed with 1",
+    "dracut-install: ERROR: failed to install '/lib64/libkcapi.so.1' for '/var/tmp/dracut.dzXW9J2/initramfs/usr/bin/kcapi-hasher'",
+    "cp: error writing '/var/tmp/dracut.dzXW9J2/initramfs/lib64/libproc2.so.1.0.1': No space left on device",
+    "dracut-install: ERROR: 'cp --reflink=auto -fLp /lib64/libproc2.so.1.0.1 /var/tmp/dracut.dzXW9J2/initramfs/lib64/libproc2.so.1.0.1' failed with 1",
+    "dracut-install: ERROR: failed to install '/lib64/libproc2.so.1' for '/var/tmp/dracut.dzXW9J2/initramfs/usr/bin/ps'",
+    "dracut[F]: Resolving dependencies for executables and libraries failed"
+   ],
+   "leaves": [
+    "old image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 exited with status 1: ...b64/libkcapi.so.1.5.1' failed with 1; dracut-install: ERROR: failed to install '/lib64/libkcapi.so.1' for '/var/tmp/dracut.dzXW9J2/initramfs/usr/bin/kcapi-hasher'; cp: error writing '/var/tmp/dracut.dzXW9J2/initramfs/lib64/libproc2.so.1.0.1': No space left on device; dracut-install: ERROR: 'cp --reflink=auto -fLp /lib64/libproc2.so.1.0.1 /var/tmp/dracut.dzXW9J2/initramfs/lib64/libproc2.so.1.0.1' failed with 1; dracut-install: ERROR: failed to install '/lib64/libproc2.so.1' for '/var/tmp/dracut.dzXW9J2/initramfs/usr/bin/ps'; dracut[F]: Resolving dependencies for executables and libraries failed"
+    ]
+   }
+  },
+  {
+   "name": "/boot is full",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "full"
+   },
+   "exit": 1,
+   "stderr": [
+    "cp: error writing '/boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp': No space left on device",
+    "dracut[F]: Creation of /boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp failed"
+   ],
+   "leaves": [
+    "old image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 exited with status 1: cp: error writing '/boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp': No space left on device; dracut[F]: Creation of /boot/initramfs-7.2.11-300.fc45.x86_64.img.tmp failed"
+    ]
+   }
+  },
+  {
+   "name": "the new image does not get its name",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "rename"
+   },
+   "exit": 1,
+   "stderr": [
+    "dracut[E]: No '/dev/log' or 'logger' included for syslog logging",
+    "mv: cannot move: Input/output error",
+    "dracut[F]: Move of /boot/initramfs-7.2.11-300.fc45.x86_64.img failed"
+   ],
+   "leaves": [
+    "whole .tmp"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 exited with status 1: mv: cannot move: Input/output error; dracut[F]: Move of /boot/initramfs-7.2.11-300.fc45.x86_64.img failed"
+    ]
+   }
+  },
+  {
+   "name": "the new image did not reach the disk",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "sync"
+   },
+   "exit": 1,
+   "stderr": "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n",
+   "leaves": [
+    "new image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: it ended with status 1 and gave no reason. It does that when the new image did not reach the disk completely."
+    ]
+   }
+  },
+  {
+   "name": "out of time while files are collected",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "timeout"
+   },
+   "exit": -15,
+   "stderr": [
+    "dracut[E]: No '/dev/log' or 'logger' included for syslog logging",
+    "Terminated                 $DRACUT_INSTALL ${dracutsysrootdir:+-r \"$dracutsysrootdir\"} ${initdir:+-D \"$initdir\"} ${loginstall:+-L \"$loginstall\"} ${_resolve_deps:+-l} ${DRACUT_FIPS_MODE:+-f} \"$@\""
+   ],
+   "leaves": [
+    "old image"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 did not finish in time: Terminated                 $DRACUT_INSTALL ${dracutsysrootdir:+-r \"$dracutsysrootdir\"} ${initdir:+-D \"$initdir\"} ${loginstall:+-L \"$loginstall\"} ${_resolve_deps:+-l} ${DRACUT_FIPS_MODE:+-f} \"$@\""
+    ]
+   }
+  },
+  {
+   "name": "out of time while the image is copied",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "timeout-copy"
+   },
+   "exit": -15,
+   "stderr": [
+    "dracut[E]: No '/dev/log' or 'logger' included for syslog logging",
+    "Terminated                 cp --reflink=auto \"${DRACUT_TMPDIR}/initramfs.img\" \"$outfile\""
+   ],
+   "leaves": [
+    "old image",
+    "cut-off .tmp"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: /usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64 did not finish in time: Terminated                 cp --reflink=auto \"${DRACUT_TMPDIR}/initramfs.img\" \"$outfile\""
+    ]
+   }
+  },
+  {
+   "name": "killed while the image is copied",
+   "call": "/usr/bin/dracut --force /boot/initramfs-7.2.11-300.fc45.x86_64.img 7.2.11-300.fc45.x86_64",
+   "host": {
+    "dracut": "killed"
+   },
+   "exit": -9,
+   "stderr": "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n",
+   "leaves": [
+    "old image",
+    "cut-off .tmp",
+    "work directory"
+   ],
+   "reads": {
+    "state": "failed-restored",
+    "says": [
+     "The change failed: dracut could not build /boot/initramfs-7.2.11-300.fc45.x86_64.img: it was ended by the signal SIGKILL."
+    ]
+   }
+  },
+  {
+   "name": "a kernel that is not installed",
+   "call": "/usr/bin/dracut --force /boot/initramfs-9.9.9-1.fc45.x86_64.img 9.9.9-1.fc45.x86_64",
+   "exit": 1,
+   "stderr": [
+    "realpath: /lib/modules/9.9.9-1.fc45.x86_64: No such file or directory",
+    "dracut[F]: Cannot find module directory ",
+    "dracut[F]: and --no-kernel was not specified"
+   ],
+   "leaves": [],
+   "why": "blueVM builds images for installed kernels only."
+  }
+ ]
+}
