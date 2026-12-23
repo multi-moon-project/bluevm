@@ -1422,7 +1422,10 @@ class vmmBlueVMWizard(vmmGObjectUI):
 
     def _create_clicked_cb(self, src_ignore):
         preview = self._preview
-        response, _checked = self._confirm_dialog.confirm(wizard.create_confirmation(preview))
+        conf = wizard.create_confirmation(preview)
+        if self._fixable_access():
+            conf.details.append(_("Click Cancel, then Fix Permissions."))
+        response, _checked = self._confirm_dialog.confirm(conf)
         if not response or self._preview is not preview:
             return
 

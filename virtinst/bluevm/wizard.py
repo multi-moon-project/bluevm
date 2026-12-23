@@ -82,6 +82,7 @@ from .profile import (
     looking_glass_shmem_mib,
     parse_guest,
 )
+from .provisioning import AccessProblem, find_access_problems
 from .topology import HostTopology
 
 PAGE_HOST = "host"
@@ -1361,15 +1362,6 @@ def check_page(conn, page, choices, facts, results=None):
 
 
 @dataclasses.dataclass
-class AccessProblem:
-    """The folders of ``path``, outermost first, that QEMU's user may not search"""
-
-    path: str
-    user: str
-    dirs: typing.List[str]
-
-
-@dataclasses.dataclass
 class AccessFixResult:
     """
     The folders that fix_access() opened for ``user``, the error text of
@@ -1386,27 +1378,6 @@ class AccessFixResult:
     def access_fixes(self):
         """``fixed`` as provisioning.AccessFix, for create_vm()"""
         return [provisioning.AccessFix(folder, self.user) for folder in self.fixed]
-
-
-def find_access_problems(conn, paths, *, checker=None):
-    """
-    The paths that QEMU's user cannot reach, because it may not search a
-    folder above them. ``checker(conn, path)`` defaults to
-    DeviceDisk.check_path_search, which reads the real file system with
-    os.stat() and getfacl. A remote connection is never checked.
-    """
-    if conn.is_remote():
-        return []
-    if checker is None:
-        checker = DeviceDisk.check_path_search
-    problems = []
-    for path in paths:
-        if not path:
-            continue
-        found = checker(conn, path)
-        if found.fixlist:
-            problems.append(AccessProblem(path, found.user, list(found.fixlist)))
-    return problems
 
 
 def fix_access(problems, *, ignored_dirs=(), fixer=None):

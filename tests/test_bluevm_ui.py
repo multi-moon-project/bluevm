@@ -166,7 +166,6 @@ _FakeConn = gtkstub.FakeConn
 _FakeConnManager = gtkstub.FakeConnManager
 _FakeEngine = gtkstub.FakeEngine
 _FakeErr = gtkstub.FakeErr
-_FakeManager = gtkstub.FakeManager
 
 OK = hostcheck.STATUS_OK
 WARNING = hostcheck.STATUS_WARNING
@@ -188,6 +187,17 @@ _FakePage = _on_fake_base(uihostcheck.vmmBlueVMHostCheck)
 _FakeHostSetup = _on_fake_base(uihostsetup.vmmBlueVMHostSetup)
 _FakeSetup = _on_fake_base(uisetup.vmmBlueVMSetup)
 _FakeWindow = _on_fake_base(uiwindow.vmmBlueVM)
+
+
+class _FakeManager(gtkstub.FakeManager):
+    """The stand-in with a list of VMs, of which ``vm``, a FakeDomain, is selected"""
+
+    def __init__(self, conn, vm=None):
+        gtkstub.FakeManager.__init__(self, conn)
+        self._vm = vm
+
+    def current_vm(self):
+        return self._vm
 
 
 def _fake_ui(monkeypatch):
@@ -6440,20 +6450,25 @@ def test_bluevm_ui_menu_host_check(monkeypatch, callback, title):
         "Add a connection with File > Add Connection, then try again.",
     )
     # Connections, but none selected
-    _rec(env.connmanager).conns = {"test:///x": None}
+    _rec(env.connmanager).conns = {"test:///x": _FakeConn("active"), "test:///y": None}
     assert message(None) == (
         "No connection is selected.",
         "Select a connection in the main window, then try again.",
     )
-    # The selected connection is not active, or not yet
-    assert message(_FakeConn("disconnected")) == (
-        "The connection is not active.",
-        "Double-click it in the main window to connect it, then try again.",
-    )
-    assert message(_FakeConn("connecting")) == (
-        "The connection is not active.",
-        "Wait until the main window shows it as connected, then try again.",
-    )
+    # The selected connection is not active, or not yet, and so is the only
+    # one, which nobody needs to select (gui-1)
+    for state, hint in (
+        (
+            "disconnected",
+            "Double-click it in the main window to connect it, and enter the password within 30 "
+            "seconds when a window asks for it. Then try again.",
+        ),
+        ("connecting", "Wait until the main window shows it as connected, then try again."),
+    ):
+        conn = _FakeConn(state)
+        assert message(conn) == ("The connection is not active.", hint)
+        _rec(env.connmanager).conns = {"test:///x": conn}
+        assert message(None) == ("The connection is not active.", hint)
 
 
 @pytest.mark.parametrize(
@@ -6481,19 +6496,61 @@ def test_bluevm_ui_menu_window(monkeypatch, callback, page):
     assert pages.get_current_page() == page
 
 
-def test_bluevm_ui_menu_new_vm(monkeypatch):
-    """New Windows VM... opens the wizard of the selected connection"""
-    _fake_ui(monkeypatch)
+@pytest.mark.parametrize("selected", [True, False])
+def test_bluevm_ui_menu_new_vm(monkeypatch, selected):
+    """New Windows VM... opens the wizard of the selected connection, or of the only one"""
+    env = _fake_ui(monkeypatch)
     opened = []
     monkeypatch.setattr(
         uiwizard.vmmBlueVMWizard, "show_instance", lambda *args: opened.append(args)
     )
     conn = _FakeConn("active")
-    manager = _FakeManager(conn)
+    _rec(env.connmanager).conns = {conn.get_uri(): conn}
+    manager = _FakeManager(conn if selected else None)
     uimenu._new_vm_cb(None, manager)
     assert opened == [(manager, conn)]
     assert not _rec(manager.err).calls
     assert not _FakeWindow._instances
+
+
+@pytest.mark.parametrize(
+    ("callback", "page"), [(uimenu._host_check_cb, 0), (uimenu._continue_setup_cb, 1)]
+)
+def test_bluevm_ui_menu_only_conn(monkeypatch, callback, page):
+    """
+    gui-1: right after the start of virt-manager nothing is selected. With one
+    connection the first click in the menu opens its window all the same.
+    """
+    env = _fake_ui(monkeypatch)
+    conn = _FakeConn("active")
+    _rec(env.connmanager).conns = {conn.get_uri(): conn}
+    manager = _FakeManager(None)
+    callback(None, manager)
+    assert not _rec(manager.err).calls
+    (win,) = _FakeWindow._instances.values()
+    assert win.conn is conn
+    assert win.widget("bluevm-pages").get_current_page() == page
+
+
+def test_bluevm_ui_menu_selected_vm(monkeypatch):
+    """
+    gui-21: Continue Setup... asks the Setup tab for the VM that is selected
+    in the main window, and the Host Check does not
+    """
+    _fake_ui(monkeypatch)
+    conn = _FakeConn("active")
+    vm = gtkstub.FakeDomain(conn, "win11", "uuid-of-vm")
+    uimenu._continue_setup_cb(None, _FakeManager(conn, vm))
+    (win,) = _FakeWindow._instances.values()
+    assert win._setup._wanted == "uuid-of-vm"
+    other = gtkstub.FakeDomain(conn, "win10", "uuid-of-other")
+    uimenu._host_check_cb(None, _FakeManager(conn, other))
+    assert win._setup._wanted == "uuid-of-vm"
+    uimenu._continue_setup_cb(None, _FakeManager(conn, other))
+    assert win._setup._wanted == "uuid-of-other"
+    # Only the connection is selected: the tab keeps its VM
+    uimenu._continue_setup_cb(None, _FakeManager(conn))
+    assert win._setup._wanted == "uuid-of-other"
 
 
 #####################

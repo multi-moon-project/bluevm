@@ -275,13 +275,12 @@ from GTK, each function runs in a worker thread.
   `relevant_results`, `new_record`, `plan_finalization`,
   `describe_finalization`, `discard_vm`, `require_bluevm_domain`,
   `write_record`, `boot_vga_state`, `meminfo_value_kib`, `hostdev_address`,
-  `GateItem`.
+  `GateItem`, and `AccessProblem` and `find_access_problems` (section 3.6).
 - **`diskusers`** (W1b): `DiskUsers`, `disk_users`, `storage_path`,
   `volume_at`, `same_file`, `is_within`, `is_host_device`. Only that module
   calls `DeviceDisk.path_in_use_by` and `DeviceDisk.get_volmap`.
 - **Upstream**:
-  - `DeviceDisk.TYPE_FILE`, `DeviceDisk.build_vol_install` and
-    `DeviceDisk.check_path_search`;
+  - `DeviceDisk.TYPE_FILE` and `DeviceDisk.build_vol_install`;
   - `diskbackend.set_dirs_searchable`;
   - `StoragePool` (to parse the pool XML);
   - `generatename.generate_name` and `generatename.check_libvirt_collision`;
@@ -772,14 +771,18 @@ def fix_access(problems, *, ignored_dirs=(), fixer=None) -> AccessFixResult
 
 `checker` and `fixer` are keyword-only (T-09).
 
+- **One check for both windows (gui-10).** `AccessProblem` and
+  `find_access_problems` are in `provisioning.py`, because the start check asks
+  the same for every file of the VM (section 4.7, `start-access`). The wizard
+  and the Setup tab share `fix_access`, its question and its record.
 - **The checker.** `checker` defaults to `DeviceDisk.check_path_search`.
   - It reads the real filesystem with `os.stat` and `getfacl`.
   - It returns nothing on remote connections, on unprivileged QEMU, and for
     URLs and network volumes ([S] disk.py:244-286).
   - On remote connections `find_access_problems` returns `[]` without
     calling it.
-  - It runs for both ISOs and for the disk path: an existing image, or the
-    planned volume path (pool target path plus volume name).
+  - In the wizard it runs for both ISOs and for the disk path: an existing
+    image, or the planned volume path (pool target path plus volume name).
   - Tests always inject `checker`. An autouse fixture makes the real one fail
     the test (section 6.1). On the fake `qemu:///system` the baselabel is
     root/0 and the uid-0 skip is off in the test suite ([V] probe1), so the
@@ -799,14 +802,17 @@ def fix_access(problems, *, ignored_dirs=(), fixer=None) -> AccessFixResult
 - **Recording (SAF-14).**
   - The wizard keeps every `AccessFixResult.fixed` folder of the session.
   - `create_vm` writes them into the new record as
-    `<access-fix dir="..." user="..."/>`.
+    `<access-fix dir="..." user="..."/>`. The Setup tab adds the folders that
+    it opens to the record of the VM (`with_access_fixes`).
   - The Setup tab lists them with the undo commands for both methods,
     because upstream's fixer does not report which one it used per folder:
     `setfacl -x user:<user> <folder>`, and `chmod o-x <folder>` if
     `ls -ld` shows that others can now search it.
 - **Ignored folders.** A folder in upstream's `perms-fix-ignore` list keeps
   its access warning on the summary page. Only the fix offer is suppressed,
-  so the user still learns why the first start will fail.
+  so the user still learns why the first start will fail. The Setup tab does
+  not read the list: there the button waits for a click, and nothing asks by
+  itself.
 - **Remote connections** never get an access check or a fix offer.
 
 ### 3.7 Connection gate (wizard-owned; W-D12)
@@ -931,7 +937,7 @@ translated and uses named placeholders.
 
 **Example "Before the first start"** on the reference host before Phase 4:
 - **ERROR**: "The host driver nouveau uses the GPU function 0000:01:00.0", with
-  the hand-off text of section 3.9.
+  the name of the card as its title and the hand-off text of section 3.9.
 - **WARNING**: "The host has 0 bytes free in huge pages; the VM needs 24 GiB",
   with the text of section 4.7.
 
@@ -944,7 +950,7 @@ the desktop."
 ### 3.9 GPU hand-off text (the section v1 referred to but did not contain)
 
 ```python
-def gpu_handoff_text(results, address, driver) -> str
+def gpu_handoff_text(results, address, driver, created=False) -> str
 ```
 
 - **When Host Check can help.** The text applies when Host Check has a result
@@ -958,8 +964,12 @@ def gpu_handoff_text(results, address, driver) -> str
   that the host desktop never uses it. To set this up, run 'sudo bluevm-host
   setup-vfio' in a terminal on the host, then restart the host. The blueVM
   guide explains the step in 'Prepare the GPU for the VM'. The VM can be
-  created without it, but it cannot start." The last sentence is true before
-  and after Create: the wizard and the Setup tab show the same text.
+  created without it, but it cannot start."
+- **In the start check** (`created`) the VM exists, and the entry says itself
+  what is wrong with each function: "Run 'sudo bluevm-host setup-vfio' in a
+  terminal, then restart the computer. The blueVM guide explains the step in
+  'Prepare the GPU for the VM'." The dialog of Start has room for this text,
+  and not for the long one (gui-9).
 - **No button.** Both windows only name the command and the guide. Nothing in
   them runs `setup-vfio`: Phase 4 keeps `GUI_ACTIONS["setup-vfio"]` False until
   the command was verified on the hardware (H-9).
@@ -1204,6 +1214,7 @@ class ProvisioningRecord:
     step(step_id) -> StepEntry | None
     with_step(step_id, value, now, build=None) -> ProvisioningRecord     # copy
     without_step(step_id) -> ProvisioningRecord
+    with_access_fixes(fixes) -> ProvisioningRecord                       # each folder once
     with_error(action, text, now) -> ProvisioningRecord
     without_error() -> ProvisioningRecord
 
@@ -1301,7 +1312,8 @@ record, and discard removes the domain (T-21).
     map-upstream).
 - **`write_record`**:
   1. `require_bluevm_domain(conn, dom, record.uuid)`.
-  2. Set `record.updated = now`.
+  2. Set `record.updated = now`. While the VM runs, drop a `last_error` of the
+     action `start`: another start worked since then (gui-19).
   3. `dom.setMetadata(VIR_DOMAIN_METADATA_ELEMENT, record_to_xml(record),
      PROVISIONING_PREFIX, PROVISIONING_XMLNS, flags)`.
 
@@ -1350,8 +1362,8 @@ Security reports are expected to stay valid after finalisation:
 | install | `boot-from-dvd` | confirm | both | Windows Setup started from the DVD (press a key at "Press any key to boot from CD or DVD"; if you missed it, use Force Off, then Start again. If the console stays black, look at the monitor on the NVIDIA card: the firmware may show its screens there, SAF-20) |
 | install | `storage-driver` | confirm | both | The disk appeared after loading the storage driver (Where do you want to install Windows? > Load driver > the virtio-win DVD, viostor folder for Windows 11, amd64) |
 | install | `windows-installed` | confirm | both | Windows finished installing and shows the desktop (when Windows asks for a network: Install driver > the virtio-win DVD, NetKVM folder) |
-| drivers | `guest-tools` | confirm | both | Installed the virtio-win guest tools from the virtio-win DVD |
-| drivers | `nvidia-driver` | confirm | both | Installed the official NVIDIA driver. Device Manager shows the GPU without an error |
+| drivers | `guest-tools` | confirm | both | Installed the virtio-win guest tools from the virtio-win DVD (In Windows, open the DVD drive virtio-win in Explorer and run virtio-win-guest-tools.exe.) |
+| drivers | `nvidia-driver` | confirm | both | Installed the official NVIDIA driver (In Windows, download the driver for your card from nvidia.com and install it. Device Manager then shows the GPU without an error.) |
 | drivers | `windows-update` | confirm | both | Installed the Windows updates and restarted Windows |
 | display | `lg-host` | confirm | LG | Installed the Looking Glass host application in Windows (same version as the client on this computer. A monitor or a dummy plug must be connected to the NVIDIA card) |
 | display | `lg-client` | confirm | LG | The Looking Glass client on this computer shows Windows (the client connects to the VM's SPICE address and port, which the Setup tab shows while the VM runs; the shared memory file /dev/shm/looking-glass must be writable for your user, a host preparation step that the guide describes, SAF-18) |
@@ -1397,11 +1409,13 @@ class SetupView:
     open_items: list[str]                        # reports not "on", tests not "pass"
     result_text: str                             # SAF-19
     finalization: FinalizationPlan
-    last_error: LastError | None
+    last_error: LastError | None                 # not that of a start while the VM runs (gui-19)
     banner: str | None                           # SAF-03
     display_hint: str | None                     # SAF-18: SPICE endpoint for the LG client
     access_fix_text: list[str]                   # SAF-14: undo commands
+    console_after_start: bool                    # the console window has a picture
 
+def has_emulated_display(guest) -> bool
 def domain_state(dom) -> tuple[str, bool]       # from dom.state()[0] and dom.isActive()
 def has_emulated_display(guest) -> bool         # L2a of FASE5: a video device with another model than "none"
 def evaluate(guest, record, state, active, *, record_state="ok",
@@ -1443,7 +1457,7 @@ fails (W-D20). The table describes what `evaluate` shows.
 | Action | Visible and enabled when | Confirmation |
 |---|---|---|
 | start | Not read-only, and the VM is inactive (`shutoff` or `crashed`). The label is "Start Windows Installation..." until `start-install` is done, then "Start VM...". | The gate, then the Start confirmation (section 5.6) |
-| open-console | The VM is active | none |
+| open-console | The VM is active | none while `console_after_start` holds, else the question of section 5.6 |
 | force-off | **Any active state** (running, paused, suspended, stopping, other active) (SAF-16) | "Force off ends the VM at once, like pulling the power cable..." |
 | finalize | The current stage is `finalize` and the VM is inactive. While active: "Shut down Windows first (Start > Power > Shut down)." | Finalise confirmation |
 | restore-display | Not read-only, the VM is inactive, and it has exactly one video device whose model is `none` (SAF-17). The model given back is `record.setup_video`, or `vga` when that is absent, and the confirmation names it. | Restore confirmation |
@@ -1455,10 +1469,11 @@ fails (W-D20). The table describes what `evaluate` shows.
 - **When every stage is complete and every report is `on` and every test is
   `pass`:** "Setup finished. Everything you checked was reported working."
 - **When every stage is complete but some are not:** `ngettext("All steps are
-  answered, but %(count)d item is not working yet:", "All steps are answered,
-  but %(count)d items are not working yet:", count)`, followed by the list.
-  The list holds every report that is not `on` and every test that is `fail`
-  or `skip`; a skipped test reads "not tested".
+  answered, but %(count)d item is not confirmed as working:", "All steps are
+  answered, but %(count)d items are not confirmed as working:", count)`,
+  followed by the list. The list holds every report that is not `on` and every
+  test that is `fail` or `skip`; a skipped test reads "not tested". Nobody has
+  said of an unknown report or a skipped test that it does not work (gui-14).
 - **Otherwise:** "Current stage: %(stage)s."
 
 Every result text adds: "blueVM did not check anything inside Windows; these
@@ -1475,9 +1490,27 @@ are your answers."
 **Display hint (SAF-18).** In Looking Glass mode, while the VM runs and
 `live_guest` is given, the hint reads "Looking Glass client: SPICE at
 %(address)s, port %(port)s". The values come from the live `<graphics
-type='spice'>` element. After finalisation, while the VM runs, the hint adds:
-"The console window stays black now; Windows shows in the Looking Glass
-client."
+type='spice'>` element. When the VM runs without an emulated display, as after
+the finalisation, the hint adds: 'The console window has no picture now and only
+says "%(text)s". Windows shows in the Looking Glass client.' The quoted text is
+what upstream's console shows then, in the language of the user: "Connecting to
+graphical console for guest" (gui-13).
+
+**Console (gui-13).** `console_after_start` is `has_emulated_display()` of the
+XML that the VM runs with, or of the stored one while it is off: one of its video
+devices has another model than `none`. In Looking Glass mode that ends with the
+finalisation. A direct build keeps its display (W-D17). Without a display the
+console does not open after a start, and Open Console asks first (section 5.5).
+The name is the one that Phase 5 uses (its section 5.3), and slices L2a and L5 go
+on from here.
+
+**Error of a start (gui-19).** A VM that runs was started since the last start
+that failed, for example in the main window. `last_error` is None then for the
+action `start`, and the next write drops it from the record (section 4.4).
+Reading the page writes nothing, because a write beside an answer of the user
+could lose that answer (section 4.4). So the error is back after a stop when
+nothing was stored while the VM ran. Its text is therefore about this page only:
+"The last try on this page failed: %(action)s, %(time)s.", which stays true.
 
 **Folder permissions (SAF-14).** `access_fix_text` has one line per
 `AccessFix`, with both undo commands (section 3.6).
@@ -1489,11 +1522,13 @@ class GateItem:  check_id, status, title, detail, advice, action    # action = g
 class StartGate:
     items: list[GateItem]
     needs_ack: bool                 # remote: the user confirms what blueVM cannot see
+    access_problems: list[AccessProblem]   # behind the start-access items, for fix_access()
     blocking -> list[GateItem]      # STATUS_ERROR
     warnings -> list[GateItem]      # STATUS_WARNING
     unknown -> list[GateItem]       # STATUS_INFO
     can_start -> bool               # not blocking
-    signature() -> tuple            # sorted (check_id, status) of every non-OK item, plus needs_ack
+    signature() -> tuple            # sorted (check_id, status) of every non-OK item but start-memory,
+                                    # plus needs_ack
 
 class HugepageStatus: page_kib: int; available_pages: int; source: str     # "sysfs" | "freepages"
 
@@ -1503,7 +1538,7 @@ def relevant_results(results, vm_addresses) -> list[CheckResult]
 def hugepage_status(conn, hostfs=None) -> HugepageStatus | None
 def readiness_items(conn, guest, results, hostfs=None) -> list[GateItem]
 def start_paths_unguarded(guest, results) -> bool
-def evaluate_start_gate(conn, dom, guest, record, results, hostfs=None) -> StartGate
+def evaluate_start_gate(conn, dom, guest, record, results, hostfs=None, checker=None) -> StartGate
 ```
 
 **Order rule (T-10).** Each function that may read host files first asks
@@ -1538,14 +1573,20 @@ function `a`, on a local connection with `hfs`:
 - The **GPU slots** are the slots (`slot_key`) of the hostdev functions that
   are display-class. Deriving them from the VM's own functions needs no record
   field and also works for adopted records.
+- **Title (gui-9).** An item is titled "PCI device %(address)s". One with the
+  hand-off text is about the whole card: its title is the name on the box and
+  the slot, "NVIDIA GeForce RTX 3070 Ti (0000:01:00)". libvirt calls the same
+  card "GA104 [GeForce RTX 3070 Ti]"; without a name the title has the vendor
+  and device ids. The Setup tab shows the functions of a card as one entry
+  (section 5.8).
 
 | Situation | Status and id | Text |
 |---|---|---|
 | `drv is None` (no sysfs entry) | ERROR `start-hostdev:<a>` | "The PCI device %(address)s does not exist on this host." |
 | `drv == "vfio-pci"` | OK `start-hostdev:<a>` | |
 | `drv` is `""` or `pci-stub`, managed | OK | libvirt binds it to vfio-pci; no host driver is unbound |
-| `drv` is `""` or `pci-stub`, `managed='no'` | ERROR `start-hostdev:<a>` | "libvirt does not bind %(address)s to vfio-pci for this VM. Bind it to vfio-pci first." plus the hand-off text. [S] libvirt refuses an unmanaged device that is not on vfio-pci or another known stub (virhostdev.c). |
-| Host driver, `managed='no'` | ERROR `start-gpu-driver:<a>` (display) or `start-hostdev:<a>` | "The host driver %(driver)s uses %(address)s, and libvirt does not take it for this VM. Bind it to vfio-pci at boot first." plus the hand-off text |
+| `drv` is `""` or `pci-stub`, `managed='no'` | ERROR `start-hostdev:<a>` | In a GPU slot "libvirt does not bind %(address)s to vfio-pci for this VM." plus the hand-off text; elsewhere the text goes on "Bind it to vfio-pci first." [S] libvirt refuses an unmanaged device that is not on vfio-pci or another known stub (virhostdev.c). |
+| Host driver, `managed='no'` | ERROR `start-gpu-driver:<a>` (display) or `start-hostdev:<a>` | "The host driver %(driver)s uses %(address)s, and libvirt does not take it for this VM." plus the hand-off text |
 | Host driver, managed, display | ERROR `start-gpu-driver:<a>` | "The host driver %(driver)s uses the GPU function %(address)s. libvirt would unbind it when the VM starts, and doing that while the desktop runs can freeze the host." plus the hand-off text (Phase 4 D-01, facts F3.3) |
 | Host driver, managed, audio, in a GPU slot | WARNING `start-hostdev:<a>` | "libvirt takes %(address)s (%(driver)s) from the host when the VM starts and gives it back when the VM stops. It is the HDMI audio of the GPU; the host does not need it." |
 | Host driver, any other case (for example amdgpu on the iGPU, nvme, xhci_hcd, a NIC, or audio outside a GPU slot) | ERROR `start-hostdev:<a>` | "The host driver %(driver)s uses %(address)s (%(class)s). It may hold this computer's display, disk, keyboard or network, so blueVM does not give it to the VM. Remove it in the VM details." |
@@ -1570,11 +1611,47 @@ function `a`, on a local connection with `hfs`:
     installed hook), gives INFO: "The host has %(free)s free in huge pages;
     the VM needs %(need)s. The blueVM hook reserves them when the VM starts."
     (SAF-09);
-  - less, otherwise, gives WARNING: "The host has %(free)s free in huge pages;
-    the VM needs %(need)s. The start fails unless the pages are reserved
-    first, for example with 'sudo bluevm-host hugepages alloc --gib %(gib)d'
-    on the host; the guide explains the step." `gib` is the VM memory rounded
-    up to whole GiB, the unit of that command.
+  - less, on a remote connection, gives WARNING: "The host has %(free)s free in
+    huge pages; the VM needs %(need)s. The start fails unless the pages are
+    reserved first, for example with 'sudo bluevm-host hugepages alloc --gib
+    %(gib)d' on the host; the guide explains the step." `gib` is the VM memory
+    rounded up to whole GiB, the unit of that command;
+  - less, on this computer, when the result `hook` says that the hook is not
+    there, gives ERROR: "... The blueVM hook reserves them when the VM starts,
+    but it is not installed.", with the advice "Run 'sudo bluevm-host
+    install-hooks' once in a terminal.";
+  - less, otherwise, gives WARNING: "... The blueVM hook reserves them when the
+    VM starts. If it is not installed yet, run 'sudo bluevm-host install-hooks'
+    once." (gui-4). Only root can see the hook, so this is what the user reads
+    as long as the results of the check as root stay on the Host Check page.
+- **Later step: the result of the check as root (check-2).** The Setup tab, its
+  check before the start and `start_vm()` use the results of `run_host_checks()`,
+  and none of these has the id `hook`. So on this computer the user always reads
+  the last text, which is true with and without the hook. Only tests reach the two
+  rules above it. What is missing belongs to `window.py` and `hostcheck.py`
+  (Phase 4, slice S10): the window keeps the `hook` result of the last check as
+  root, gives it to the Setup tab, and forgets it when `bluevm-host` changed
+  something. `_load()`, `_check_start()` and `start_vm()` then all add it to their
+  results, because `start_vm()` compares its gate with the one that the user
+  confirmed. `start_paths_unguarded()` below gets it that way too.
+
+**Memory rule for `start-memory` (gui-4).** On this computer the start check says
+beforehand what the hook would say, with the rule and the numbers of the hook
+itself: `qemuhook.capacity()`, `overhead_kib()` and `read_meminfo()` (Phase 4
+section 7.6). A test compares the two for the same numbers. There is no item when
+the VM uses no huge pages, when the pages are free already, or when blueVM cannot
+read one of the numbers.
+- The hook's `host-too-small` gives ERROR: "The VM needs %(need)s of memory, and
+  QEMU about %(overhead)s more. This computer has %(total)s and must keep
+  %(floor)s for itself, so the VM cannot start.", with the advice "In the VM
+  details under Memory, lower Current allocation and then Maximum allocation to
+  %(mib)d MiB (%(gib)d GiB) or less." The order matters: virt-manager keeps the
+  maximum from going below the current allocation.
+- The hook's `low-memory` gives WARNING: "The start needs %(need)s of free memory,
+  and only %(free)s is free now.", with the advice "Close applications, for
+  example the web browser, or restart the computer. Otherwise the start fails."
+  Other programs change this number all the time, so `signature()` leaves the
+  item out: it never asks the user a second time.
 
 **`start_paths_unguarded(guest, results)`** is true when any PCI hostdev is
 managed and no Host Check result with id `hook` has STATUS_OK. In either
@@ -1587,16 +1664,40 @@ other case every start path is safe:
 **`evaluate_start_gate(conn, dom, guest, record, results, hostfs)`** builds the
 gate from these items:
 
-- `readiness_items(conn, guest, results, hostfs)`.
+- `readiness_items(conn, guest, results, hostfs)`, with the short hand-off text
+  of section 3.9.
+- `start-card-user:<addr>`: ERROR for each other active VM that has a PCI
+  function of this VM, once for all functions of a card: "The VM %(name)s uses
+  this card and runs now. Shut it down first." (gui-18). Without it the hook
+  refuses the start first, and its reason is the memory that the other VM has.
+  What each VM runs with comes from libvirt, so this works on a remote
+  connection too.
+- `start-memory`: the memory rule above.
 - `start-vm-state`: ERROR unless the VM is inactive.
 - `start-media`: for each recorded install medium whose drive is still
   attached with that source:
   - OK when `storageVolLookupByPath(source)` finds a volume;
   - otherwise, on a remote connection, ERROR (only pool volumes work
     there);
-  - otherwise, on a local connection with `hfs`, OK when
-    `hfs.exists(source)`, else ERROR ("The Windows ISO %(path)s is gone...");
+  - otherwise, on a local connection with `hfs`, OK when the file is there, and
+    ERROR when it is gone ("The Windows ISO %(path)s is gone...");
+  - otherwise INFO, when a folder on the way to the file keeps the user out:
+    "blueVM may not look into the folder of %(path)s, so it cannot tell whether the
+    file is there.";
   - otherwise, on a local test connection without `hfs`, INFO.
+- `start-access:<target>` (gui-10): ERROR on a local connection for each disk and
+  DVD drive in a folder that QEMU may not search (section 3.6), unless the file is
+  gone: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not
+  search these folders: %(dirs)s.", with the advice "Click Fix Permissions to let
+  QEMU search these folders." The gate keeps the `AccessProblem` objects for that
+  button. This item is not in `readiness_items()`: the summary of the wizard has a
+  section of its own.
+
+  A folder can keep the user out as well, such as one of root with mode 0700. Then
+  blueVM cannot see whether the file is there, and upstream's check calls every
+  folder below closed too, also after QEMU got access to it. So the item is there
+  only when blueVM can look at one of the closed folders itself. It names them all,
+  so that one command opens them, and it goes when QEMU may search the outer one.
 - **Host Check.** `relevant_results(results, hostdev addresses)` mapped to
   items:
   - ERROR blocks;
@@ -1624,8 +1725,11 @@ class GateChanged(ActionError): gate: StartGate                  # SAF-10
 class StartResult:     record: ProvisioningRecord | None; notices: list[str]; reset_nvram: bool
 class DiscardResult:   undefined: bool; undefine_level: str | None     # "full" | "reduced" | "plain"
                        may_remain: list[str]; volume_deleted: bool; notices: list[str]
+                       access_fix_text: list[str]     # the undo commands of the record (gui-11)
 
-def start_vm(conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, now=None) -> StartResult
+def hook_reason(text) -> str | None             # what the hook of blueVM says in an error of libvirt
+def start_vm(conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, checker=None,
+             now=None) -> StartResult
 def force_off(conn, dom, record) -> None
 def apply_finalization(conn, dom, record, *, now=None) -> FinalizationResult
 def restore_setup_display(conn, dom, record, *, now=None) -> RestoreResult
@@ -1649,7 +1753,8 @@ Every `raise ActionError(...)` inside an `except` block uses `from e` (T-18).
    `gate = evaluate_start_gate(conn, dom, checked.guest, record, results,
    hostfs=hostfs)`.
 3. **Gate decisions.**
-   - With `gate.blocking`, raise `ActionError` listing the items.
+   - With `gate.blocking`, raise `ActionError` listing the items, and at the end
+     "The Setup tab lists what keeps the VM from starting, and how to fix it."
    - When `gate.signature() != shown_gate.signature()`, raise
      `GateChanged(gate)`. GTK then checks the VM and the host again and asks
      a second time (section 5.8).
@@ -1676,13 +1781,19 @@ Every `raise ActionError(...)` inside an `except` block uses `from e` (T-18).
      Windows Setup, or an installed Windows, is then expected to boot
      through the fallback boot path [U] (hardware item, section 9).
 5. **Failure.** On `libvirtError`:
-   1. Write `record.with_error("start", text)` with `update_record`.
+   1. Write `record.with_error("start", text)` with `update_record`. When the
+      hook of blueVM refused the start, `text` is only what the hook says
+      (`hook_reason()`, gui-3): the part of the error after "blueVM hook: ", up
+      to the end of that line. libvirt puts the whole command of the hook before
+      it, and can add lines after it.
    2. If that write also fails, the message still carries the start error,
       and the details add "blueVM could not save the error in its record:
       %(error)s" (T-14 b).
-   3. Raise `ActionError(_("The VM did not start."), <libvirt text> +
-      "\n\n" + _("Run the Host Check again; it shows what the host still
-      needs."))`.
+   3. Raise `ActionError(_("The VM did not start."), <the whole libvirt text>)`.
+      The details go on with "The Host Check page shows what the host still
+      needs." only when that is true: the hook did not refuse the start, because
+      it says itself what to do, and a result of this start's Host Check is
+      neither OK nor information (gui-5).
 
    An exact error-to-advice mapping needs messages captured on the reference
    host [U]; it is a later refinement.
@@ -1692,11 +1803,11 @@ Every `raise ActionError(...)` inside an `except` block uses `from e` (T-18).
    is not reported as failed (T-14 a).
 
 GTK then calls `conn.schedule_priority_tick(pollvm=True, stats_update=True)`
-and opens the console (section 5.5). [S] While libvirt sends domain events, the
-VM's new state comes with them. Without events the connection polls every few
-seconds, and the console window waits for it. `pollvm` alone would only find new
-and removed VMs: `vmmDomain.tick()` reads the state of a VM that the connection
-knows only together with the statistics.
+and opens the console when the VM has an emulated display (section 5.5). [S]
+While libvirt sends domain events, the VM's new state comes with them. Without
+events the connection polls every few seconds, and the console window waits for
+it. `pollvm` alone would only find new and removed VMs: `vmmDomain.tick()` reads
+the state of a VM that the connection knows only together with the statistics.
 
 **`force_off`** calls `require_bluevm_domain(conn, dom, record.uuid if record
 else None)`. It refuses when the VM is not active, and otherwise calls
@@ -1755,6 +1866,9 @@ else None)`. It refuses when the VM is not active, and otherwise calls
    meanwhile and is now transient ([V] safety_probe). The notice is then "The
    VM '%(name)s' was started while blueVM deleted it. It runs until it
    stops; its disk was kept." No volume is deleted.
+
+   Else the first notice is "The VM '%(name)s' was deleted." The Setup tab can
+   show another VM at once, so the notice has the name (gui-12).
 7. **Volume.** This step runs only with `delete_volume` and
    `record.created_volume`. Delete with `vol.delete(0)` only when **all** of
    these hold:
@@ -1794,6 +1908,14 @@ else None)`. It refuses when the VM is not active, and otherwise calls
    an image built on the volume, that another program makes after the search has
    read the VMs or that pool: no check can close this last moment.
 8. User-chosen storage is never deleted.
+9. **What stays (gui-11, gui-12).** Each disk image of the VM that was not
+   deleted, and that no notice of step 7 names, has its own notice: "The disk
+   %(path)s was kept. To use it again, click New Windows VM and choose 'Use an
+   existing disk image file'." The last words are the option of the media page.
+   `access_fix_text` has the undo commands of the record (section 3.6): the
+   folders stay open for QEMU, and the record that has the commands is gone with
+   the VM. Without a record there is neither this nor "was deleted": the rollback
+   of Create says itself what is left.
 
 **`reset_record`** runs these steps:
 1. `checked = require_bluevm_domain(conn, dom)`, with no expected UUID,
@@ -1907,8 +2029,11 @@ direct mode. It is used by the invariant test (section 6.4).
 
    On any failure, call `conn.defineXML(before_raw)` and raise `ActionError`
    naming the failed condition. If that rollback define fails too, the
-   `ActionError` says so and names `virsh edit` as the manual path. No second
-   exception escapes (T-05 case 6).
+   `ActionError` says so and names the manual path: "Check the devices with
+   'virsh -c %(uri)s edit %(vm)s'.", with the URI of the connection, because
+   virsh of a user without `-c` usually connects to `qemu:///session`, and with
+   the VM as in the Start confirmation (section 5.6). No second exception escapes
+   (T-05 case 6).
 7. **Record.** `update_record(..., with_step("finalize", "done"))`. If that
    write fails, return `FinalizationResult(changed=True, notices=[...])` with
    no rollback, because finalize is derived from the XML (T-14 c).
@@ -2023,6 +2148,7 @@ def start_confirmation(guest, host_keeps_text, gate) -> Confirmation
 def finalize_confirmation(guest, plan) -> Confirmation
 def restore_display_confirmation(guest, model) -> Confirmation
 def force_off_confirmation(guest) -> Confirmation
+def console_confirmation(guest) -> Confirmation                 # only without an emulated display
 def reset_record_confirmation(guest, record_state) -> Confirmation
 def start_over_confirmation(guest, record) -> Confirmation
 # wizard.py:
@@ -2051,10 +2177,17 @@ order and the named placeholders.
   - "Continue _Setup..." opens `vmmBlueVM.show_instance(manager, conn,
     page="setup")`.
 
-  All three share `_selected_conn(manager, title)`. It keeps the existing
-  "No connection is selected." texts and hints, which
-  `test_bluevm_ui_menu_host_check` pins. It also refuses an inactive
-  connection, with the same pattern.
+  All three share `_selected_conn(manager, title)`. With nothing selected it
+  takes the only connection there is, because virt-manager selects nothing when
+  it starts (gui-1). With more than one it keeps the existing "No connection is
+  selected." texts and hints, which `test_bluevm_ui_menu_host_check` pins. It
+  also refuses an inactive connection, with the same pattern: "Double-click it in
+  the main window to connect it, and enter the password within 30 seconds when a
+  window asks for it. Then try again." After that time the connection fails with
+  "Timeout was reached".
+
+  "Continue Setup..." opens the VM that is selected in the main window when it is
+  one of blueVM, else the one that the tab would show anyway (gui-21).
 - **blueVM window** (W5): a second notebook page "_Setup" (`setup-align`)
   holds `vmmBlueVMSetup`.
   - `show_instance(parentobj, conn, page=None, vm_uuid=None)` switches the
@@ -2338,8 +2471,8 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   - `_action_error_cb` calls `show_err()` (section 5.7), except when
     `action.host_changed` is set: then it shows nothing, because a changed host
     is not an error.
-  - The console opens only after a successful start. A failed start never
-    shows a console.
+  - The console opens only after a successful start of a VM with an emulated
+    display. A failed start never shows a console.
   - When `action.host_changed` is set, `_action_done_cb` checks the VM and the
     host again and shows a second start confirmation (section 5.8) instead of
     an error.
@@ -2350,7 +2483,12 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     action, give it a result or ask again.
   - The result's `notices` are shown with `show_info(modal=False)`, without
     those that the confirmation showed already. After a start they come before
-    the console window, which then has the keyboard.
+    the console window, which then has the keyboard. After Start Over of a VM
+    with folders that Fix Permissions opened, the undo commands and then the
+    notices are in the Details of a dialog of
+    `show_err(dialog_type=INFO, modal=False)`: `show_info()` cuts a text after
+    512 characters and breaks the lines of the commands (gui-11). Its text says "QEMU can still search the folders that Fix
+    Permissions opened. Open Details for the commands that undo this."
   - `vmmEngine`'s window counter is held while a job runs. Otherwise the
     application would exit with its last window, in the middle of a change.
 - **The record of an action.** Finalise, Restore Setup Display and Start Over
@@ -2368,12 +2506,17 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   start gate, so that the banner and everything that blocks a start show before
   the user clicks Start.
 - **After a successful start**, the tab asks the connection for a poll
-  (section 4.8), shows the notices and opens the console window at once:
+  (section 4.8) and shows the notices. When the VM that was started has an
+  emulated display (`has_emulated_display()` of the XML that the start check
+  read, gui-13), it opens the console window at once:
   `vmmVMWindow.get_instance(self, vm)` with the lazy import of section 5.2,
   `activate_console_page()`, because the window can still show its details
   page, and `show()`. When the connection does not have the VM yet, this waits
   for "vm-added". The user then sees "Press any key to boot from CD or DVD" in
-  time ([U]: the prompt timing on the reference host).
+  time ([U]: the prompt timing on the reference host). Without such a display the
+  window would show no picture, but it would take keyboard and mouse away from
+  the Looking Glass client. Open Console opens it then too, after the question of
+  section 5.6.
 - **Meanwhile.** A dialog runs a nested main loop: when the connection or the
   chosen VM is gone after a confirmation, the answer counts as Cancel. It counts
   as it is when a lost connection is back by then, also while the tab still has
@@ -2398,9 +2541,10 @@ tick it.
 
 | Action | Text (key content) | Checkbox |
 |---|---|---|
-| Fix permissions | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO or the disk image into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool.", for the first qcow2-capable pool that is not below one of these folders or `/dev` | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays) |
-| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s" | none (the disk ticks are on the media page) |
-| Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'virsh -c qemu:///system destroy %(uuid)s'."; remote: "If the remote host stops responding, use that host's own console and run 'virsh destroy %(uuid)s' there."; <br>(4) "If the start fails, the VM stays shut off and you can try again."; <br>(5) the gate warnings and "not checked" items, each with its advice. <br>The second question after a changed host starts with "The host changed since you confirmed the start. Check the new list and confirm again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
+| Fix permissions (the wizard and the Setup tab) | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO or the disk image into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool.", for the first qcow2-capable pool that is not below one of these folders or `/dev` | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays). In the Setup tab there is no checkbox and no advice to copy the file: the button waits for a click, and the VM has its files already |
+| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s", and once at the end "Click Cancel, then Fix Permissions." while the summary offers that button (gui-10) | none (the disk ticks are on the media page) |
+| Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'virsh -c qemu:///system destroy %(vm)s'. Write it down before the first start."; remote: "If the remote host stops responding, use that host's own console and run 'virsh destroy %(vm)s' there. Write it down before the first start." `vm` is the name of the VM, or its UUID when `virsh` could read the name in another way (SAF-11); <br>(4) "If the start fails, the VM stays shut off and you can try again."; <br>(5) the gate warnings and "not checked" items, each with its advice. <br>The second question after a changed host starts with "The host changed since you confirmed the start. Check the new list and confirm again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
+| Open Console, only without an emulated display | "Open the console of '%(name)s'?" Details: "The console has no picture now, and it takes keyboard and mouse away from Looking Glass if that is open." (gui-13) | none |
 | Force off | "Force off '%(name)s'?" Details: "Force off ends the VM at once, like pulling the power cable. Unsaved work in Windows is lost. Use it before Windows Setup copies files, when Windows does not respond, or when the VM is paused." | none |
 | Finalise | "Change the devices of '%(name)s'?" Details: the plan texts and notices; "The VM must stay shut off. Its UUID, firmware variables (NVRAM) and TPM state are not changed."; "If Windows uses BitLocker, it may ask for the recovery key after this change (unverified); keep the key at hand."; LG only: "Restore Setup Display undoes the display change." | none |
 | Restore display | "Give '%(name)s' the emulated %(model)s display again?" Details: "Use it when the NVIDIA picture does not work, for example to reach the firmware setup. Finalise again afterwards." When the record has no setup video: "blueVM uses a standard VGA display, because the setup record does not name one." | none |
@@ -2421,10 +2565,13 @@ tick it.
   async job contract of section 5.5. `details` is never None, so no traceback is
   added. [S] The dialog hides `details` behind an expander and cuts every other
   text after 512 characters, so `text2` has the details when they fit, and else
-  their last paragraph, which says what to do.
+  their last paragraph, which says what to do. When the hook of blueVM refused a
+  start, `text2` has only what the hook says, and `details` the whole text of
+  libvirt (gui-3).
 - **`last_error`** shows in the Setup tab (`setup-error`) until the next
-  successful action, rendered with `set_text` (SAF-13). Its time is in the time
-  zone of the user, or in UTC when that zone has no such time.
+  successful action on this page, rendered with `set_text` (SAF-13). An error of a
+  start does not show while the VM runs (gui-19). Its time is in the time zone of
+  the user, or in UTC when that zone has no such time.
 
 ### 5.8 Setup tab (`ui/bluevm-setup.ui`, `virtManager/bluevm/setup.py`)
 
@@ -2442,7 +2589,8 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
 | `setup-state` | GtkLabel | The stage and `state_text`, for example "Install Windows. The VM is shut off.", and `read_only_reason` |
 | `setup-display-hint` | GtkLabel | `SetupView.display_hint` (SAF-18), here so that it shows without scrolling |
 | `setup-error-box`, `setup-error-icon`, `setup-error` | GtkBox, GtkImage, GtkLabel | `last_error`, with its action and time |
-| `setup-blocking-box`, `setup-blocking-label`, `setup-blocking`, `setup-host-check` | GtkBox, GtkLabel, GtkListBox, GtkButton | "This keeps the VM from starting:", one row per blocking gate item with its text and advice, and "_Open Host Check". Items that the same change repairs share a row, such as the functions of the GPU. Shown while the tab offers Start |
+| `setup-blocking-box`, `setup-blocking-label`, `setup-blocking` | GtkBox, GtkLabel, GtkListBox | "This keeps the VM from starting:", and one row per blocking gate item with its text and advice. Items that the same change repairs share a row, such as the functions of the GPU: the title of the card once, a line for each function, and the advice once. Shown while the tab offers Start |
+| `setup-blocking-buttons`, `setup-fix-access`, `setup-host-check` | GtkBox, GtkButton, GtkButton | "Fix _Permissions...", only with a `start-access` item (gui-10): the question of section 5.6, `fix_access()`, the folders in the record of the VM, and then a new check. "_Open Host Check" |
 | `setup-checklist` | GtkBox | The stages and the steps. Hidden without a valid record, like the result |
 | `setup-stages` | GtkListBox | One row per stage: status icon, title and "Done", "Now" or "Later"; accessible name "stage <id>". The current stage is selected, and the user can choose another one |
 | `setup-steps-title`, `setup-steps-note` | GtkLabel | The selected stage, and "Finish '%(stage)s' first." for a later one |
@@ -2488,6 +2636,13 @@ Host Check page), `select_vm(uuid)` and `refresh()`.
 4. After `GateChanged` the tab starts at step 1 again, and the confirmation says
    that the host changed. The gate of the exception is not used: it describes
    the host, and the VM can have changed too.
+
+**Fix Permissions** (gui-10) is a setup action like the others. It asks the
+question of the wizard, runs `wizard.fix_access()` with the `AccessProblem`
+objects of the gate and adds the folders to the record, so that the tab lists
+them with the way back. When a folder stays closed, a dialog has the command for a
+terminal in its Details: "sudo setfacl --modify user:qemu:x FOLDER". Then the
+start check runs again, as after every action.
 
 ### 5.9 Translation, accessibility and lint
 
@@ -2775,8 +2930,14 @@ All other profile tests pass unchanged.
 - **Restore display (SAF-17).** It is offered on a finalised LG XML with a
   record, on an adopted final XML (model `vga`), and never in direct mode.
 - **Result wording (SAF-19).** Off or unknown reports, failed tests and
-  skipped tests give the "not working yet" wording with the right count.
-  "Setup finished" appears only when everything is `on`/`pass`.
+  skipped tests give the "not confirmed as working" wording with the right
+  count, also when nothing failed (gui-14). "Setup finished" appears only when
+  everything is `on`/`pass`.
+- **Error of a start (gui-19).** It is hidden while the VM runs, and the errors of
+  the other actions are not. `write_record` drops it only then.
+- **Console (gui-13).** `console_after_start` follows the XML that the VM runs
+  with, else the stored one, in both display modes.
+- **Help texts (gui-22).** The two steps that install a driver say where it is.
 - **Banner (SAF-03).** The banner is set with a nouveau readiness ERROR, a
   managed hostdev and no hook result. It is unset with a `hook` OK result,
   and unset with `managed='no'`.
@@ -2828,6 +2989,20 @@ All other profile tests pass unchanged.
   | device missing in sysfs | ERROR |
   | no HostFS | INFO |
 
+- **The card (gui-9).** In the start gate both functions of the card have its name
+  and the short hand-off text, on a host driver, without one and unmanaged. The
+  name comes from libvirt's text in brackets, from its whole text, or from the
+  ids. A device that `setup-vfio` does not take keeps its address as title.
+- **Another VM with the card (gui-18).** One ERROR with its name while it runs, on
+  the main and the remote URI, also when it has only one function of the card. Two
+  such VMs give two. None while it is off, for the VM itself, for a VM with another
+  device, or for one that is gone when blueVM reads it.
+- **Folders (gui-10).** An ERROR for each disk and DVD drive in a closed folder,
+  with the `AccessProblem` for the button. None for a file that is not there, on
+  a remote connection or without a HostFS. In a folder that keeps the user out too
+  the ERROR names it and the folders in it, and `start-media` is INFO. Nothing
+  blocks when only those in it are left, and the Start confirmation names the ISO
+  that was not checked.
 - **Remote (T-10).**
   - With a recording HostFS on the remote URI: zero reads, a
     `start-hostdev-remote` INFO, and `needs_ack` set.
@@ -2835,10 +3010,17 @@ All other profile tests pass unchanged.
 - **Huge pages.**
   - With a FakeHostTree: enough pages is OK, a shortfall is WARNING, and
     `resv_hugepages` is subtracted.
-  - A shortfall with a `hook` OK result is INFO (SAF-09).
+  - A shortfall with a `hook` OK result is INFO (SAF-09). With one that says
+    that the hook is not there it is ERROR, and without one a WARNING that names
+    the command once (gui-4).
   - Without a HostFS on the test driver: `ncells = getInfo()[4]` = 1, and 7
     pages from `getFreePages` give WARNING (T-12).
   - A failing source gives INFO.
+- **Memory (gui-4).** For 30 combinations of the memory of the host, how much of
+  it is free, and the free huge pages, the item is there exactly when the hook
+  itself (`qemuhook.prepare_pages()`) refuses the start, and with the same reason.
+  The hook takes the size that the advice names, and no GiB more. The item does
+  not change `signature()`.
 - **Disks (SAF-01).** `start-disk` is ERROR for:
   - a `<disk type='block'>`;
   - a `type='file'` disk with a source under `/dev/`;
@@ -2876,6 +3058,11 @@ All other profile tests pass unchanged.
   `create()`, and `last_error` is written. When `setMetadata` fails too,
   `ActionError.message` still carries the start failure and the details name
   the record failure.
+- **Refused by the hook (gui-3, gui-5).** `hook_reason()` takes what follows
+  "blueVM hook: " in the text of libvirt, up to the end of the line. The record
+  has only that, the details have everything, and no sentence sends the user to
+  the Host Check. After another error that sentence comes only when a result of
+  this start's Host Check is a warning, an error or unknown.
 - **Started, record write failed (T-14 a).** `create()` succeeds and
   `setMetadata` fails. `StartResult.notices` names the checklist, the VM is
   active, and no exception is raised.
@@ -2955,6 +3142,10 @@ All other profile tests pass unchanged.
   stored record is none or allows Start Over, and raises for every other
   stored record.
 - **User storage.** User-chosen storage is never deleted.
+- **What stays (gui-11, gui-12).** The notices name the VM and each disk image that
+  is left, once, and not the ISOs, other devices or the volume that was deleted.
+  The undo commands of the record are in the result, also when the VM was started
+  meanwhile, and not while the VM is still defined.
 
 **Finalisation:**
 - **Plan on the install build.**
@@ -2994,8 +3185,9 @@ All other profile tests pass unchanged.
      Cases 1 to 5 each give a rollback and an `ActionError`, the same
      `XMLDesc(INACTIVE|SECURE)` as before, and no finalize step in the
      record.
-  6. The rollback define fails as well. The `ActionError` names `virsh edit`,
-     and no second exception escapes.
+  6. The rollback define fails as well. The `ActionError` names `virsh edit`
+     with the URI of the connection, a local and a remote one, and no second
+     exception escapes. The same for `restore_setup_display`.
   7. The define itself fails. There is no rollback define (counting
      wrapper), and the `ActionError` carries the libvirt text.
   8. After the define, a `libvirtError` from `metadata()` or `XMLDesc()`,
@@ -3053,7 +3245,9 @@ All other profile tests pass unchanged.
 **Confirmations.**
 - Each confirmation contains its effect, recovery and rollback phrases, with
   the named values filled in.
-- The local recovery command contains the UUID and not the name (SAF-11).
+- The recovery command contains the name, or the UUID for a name that `virsh` or a
+  shell could read in another way: one that starts with a digit or a sign, has
+  other characters, or has the form of a UUID (SAF-11, gui-6).
 - A VM name with a space is still rendered safely: the name appears only in
   quoted prose.
 
@@ -3509,7 +3703,14 @@ selected pool".
     is read again. OK calls the `start_vm` stub with `shown_gate` and
     `acknowledged`, asks for a poll, then the `FakeVMWindow` show.
   - A failed start (the stub raises `ActionError`) shows `show_err` with
-    `ActionError.details`, and **never** a `FakeVMWindow` (T-02).
+    `ActionError.details`, and **never** a `FakeVMWindow` (T-02). When the hook
+    refused it, the dialog and `setup-error` show only what the hook says (gui-3).
+  - A start without an emulated display opens no console, and Open Console asks
+    first (gui-13).
+  - Fix Permissions asks, opens the folders, stores them and checks again. A
+    folder that stays closed, a record that cannot be stored and one that is
+    missing each have their own message (gui-10). A VM that the page cannot start
+    has no such button, so the focus after an action never goes to it.
   - `GateChanged` leads to a new check and a second question about the VM and
     the host as they are then. When the start is blocked by then, there is no
     question.
@@ -3519,7 +3720,9 @@ selected pool".
     Finalise, restore and start over get the very record of the confirmation,
     and a start reads it again. Start over passes `delete_volume` from the
     checkbox, and the checkbox appears only with a created volume. virt-manager
-    refreshes the pool only when the volume was deleted (gui-20).
+    refreshes the pool only when the volume was deleted (gui-20). The notice has
+    the name of the deleted VM, and the commands that undo Fix Permissions in one
+    piece (gui-11, gui-12).
   - A job that outlives a lost connection shows its own result. It does not end
     the next action or an answer that is being stored.
   - The connection or the VM goes away while a question is open: OK does
@@ -3528,7 +3731,8 @@ selected pool".
     (SAF-13).
 - **Banner and hints.** The banner shows when `SetupView.banner` is set. The
   display hint, the last error and the folder-permission expander show their
-  texts.
+  texts. The error of a start is hidden while the VM runs and back after its stop,
+  with a text about this page only (gui-19).
 - **Signals (T-16 item 6).**
   - "state-changed" on the selected VM re-evaluates the tab.
   - Select A, then select B, then emit A's "state-changed": nothing is
@@ -3543,6 +3747,9 @@ selected pool".
     for a connection that is not active.
   - `test_bluevm_ui_menu_window` and `test_bluevm_ui_menu_new_vm`: what each
     item opens.
+  - `test_bluevm_ui_menu_only_conn` and `test_bluevm_ui_menu_selected_vm`: the
+    only connection when nothing is selected (gui-1), and the VM that is selected
+    in the main window (gui-21).
   - `test_bluevm_ui_window_init`: the notebook has `hostcheck-align` and
     `setup-align`, and the state-changed callbacks include the Setup tab's.
   - `test_bluevm_ui_window_pages`: when each page reads the host again.
@@ -3683,6 +3890,38 @@ make at least one test fail.
     after the connection was lost;
   - do not refresh the pool after Create, or only when it worked, or refresh it
     after Start Over without a deletion.
+- **Findings of the rehearsal in the Setup tab** (the end of section 13):
+  - take the first of several connections, or pass over the VM that is selected
+    in the main window;
+  - keep the lines of libvirt after the reason of the hook, or show the whole
+    error of a record that an older version wrote;
+  - leave out the memory that QEMU needs in the size that the advice names, or
+    the pages that are free already; let the memory in use change `signature()`;
+  - take a hook that is not there for an unknown one;
+  - name the Host Check page after every failed start, or after one that the hook
+    refused;
+  - use a name in the form of a UUID in the recovery command;
+  - look only at the function of the GPU for the name of the card, or say the
+    name once for each function;
+  - give the start check the long hand-off text of the wizard, or the wizard the
+    short one;
+  - take a file that is gone for one in a closed folder, do not store the opened
+    folders, or name Fix Permissions in the question of Create without that
+    button;
+  - take a file that the user cannot look at for one that is gone, or a folder that
+    the user cannot look at for one that QEMU cannot search, or do not name an ISO
+    that was not checked;
+  - leave the undo commands out of the notice after Start Over, or say of the
+    deleted disk or of an ISO that it was kept;
+  - open the console after every start, or read the display of a running VM from
+    the stored XML;
+  - count the VM itself, or a VM that is off, as one that has the card now, or
+    name only one of two VMs that have it;
+  - hide the errors of the other actions while the VM runs, leave the error of the
+    start in the record, or call the last try on this page the last one of all;
+  - keep Fix Permissions for a VM that the page cannot start;
+  - leave the connection out of the command after a failed undo, or name the local
+    one always.
 
 ---
 
@@ -3987,7 +4226,7 @@ shared registration files get sorted insertions only (section 2).
 | O-W9 | Clone handling (record UUID mismatch) | Refuse writes and offer "Reset Setup Record" |
 | O-W10 | No install variant without huge pages, and no 1 GiB pages in the wizard | Yes |
 | O-W11 | Wizard entry: the blueVM menu and the Setup tab only, with no `# blueVM:` button in createvm.py | Yes |
-| O-W12 | The result when user-reported security is off or tests failed | "All steps are answered, but N items are not working yet". "Setup finished" only when everything is on/pass. The CLAUDE.md definition of done still needs all of them. |
+| O-W12 | The result when user-reported security is off or tests failed | "All steps are answered, but N items are not confirmed as working". "Setup finished" only when everything is on/pass. The CLAUDE.md definition of done still needs all of them. |
 | O-W13 | Phase 4 O-18 / DV-15: should the "Fix..." dialog also appear inside the wizard? | No; keep it on the Host Check page. The wizard links there. |
 | O-W14 | Remove the install DVD drives, not only eject them | Yes |
 | O-W15 | CI for the GTK test files (the PROGRESS decision is already open) | Run them where GTK 3 typelibs exist. They are never skipped silently. The safety rules are enforced in pure code, so CI covers them anyway (W-D20). |
@@ -4024,6 +4263,8 @@ shared registration files get sorted insertions only (section 2).
   be a coordinated `profile.py` change, and it must pass the no-disguise
   rules.
 - **A wizard-side Phase 4 fix button** (O-W13).
+- **The result of the check as root in the Setup tab** (check-2, the huge page
+  rules in section 4.7).
 - **A qemu-ga channel** (O-W6).
 
 ---
@@ -4058,15 +4299,15 @@ Section numbers in the table refer to this spec.
 | SAF-08 | major | accepted | **`disk_users()`** uses `path_in_use_by` and `get_volmap`, for every name of the file (§3.4). The media page gives an error for: <br>- a running user VM; <br>- a backing file of another volume; <br>- other users without `disk_shared_ack`. <br>**Erase warning:** the media page, the summary and the Create confirmation always say Windows Setup can erase everything on the path. <br>**Re-check:** `create_vm` re-checks the users (§3.4, §3.10 step 2, §5.6). <br>**Tests** use the fixture volumes `used`, `busy`, `shared`, `base` and `overlay` (§6.5). |
 | SAF-09 | major | accepted | **`readiness_items()`** (§4.7) runs in `build_preview`. The summary lists "Before the first start" with the gate texts (W-D19, §3.8, §5.3). <br>**Hand-off:** the GPU-page hand-off text is now §3.9. "Host Check shows how" appears only when a result for that address carries advice or an action. Otherwise the text names `bluevm-host setup-vfio` and the guide section, which gets manual commands only after a host-safety review (O-W21). <br>**Huge pages:** a shortfall is INFO when the `hook` result is OK. <br>**Limit stated:** the VM can be created but not started before `bluevm-host setup-vfio` has run on such hosts (§8 item 15, W6). |
 | SAF-10 | minor | accepted | **`start_vm`** re-runs `run_host_checks` and `evaluate_start_gate` right before the start. A gate that now blocks raises `ActionError`, and a changed signature raises `GateChanged`, after which GTK shows the confirmation again (§4.8, §5.5). Tested (§6.4). |
-| SAF-11 | minor | accepted | **Texts:** "The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected." The recovery command uses the UUID. A separate remote recovery text uses that host's own console. "If the start fails, the VM stays shut off and you can try again." <br>**VM names** must match `^[A-Za-z0-9._-]+$` (§3.2, §3.4, §5.6). <br>**Tests** (§6.4, §6.5). |
+| SAF-11 | minor | accepted | **Texts:** "The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected." The recovery command has the name of the VM; the first version had the UUID. This command is for the moment when the desktop is frozen: nobody can copy it then, and nobody types a UUID of 36 characters, so the question says "Write it down before the first start." The UUID stays for a name that `virsh` could read as an option, an id or the UUID of another VM: the name is used only when it has letters, digits, ".", "_" and "-", starts with a letter and has not the form of a UUID (gui-6, 23 December 2026). A separate remote recovery text uses that host's own console. "If the start fails, the VM stays shut off and you can try again." <br>**VM names** must match `^[A-Za-z0-9._-]+$` (§3.2, §3.4, §5.6). <br>**Tests** (§6.4, §6.5). |
 | SAF-12 | minor | accepted | **Finalise and restore** keep libvirt's raw `XMLDesc(INACTIVE\|SECURE)` text (`CheckedDomain.raw_xml`). They read again right before the define and abort without a define when the text differs ("The VM changed while blueVM prepared the change. Try again."). The rollback defines the raw text (§4.4, §4.9). <br>**Test:** a wrapper changes the XML between the steps (§6.4). |
 | SAF-13 | minor | accepted | **Strict record validation:** `setup-video` must be `vga`; the role is windows or virtio-win; the bus is sata; the target matches `^sd[a-z]+$`; step values follow the step kind; no control characters; the created-volume path and the user name are checked. <br>Anything else is a `RecordError`, so the VM is read-only and Reset is offered (§4.1). Record and libvirt text is shown with `set_text` or `xml_escape` (§5.2, §5.7). <br>**Tests** use forged values (§6.4). |
 | SAF-14 | minor | partly | **Recorded:** the fixed folders, as `<access-fix dir= user=/>` in the record. The Setup tab lists them with undo commands (§3.6, §4.1, §5.8). <br>**Not recorded: the method per folder.** [S] `diskbackend.set_dirs_searchable` returns only an error dict and does not say whether it used an ACL or chmod, so the undo text gives both commands. <br>**Also changed:** the chmod fallback is described exactly; ignored folders keep their access warning and only the fix offer is dropped; the copy-to-pool alternative says it needs administrator rights (`sudo cp`) (§5.6). |
 | SAF-15 | minor | accepted | **First start** (not adopted, no steps) uses `createWithFlags(VIR_DOMAIN_START_RESET_NVRAM)`. On `VIR_ERR_INVALID_ARG`/`NO_SUPPORT` it falls back to `create()` with a notice (§4.8). <br>**Tests:** the test driver exercises the fallback ([V] code 8); a `RecordingDomain` exercises the flag path (§6.4). <br>Hardware: §9 item 13. |
 | SAF-16 | minor | accepted | **Force Off** is enabled in every active state. `domain_state` maps paused, suspended, stopping and crashed, and the paused `state_text` explains a full host disk (§4.6). <br>**Tests:** evaluate tests for each state (§6.4). |
 | SAF-17 | minor | accepted | **Restore Setup Display** is offered whenever the VM is inactive and has exactly one video of model `none`. It gives back `record.setup_video`, or `vga` when that is absent, and the confirmation names the model (§4.6, §4.9, §5.6). <br>**Test:** an adopted final XML (§6.4). |
-| SAF-18 | minor | accepted | **Before Create:** `display-lg-prereq` on the display page lists the client, the matching host version, the dummy plug or monitor, and the shared-memory permission as a host-preparation step (§5.3). <br>**After Create:** stage help texts (§4.5). The Setup tab's `display_hint` shows the SPICE address and port from the live XML, and after finalisation the note that the console stays black (§4.6). |
-| SAF-19 | minor | accepted | **"Setup finished"** appears only when every report is `on` and every test is `pass`. Otherwise the text is "All steps are answered, but %(count)d items are not working yet:" with the list. "these are your answers" is kept (§4.6, O-W12). <br>**Tests** (§6.4). |
+| SAF-18 | minor | accepted | **Before Create:** `display-lg-prereq` on the display page lists the client, the matching host version, the dummy plug or monitor, and the shared-memory permission as a host-preparation step (§5.3). <br>**After Create:** stage help texts (§4.5). The Setup tab's `display_hint` shows the SPICE address and port from the live XML, and after finalisation the note that the console has no picture (§4.6). |
+| SAF-19 | minor | accepted | **"Setup finished"** appears only when every report is `on` and every test is `pass`. Otherwise the text is "All steps are answered, but %(count)d items are not confirmed as working:" with the list. "these are your answers" is kept (§4.6, O-W12). <br>**Tests** (§6.4). |
 | SAF-20 | minor | accepted | **New hardware item:** §9 item 3. <br>**Help line** on `boot-from-dvd`: "If the console stays black, look at the monitor on the NVIDIA card" (§4.5). <br>**Later:** a functional install-time profile option, as a coordinated `profile.py` change, if hardware confirms the problem (§12). |
 | SAF-21 | nit | accepted | **Relabelled:** [S] for libvirt keeping the UUID, NVRAM and TPM across a define, and [U] for Windows keeping its reports (§4.5). Before the define, the summary says "configured for UEFI with Secure Boot" (§4.9). |
 | SAF-22 | nit | accepted | **Qualified:** "never refreshes" and "no pool changes" cover blueVM's own code only. The upstream storage browser embeds `vmmHostStorage`, and virt-manager refreshes pools on connect (§3.4). |
@@ -4110,3 +4351,44 @@ of the fixes.
 | gui-20 | minor | fixed | **Problem:** after Create virt-manager did not know the new disk, so Edit > Delete in the same session left the file behind without a word, up to 70 GB. <br>**Fix:** the wizard has virt-manager refresh the pool, after a failed Create too, and the Setup tab after Start Over with the deletion of the disk (§5.5). <br>**Tests:** §6.6. |
 | guiw-c1 | minor | fixed | **Problem:** the page where the user chooses the files did not show the warning about another ISO in the virtio-win field. It came first on the summary, below the part that shows without scrolling. <br>**Fix:** `iso-warnings` shows it as soon as a button has filled the field. After a typed path Forward stays on the page once (§5.3, §5.4). <br>**Tests:** §6.6. |
 | guiw-c2 | minor | fixed | **Problem:** no test noticed when the content of an ISO in a pool was not checked, when the block size in its header was ignored, when a FIFO was opened, or when the file chooser started in a folder that the user cannot read. The code was right. <br>**Fix:** tests (§6.5, §6.6). |
+
+#### In the Setup tab, the blueVM menu and the start check
+
+From the same rehearsal. These rows
+are about the Setup tab, the blueVM menu and the start check.
+
+| ID | Severity | Disposition | What changed |
+|---|---|---|---|
+| gui-1 | minor | fixed | **Problem:** virt-manager selects nothing when it starts, so the first click in the blueVM menu failed every time. <br>**Fix:** the menu takes the only connection there is. With several it still asks to select one (§5.1). <br>**Tests:** §6.6. |
+| gui-3 | minor | fixed (the Setup tab) | **Problem:** libvirt puts 211 characters before what the hook says, so the dialog of a refused start had no room for the reason. <br>**Fix:** `hook_reason()`: the dialog, the record and the line "The last try on this page failed" have only what the hook says, and Details has the whole text (§4.8, §5.7). <br>**Tests:** §6.4, §6.6. |
+| gui-4 | minor | fixed | **Problem:** "The start fails unless the pages are reserved first" is untrue with the hook, and nothing said beforehand that the hook would refuse a VM that is too big, or a host whose memory is full. <br>**Fix:** the text names the hook and its command, and the new item `start-memory` asks the rule of the hook itself (§4.7). <br>**Tests:** 30 combinations of numbers against the hook (§6.4). |
+| gui-5 | minor | fixed | **Problem:** every failed start sent the owner to the Host Check, which had nothing to show about it. <br>**Fix:** no such sentence after a refusal of the hook, and after another error only when the check of this start found something (§4.8). <br>**Tests:** §6.4. |
+| gui-6 | nit | fixed | **Problem:** the rescue command for a frozen desktop had a UUID of 36 characters. <br>**Fix:** the name of the VM where `virsh` cannot misread it, and "Write it down before the first start." This changes SAF-11 (§4.12, §5.6). <br>**Tests:** §6.4. |
+| gui-7 | nit | left as it is | virt-manager's own dialog wraps a text at 80 characters and then once more. `virtManager/error.py` is a file of upstream. blueVM keeps its texts for this dialog short, and puts commands into Details (§5.5). |
+| gui-9 | minor | fixed | **Problem:** the entry about the graphics card was titled with two PCI addresses, and "Bind it to vfio-pci at boot first" named no command. <br>**Fix:** one entry with the name of the card, one line for each function, the command and the restart (§3.9, §4.7, §5.8). <br>**Tests:** §6.4, §6.6. |
+| gui-10 | minor | fixed | **Problem:** the start check only looked whether an ISO exists. In a home folder that is closed for QEMU the start failed with a raw text. <br>**Fix:** the start check asks what the wizard asks, for every file of the VM, and the Setup tab has the wizard's Fix Permissions. The question before Create names the button too (§3.6, §4.7, §5.6, §5.8). <br>**Tests:** §6.4 to §6.6. |
+| gui-11 | nit | fixed | **Problem:** after Start Over nothing named the permission that Fix Permissions gave, because the record with the undo commands was gone. <br>**Fix:** the notice after Start Over has them, in Details, where nothing cuts them (§4.8, §5.5). <br>**Tests:** §6.4, §6.6. |
+| gui-12 | nit | fixed | **Problem:** after Start Over without the tick nothing said that the disk is still there. With a second VM the page changed to that VM at once, as if nothing had been deleted. <br>**Fix:** the notice names the deleted VM, and each disk that stays with the option of the wizard for it. It stays open when the page changes (§4.8). <br>**Tests:** §6.4, §6.6. |
+| gui-13 | minor | fixed | **Problem:** after the finalisation every start opened a console without a picture, and the hint called it black. <br>**Fix:** the console opens after a start only while the VM has an emulated display. Open Console asks first without one, and the hint quotes what the window says (§4.6, §5.5, §5.6). Phase 5 goes on from here. <br>**Tests:** §6.4, §6.6. |
+| gui-14 | nit | fixed | **Problem:** "not working yet" counted the answers "unknown" and "not tested". <br>**Fix:** "not confirmed as working" (§4.6). <br>**Tests:** §6.4. |
+| gui-18 | minor | fixed (the start check) | **Problem:** nothing said that another VM runs with the card. The hook then gave low memory as the reason. <br>**Fix:** the item `start-card-user` with the name of that VM (§4.7). <br>**Tests:** §6.4. |
+| gui-19 | nit | fixed | **Problem:** "The last try failed: Start" stayed although the VM was started since, for example in the main window. <br>**Fix:** the page hides the error of a start while the VM runs, and the next write drops it from the record (§4.4, §4.6). <br>**Tests:** §6.4, §6.6. |
+| gui-21 | minor | fixed | **Problem:** Continue Setup ignored the VM that is selected in the main window. With two VMs the owner could answer steps for the wrong one. <br>**Fix:** it opens the selected VM when that is one of blueVM (§5.1). <br>**Tests:** §6.6. |
+| gui-22 | nit | fixed | **Problem:** two steps of "Drivers and updates" said what to install, but not where it is. <br>**Fix:** help texts with the file on the DVD and the web page (§4.5). <br>**Tests:** §6.4. |
+| (no id) | nit | fixed (the menu and the Setup tab) | **Problem:** a connection fails with "Timeout was reached" when nobody answers the password window for 30 seconds, and no text said so. <br>**Fix:** the menu and the Setup tab say "enter the password within 30 seconds when a window asks for it" (§5.1). The other two texts are check-3 below. <br>**Tests:** §6.6. |
+
+### Check of these fixes, 23 December 2026
+
+Somebody who had not written the fixes checked each of them in the code and in the
+real program, and planted 28 bugs. The tests caught 26 of these. The other two, a
+second VM that runs with the card and Fix Permissions for a VM without Start, have
+a test now (section 6.8).
+
+| ID | Severity | Disposition | What changed |
+|---|---|---|---|
+| check-1 | minor | fixed | **Problem:** the start check took a file in a folder that keeps the user out for one that is gone, so the start ended with the raw text of gui-10. <br>**Fix:** "no permission" is not "gone" any more, and the folder is an error like every other closed one. Folders that blueVM cannot look at block nothing alone, because upstream's check calls them closed also after QEMU got access. An ISO in such a folder is "not checked", with its path, instead of "gone" (§4.7). <br>**Tests:** §6.4. |
+| check-2 | minor | later | **Problem:** the result `hook` of the check as root never reaches the Setup tab, so two of the three texts of gui-4 cannot appear. <br>**Decision:** the text that appears is true in both cases. §4.7 describes the step, which belongs to `window.py` and `hostcheck.py` of Phase 4's slice S10. |
+| check-3 | nit | open | **Problem:** the Host Check page (`virtManager/bluevm/hostcheck.py`) and the wizard (`virtManager/bluevm/wizard.py`) send the user to connect again without the 30 seconds. Both files belong to other slices. |
+| check-4 | nit | fixed | **Problem:** the command after a failed undo did not name the connection, so `virsh` of a normal user does not find the VM. <br>**Fix:** the URI of the connection, and the VM as in the Start confirmation (§4.9). <br>**Tests:** §6.4. |
+| check-5 | nit | fixed (the text) | **Problem:** the error of a start is back after a stop when nothing was stored while the VM ran. <br>**Fix:** the page says "The last try on this page failed", which stays true. It does not write while it reads, because that could lose an answer of the user (§4.6). <br>**Tests:** §6.6. |
+| check-6 | nit | open | **Problem:** part D of the hardware checklist in Phase 4 (its section 14) tells what a start did before gui-10. The sentence belongs to that design. |

@@ -3328,6 +3328,32 @@ def test_bluevm_wizard_ui_create_cancel(make):
     assert ui.page == PAGE_SUMMARY
 
 
+def test_bluevm_wizard_ui_create_without_access(make):
+    """
+    gui-10: the question before Create says that the first start fails without
+    the permissions, and names the button that gives them while there is one
+    """
+    ui = make()
+    ui.host.closed = {ISO_IN_HOME: HOME_DIRS}
+    ui.goto(PAGE_SUMMARY)
+    ui.dialogs.answers = [(False, False)]
+    ui.click("wizard-create")
+    *_others, problem, hint = ui.dialogs.shown[-1].details.split("\n\n")
+    assert problem == (
+        "QEMU runs as user qemu and may not search a folder above %s: the first start fails until "
+        "QEMU can read %s." % (ISO_IN_HOME, ISO_IN_HOME)
+    )
+    assert hint == "Click Cancel, then Fix Permissions."
+    assert ui.can_use("summary-fix-access")
+
+    # The user does not want to be asked about the folders: no button
+    ui.dialogs.answers = [(False, True)]
+    ui.click("summary-fix-access")
+    ui.dialogs.answers = [(False, False)]
+    ui.click("wizard-create")
+    assert ui.dialogs.shown[-1].details.split("\n\n")[-1] == problem
+
+
 def test_bluevm_wizard_ui_create(make):
     """
     Create runs in an async job, while the wizard cannot be used or closed.

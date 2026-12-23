@@ -55,7 +55,7 @@ from tests.bluevm_testutil import (
     reference_options,
     wizard_conn,
 )
-from virtinst.bluevm import provisioning
+from virtinst.bluevm import provisioning, wizard
 from virtinst.bluevm.hostcheck import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -171,6 +171,7 @@ _WIDGETS = {
     "setup-state": Gtk.Label,
     "setup-error": Gtk.Label,
     "setup-blocking": Gtk.ListBox,
+    "setup-fix-access": Gtk.Button,
     "setup-host-check": Gtk.Button,
     "setup-stages": Gtk.ListBox,
     "setup-steps-title": Gtk.Label,
@@ -225,6 +226,8 @@ class _Host:
     results: the Host Check results
     items: the GateItems of the start gate
     tree: a FakeHostTree, for the real start gate instead of ``items``
+    closed: with a ``tree``, {path: the folders that QEMU cannot search}
+    denied: {folder: the error when blueVM opens it for QEMU}
     fail: {function name: [the exceptions of its next calls]}
     notices: the notices of the next actions
     may_remain: what a deleted VM leaves on the host
@@ -236,6 +239,8 @@ class _Host:
         self.results = []
         self.items = []
         self.tree = None
+        self.closed = {}
+        self.denied = {}
         self.fail = {}
         self.notices = []
         self.may_remain = []
@@ -317,6 +322,7 @@ class _Host:
             "provisioning.restore_setup_display": self._restore_setup_display,
             "provisioning.discard_vm": self._discard_vm,
             "provisioning.reset_record": self._reset_record,
+            "wizard.fix_access": self._fix_access,
         }
         return {name: self._failing(name.split(".")[1], func) for name, func in funcs.items()}
 
@@ -336,13 +342,35 @@ class _Host:
     def _evaluate_start_gate(self, conn, dom, guest, record, results):
         if self.tree is not None:
             gate = _REAL["provisioning.evaluate_start_gate"](
-                conn, dom, guest, record, results, hostfs=self.tree.hostfs
+                conn,
+                dom,
+                guest,
+                record,
+                results,
+                hostfs=self.tree.hostfs,
+                checker=self._check_access,
             )
         else:
             state = GateItem("start-vm-state", STATUS_OK, "VM state", "The VM is shut off.")
             gate = StartGate([state] + self.items, needs_ack=conn.is_remote())
         self.gates.append(gate)
         return gate
+
+    def _check_access(self, _conn, path):
+        """In place of DeviceDisk.check_path_search"""
+        return types.SimpleNamespace(user="qemu", uid=107, fixlist=self.closed.get(path, []))
+
+    def _fix_access(self, problems):
+        def open_folders(folders, user):
+            assert user == "qemu"
+            errors = {folder: self.denied[folder] for folder in folders if folder in self.denied}
+            for path, closed in self.closed.items():
+                self.closed[path] = [
+                    folder for folder in closed if folder in errors or folder not in folders
+                ]
+            return errors
+
+        return _REAL["wizard.fix_access"](problems, fixer=open_folders)
 
     def _update_record(self, conn, dom, change):
         assert conn is self.conn
@@ -370,10 +398,12 @@ class _Host:
         self.plant(dom.UUIDString(), record.without_step(STEP_FINALIZE))
         return RestoreResult(record.setup_video, list(self.notices))
 
-    def _discard_vm(self, conn, dom, record_ignore, *, delete_volume):
+    def _discard_vm(self, conn, dom, record, *, delete_volume):
         assert conn is self.conn
+        notices = ["The VM '%s' was deleted." % dom.name()] + self.notices
         dom.undefine()
-        return DiscardResult(True, "full", list(self.may_remain), delete_volume, list(self.notices))
+        fixes = provisioning.access_fix_lines(record)
+        return DiscardResult(True, "full", list(self.may_remain), delete_volume, notices, fixes)
 
     def _reset_record(self, conn, dom):
         assert conn is self.conn
@@ -591,8 +621,8 @@ class _Session:
 
     def calls(self, name):
         """The calls of a function of the worker registry"""
-        module = "hostcheck" if name == "run_host_checks" else "provisioning"
-        return self.recorders["%s.%s" % (module, name)].calls
+        modules = {"run_host_checks": "hostcheck", "fix_access": "wizard"}
+        return self.recorders["%s.%s" % (modules.get(name, "provisioning"), name)].calls
 
     # What the user does
 
@@ -777,6 +807,24 @@ def _one_vm(stage=STAGE_INSTALL, variant=VARIANT_MAIN, **kwargs):
     return _Host(variant).define("win11-a", VM_A, stage, **kwargs)
 
 
+def _on_ready_host(host, tmp_path):
+    """``host`` with the real start gate on a host where nothing keeps the VM from starting"""
+    host.tree = FakeHostTree(tmp_path / "host", free_pages=12288)
+    host.tree.fixture_device(GPU, "vfio-pci", "0")
+    host.tree.fixture_device(GPU_AUDIO, "vfio-pci")
+    return host
+
+
+def _with_closed_folders(host, tmp_path):
+    """(``host`` on that host, where QEMU cannot open the first two files; the two paths)"""
+    _on_ready_host(host, tmp_path)
+    disk, iso, drivers = [disk.get_source_path() for disk in host.guest(VM_A).devices.disk]
+    for path in (disk, iso, drivers):
+        host.tree.write(path)
+    host.closed = {disk: ["/home/user", "/home/user/VMs"], iso: ["/home/user"]}
+    return host, (disk, iso)
+
+
 ################
 # The .ui file #
 ################
@@ -825,7 +873,7 @@ def test_bluevm_setup_ui_accessible_names():
         if issubclass(gtkstub.ui_class(element.get("class")), classes)
     }
     names.update(name for name, cls in _WIDGETS.items() if cls is Gtk.Label)
-    assert len(names) == 28
+    assert len(names) == 29
     wrong = []
     for name in sorted(names):
         accessible = objects[name].find("child[@internal-child='accessible']/object")
@@ -887,6 +935,7 @@ def test_bluevm_setup_ui_mnemonics(make):
     assert {letter: names[0] for letter, names in letters.items()} == {
         "v": "setup-vm-combo",
         "n": "setup-new",
+        "p": "setup-fix-access",
         "o": "setup-host-check",
         "t": "setup-retry",
         "h": "hostcheck-tab-label",
@@ -967,7 +1016,8 @@ def test_bluevm_setup_ui_inactive(make, state):
     ui = make(_one_vm(), state).open()
     texts = {
         "disconnected": (
-            "The connection is not active. Connect it in the main window to continue the setup."
+            "The connection is not active. Connect it in the main window to continue the setup, "
+            "and enter the password within 30 seconds when a window asks for it."
         ),
         "connecting": "Connecting... The setup shows when the connection is active.",
     }
@@ -1217,6 +1267,27 @@ def test_bluevm_setup_ui_select_vm(make):
     ui.settle()
     ui.open()
     assert ui.vm() == VM_B
+
+
+def test_bluevm_setup_ui_select_other_vm(make):
+    """
+    gui-21: Continue Setup... passes on the VM that is selected in the main
+    window. When blueVM did not set it up, the page shows the VM that it
+    showed last, else the first one whose setup is not finished.
+    """
+    host = _two_vms()
+    ui = make(host)
+    plain = STATIC_UUIDS["plain-vm"]
+    assert host.dom(plain).name() == "plain-vm"
+    ui.tab.select_vm(plain)
+    ui.open()
+    assert ui.vm() == VM_A
+    ui.choose_vm(VM_B)
+    ui.settle()
+    ui.tab.select_vm(plain)
+    ui.settle()
+    assert ui.vm() == VM_B
+    assert "plain-vm" not in ui.vm_names()
 
 
 def test_bluevm_setup_ui_select_vm_too_late(make):
@@ -1883,6 +1954,26 @@ def test_bluevm_setup_ui_read_only(make, name, reset, reason):
     assert ui.buttons() == expected
 
 
+def test_bluevm_setup_ui_read_only_focus(make, tmp_path):
+    """
+    A VM that this page cannot start has no Fix Permissions either: after an
+    action the focus goes to the next button that the user sees
+    """
+    name = "win11-futurerecord"
+    host = _on_ready_host(_Host().show_static(name), tmp_path)
+    disk = host.guest(STATIC_UUIDS[name]).devices.disk[0].get_source_path()
+    host.tree.write(disk)
+    host.closed = {disk: ["/bluevm-vms"]}
+    ui = make(host).open()
+    assert host.gates[-1].access_problems
+    ui.set_state(STATIC_UUIDS[name], True)
+    ui.settle()
+    ui.act("setup-force-off")
+    ui.settle()
+    assert ui.buttons() == {}
+    assert ui.focus() == "setup-new"
+
+
 def test_bluevm_setup_ui_newer_marker(make):
     """
     A VM of a newer blueVM with a record that this one can read: the page
@@ -1926,7 +2017,7 @@ def test_bluevm_setup_ui_result(make):
     ui.report("tpm", "off")
     ui.settle()
     assert ui.text("setup-result") == (
-        "All steps are answered, but 1 item is not working yet:\n- TPM 2.0: off" + claim
+        "All steps are answered, but 1 item is not confirmed as working:\n- TPM 2.0: off" + claim
     )
     assert ui.text("setup-state") == "Done. The VM is shut off."
     assert ui.stage() == STAGE_SECURITY
@@ -1971,7 +2062,8 @@ def test_bluevm_setup_ui_display_hint(make):
     ui.settle()
     assert ui.text("setup-display-hint") == (
         "Looking Glass client: SPICE at 127.0.0.1, port 5905\n"
-        "The console window stays black now; Windows shows in the Looking Glass client."
+        'The console window has no picture now and only says "Connecting to graphical console for '
+        'guest". Windows shows in the Looking Glass client.'
     )
     ui.set_state(VM_A, False)
     ui.settle()
@@ -2018,7 +2110,7 @@ def test_bluevm_setup_ui_last_error(make):
     ui = make(host).open()
     when = datetime.datetime(2026, 12, 22, 6, 30).strftime("%x %H:%M")
     assert ui.text("setup-error") == (
-        "The last try failed: Start, %s.\nQEMU: <b>no</b> & more" % when
+        "The last try on this page failed: Start, %s.\nQEMU: <b>no</b> & more" % when
     )
     icon = ui.widget("setup-error-icon")
     assert _is_drawn(icon)
@@ -2027,6 +2119,26 @@ def test_bluevm_setup_ui_last_error(make):
     ui.settle()
     assert not ui.sees("setup-error")
     assert not ui.sees("setup-error-icon")
+
+
+def test_bluevm_setup_ui_last_error_running(make):
+    """
+    gui-19: the start failed on this page, and then it worked in the main
+    window. When nothing was stored while the VM ran, the error is back
+    after its stop, so it does not call that try the last one of all.
+    """
+    host = _one_vm(last_error=LastError(ACTION_START, NOW, "QEMU said no."))
+    ui = make(host).open()
+    error = ui.text("setup-error")
+    assert error.startswith("The last try on this page failed: Start, ")
+    ui.set_state(VM_A, True)
+    ui.settle()
+    assert not ui.sees("setup-error")
+    assert not ui.sees("setup-error-icon")
+    ui.set_state(VM_A, False)
+    ui.settle()
+    assert ui.sees("setup-error")
+    assert ui.text("setup-error") == error
 
 
 @pytest.mark.parametrize(
@@ -2046,7 +2158,9 @@ def test_bluevm_setup_ui_last_error_time(make, monkeypatch, zone, when):
     finally:
         time.tzset()
     stored = datetime.datetime.fromisoformat(when).strftime("%x %H:%M")
-    assert ui.text("setup-error") == "The last try failed: Start, %s UTC.\nIt failed." % stored
+    assert ui.text("setup-error") == (
+        "The last try on this page failed: Start, %s UTC.\nIt failed." % stored
+    )
     assert ui.can_use("setup-start")
 
 
@@ -2062,8 +2176,17 @@ def test_bluevm_setup_ui_last_error_actions(action):
     }
     assert names[action] in _ACTIONS.values()
     text = uisetup._last_error_text(LastError(action, NOW, "It failed."))
-    assert text.startswith("The last try failed: %s, " % names[action])
+    assert text.startswith("The last try on this page failed: %s, " % names[action])
     assert text.endswith(".\nIt failed.")
+
+
+def test_bluevm_setup_ui_last_error_of_hook():
+    """
+    gui-3: an older version stored the whole text of libvirt. The page shows
+    what the hook said.
+    """
+    text = uisetup._last_error_text(LastError(ACTION_START, NOW, _HOOK_ERROR))
+    assert text.split("\n")[1:] == ["The memory is full: close applications."]
 
 
 def test_bluevm_setup_ui_blocking(make):
@@ -2105,6 +2228,7 @@ def test_bluevm_setup_ui_blocking(make):
     )
     # Start checks again: it can be clicked
     assert ui.can_use("setup-start")
+    assert not ui.sees("setup-fix-access")
     ui.click("setup-host-check")
     ((_window, page),) = [(call["conn"], call["page"]) for call in ui.pages]
     assert page == "hostcheck"
@@ -2207,6 +2331,38 @@ def test_bluevm_setup_ui_start(make):
     # Setup asks for a key now, and here that key would change the answer.
     assert ui.focus() == "setup-console"
     assert ui.consoles() == window
+
+
+@pytest.mark.parametrize("looking_glass", [True, False], ids=["looking-glass", "direct"])
+def test_bluevm_setup_ui_start_finalized(make, looking_glass):
+    """
+    gui-13: the finalized Looking Glass VM has no picture for the console
+    window, so none opens. Without Looking Glass it is still the keyboard
+    and the mouse of Windows.
+    """
+    ui = make(_one_vm(STAGE_TESTING, looking_glass=looking_glass)).open()
+    ui.host.notices = ["A notice"]
+    ui.act("setup-start")
+    ui.settle()
+    assert ui.host.dom(VM_A).isActive()
+    assert ui.errors() == [("show_info", "A notice", None, "")]
+    assert ui.consoles()[-1:] == ([] if looking_glass else [("show", "win11-a")])
+
+
+def test_bluevm_setup_ui_start_other_display(make):
+    """
+    The VM that starts decides about the console window, and not the page,
+    which does not notice when another program changes the devices
+    """
+    host = _one_vm(STAGE_TESTING)
+    ui = make(host).open()
+    guest = host.guest(VM_A)
+    assert guest.devices.video[0].model == "none"
+    guest.devices.video[0].model = "vga"
+    host.conn.defineXML(guest.get_xml())
+    ui.act("setup-start")
+    ui.settle()
+    assert ui.consoles()[-1] == ("show", "win11-a")
 
 
 def test_bluevm_setup_ui_start_host_check(make):
@@ -2422,6 +2578,14 @@ def test_bluevm_setup_ui_start_without_record(make, record):
     assert ui.can_use("setup-reset")
 
 
+# The hook of blueVM refuses a start: longer than what a dialog shows
+_HOOK_ERROR = (
+    "Hook script execution failed: internal error: Child process (%s /etc/libvirt/hooks/qemu.d/"
+    "bluevm win11-a prepare begin -) unexpected exit status 1: blueVM hook: the memory is full: "
+    "close applications." % ("LC_ALL=C " * 50)
+)
+
+
 @pytest.mark.parametrize(
     ("error", "summary", "details", "shown"),
     [
@@ -2438,21 +2602,28 @@ def test_bluevm_setup_ui_start_without_record(make, record):
             "Open Details for the reason.\n\nRun the check again.",
         ),
         (
-            ActionError("The VM cannot start yet.", "Disk vda: It is a host disk. " * 40),
-            "The VM cannot start yet.",
-            "Disk vda: It is a host disk. " * 40,
-            "Open Details for the reason.\n\nThe Setup tab lists what the host still needs.",
+            ActionError("The VM did not start.", "QEMU " * 200),
+            "The VM did not start.",
+            "QEMU " * 200,
+            "Open Details for the reason.",
+        ),
+        (
+            ActionError("The VM did not start.", _HOOK_ERROR + "\nMore\n\nNot saved."),
+            "The VM did not start.",
+            _HOOK_ERROR + "\nMore\n\nNot saved.",
+            "The memory is full: close applications.",
         ),
         (ActionError("The VM is already running."), "The VM is already running.", "", None),
         (NotBlueVMError("Not a blueVM VM."), "Not a blueVM VM.", "", None),
         (RecordError("The record is gone."), "The record is gone.", "", None),
     ],
-    ids=["short", "long", "blocked", "no-details", "not-bluevm", "no-record"],
+    ids=["short", "long", "long-alone", "hook", "no-details", "not-bluevm", "no-record"],
 )
 def test_bluevm_setup_ui_start_fails(make, error, summary, details, shown):
     """
     A start that fails: the dialog has the reason and the next step, and no
-    console window opens (T-02)
+    console window opens (T-02). Of a refusal of the hook it shows what the
+    hook says, and Details has everything (gui-3).
     """
     host = _one_vm()
     host.fail["start_vm"] = [error]
@@ -2688,16 +2859,32 @@ def test_bluevm_setup_ui_start_real_gate(make, tmp_path):
     host.tree.fixture_device(GPU, "nouveau", "0")
     host.tree.fixture_device(GPU_AUDIO, "snd_hda_intel")
     ui = make(host).open()
-    names = [name for name, _text in ui.rows("setup-blocking")]
-    # The two functions need the same: one row
-    assert len(names) == 1
-    assert [address for address in (GPU, GPU_AUDIO) if address in names[0]] == [GPU, GPU_AUDIO]
+    # gui-9: one row for the card, by its name, with the command
+    ((name, text),) = ui.rows("setup-blocking")
+    assert name.endswith("NVIDIA GeForce RTX 3070 Ti (0000:01:00)")
+    problems = [
+        "The host driver nouveau uses 0000:01:00.0, and libvirt does not take it for this VM.",
+        "The host driver snd_hda_intel uses 0000:01:00.1, and libvirt does not take it for this "
+        "VM.",
+    ]
+    fix = (
+        "How to fix: Run 'sudo bluevm-host setup-vfio' in a terminal, then restart the computer. "
+        "The blueVM guide explains the step in 'Prepare the GPU for the VM'."
+    )
+    assert text == "\n".join([*problems, fix])
     ui.click("setup-start")
     ui.settle()
     ((method, text, blocked, _title),) = ui.errors()
     assert (method, text) == ("val_err", "The VM cannot start yet.")
+    # The dialog has all of it
+    assert blocked == "\n\n".join(
+        [
+            "NVIDIA GeForce RTX 3070 Ti (0000:01:00): " + "\n".join(problems),
+            fix,
+            "The Setup tab lists what keeps the VM from starting, and how to fix it.",
+        ]
+    )
     assert len(blocked) <= 512
-    assert "nouveau" in blocked or "The Setup tab lists what keeps the VM" in blocked
     assert ui.dialogs.shown == []
 
     host.tree.fixture_device(GPU, "vfio-pci", "0")
@@ -2711,15 +2898,163 @@ def test_bluevm_setup_ui_start_real_gate(make, tmp_path):
 
 def test_bluevm_setup_ui_iso_gone(make, tmp_path):
     """The page names an ISO of the record that is gone before the user clicks Start"""
-    host = _one_vm()
-    host.tree = FakeHostTree(tmp_path / "host", free_pages=12288)
-    host.tree.fixture_device(GPU, "vfio-pci", "0")
-    host.tree.fixture_device(GPU_AUDIO, "vfio-pci")
+    host = _on_ready_host(_one_vm(), tmp_path)
     host.conn.storageVolLookupByPath(WINDOWS_ISO).delete()
     ui = make(host).open()
     ((name, text),) = ui.rows("setup-blocking")
     assert name == "Error: DVD drive sda"
     assert "The Windows ISO %s is gone." % WINDOWS_ISO in text
+
+
+def test_bluevm_setup_ui_fix_access(make, tmp_path):
+    """
+    gui-10: QEMU cannot open files of the VM. The page says so before the
+    start. One button opens the folders after the question of the wizard,
+    the record keeps the way back, and the page checks again.
+    """
+    host, (disk, iso) = _with_closed_folders(_one_vm(), tmp_path)
+    ui = make(host).open()
+    ((name, text),) = ui.rows("setup-blocking")
+    assert name == "Error: Disk vda, DVD drive sda"
+    assert text.split("\n") == [
+        "QEMU runs as user qemu and cannot open %s, because it may not search these folders: "
+        "/home/user, /home/user/VMs." % disk,
+        "QEMU runs as user qemu and cannot open %s, because it may not search these folders: "
+        "/home/user." % iso,
+        "How to fix: Click Fix Permissions to let QEMU search these folders.",
+    ]
+    assert _button_label(ui.widget("setup-fix-access")) == "Fix _Permissions..."
+
+    ui.act("setup-fix-access", response=False)
+    ui.settle()
+    (dialog,) = ui.dialogs.shown
+    problems = host.gates[-1].access_problems
+    assert [problem.path for problem in problems] == [disk, iso]
+    assert dialog.text == "Let QEMU read %s, %s?" % (disk, iso)
+    assert dialog.details == "\n\n".join(wizard.access_fix_confirmation(problems, ()).details)
+    # Nothing asks by itself here, so there is no question to switch off
+    assert dialog.checkbox is None
+    assert ui.calls("fix_access") == []
+    assert ui.can_use("setup-fix-access")
+
+    ui.act("setup-fix-access")
+    assert ui.line() == (True, None, "Changing the folder permissions...")
+    assert not ui.can_use("setup-fix-access")
+    assert not ui.can_use("setup-start")
+    ui.settle()
+    (call,) = ui.calls("fix_access")
+    assert call["problems"] == problems
+    assert host.closed == {disk: [], iso: []}
+    record = host.record(VM_A)
+    assert record.access_fixes == [
+        AccessFix("/home/user", "qemu"),
+        AccessFix("/home/user/VMs", "qemu"),
+    ]
+    assert ui.errors() == []
+    assert ui.line() == IDLE_LINE
+    assert not ui.sees("setup-blocking-box")
+    assert ui.focus() == "setup-start"
+    assert ui.sees("setup-access-fixes")
+    ui.widget("setup-access-fixes").set_expanded(True)
+    lines = provisioning.access_fix_lines(record)
+    assert ui.text("setup-access-fixes-text") == "\n\n".join(lines)
+    ui.act("setup-start")
+    ui.settle()
+    assert host.dom(VM_A).isActive()
+
+
+def test_bluevm_setup_ui_fix_access_at_start(make, tmp_path):
+    """The folder closes while the page shows: Start finds it, and offers the same button"""
+    host, (_disk, iso) = _with_closed_folders(_one_vm(), tmp_path)
+    closed, host.closed = host.closed, {}
+    ui = make(host).open()
+    assert not ui.sees("setup-fix-access")
+    host.closed = {iso: closed[iso]}
+    ui.click("setup-start")
+    ui.work()
+    ((method, text, blocked, _title),) = ui.errors()
+    assert (method, text) == ("val_err", "The VM cannot start yet.")
+    assert "How to fix: Click Fix Permissions to let QEMU search these folders." in blocked
+    # Already behind the dialog
+    assert ui.sees("setup-fix-access")
+    ui.settle()
+    ui.act("setup-fix-access")
+    ui.settle()
+    assert host.record(VM_A).access_fixes == [AccessFix("/home/user", "qemu")]
+    assert not ui.sees("setup-fix-access")
+
+
+def test_bluevm_setup_ui_fix_access_fails(make, tmp_path):
+    """
+    A folder of another user stays closed: the page has the command for it,
+    and the record has only what blueVM changed
+    """
+    host, _paths = _with_closed_folders(_one_vm(), tmp_path)
+    host.denied = {"/home/user/VMs": "Operation not permitted"}
+    ui = make(host).open()
+    ui.act("setup-fix-access")
+    ui.settle()
+    summary = "blueVM could not open every folder for QEMU."
+    assert ui.errors() == [
+        (
+            "show_err",
+            summary,
+            summary + "\n\nRun this in a terminal:\n\n"
+            "sudo setfacl --modify user:qemu:x /home/user/VMs\n\n"
+            "/home/user/VMs: Operation not permitted",
+            "",
+            "Open Details and run the command there in a terminal. Then start the VM on this page.",
+        )
+    ]
+    assert host.record(VM_A).access_fixes == [AccessFix("/home/user", "qemu")]
+    ((name, text),) = ui.rows("setup-blocking")
+    assert name == "Error: Disk vda"
+    assert "folders: /home/user/VMs." in text
+    assert ui.can_use("setup-fix-access")
+
+    # The command is for a shell. A second try gives no second entry.
+    host.denied = {"/home/user/My VMs; x": "no"}
+    host.closed = {path: ["/home/user", "/home/user/My VMs; x"] for path in host.closed}
+    ui.open()
+    ui.act("setup-fix-access")
+    ui.settle()
+    details = ui.errors()[-1][2]
+    assert "\nsudo setfacl --modify user:qemu:x '/home/user/My VMs; x'\n" in details
+    assert host.record(VM_A).access_fixes == [AccessFix("/home/user", "qemu")]
+
+
+def test_bluevm_setup_ui_fix_access_not_stored(make, tmp_path):
+    """The record cannot be written: the way back is in the message"""
+    host, _paths = _with_closed_folders(_one_vm(), tmp_path)
+    ui = make(host).open()
+    host.fail["update_record"] = [libvirt_error(message="read only")]
+    ui.act("setup-fix-access")
+    ui.settle()
+    ((method, summary, details, _title, _text2),) = ui.errors()
+    assert method == "show_err"
+    assert summary == (
+        "blueVM changed the folder permissions, but could not store how to undo that."
+    )
+    assert "read only" in details
+    for folder in ("/home/user", "/home/user/VMs"):
+        assert "%s: blueVM let the user qemu search this folder." % folder in details
+        assert "setfacl -x user:qemu %s," % folder in details
+    assert not ui.sees("setup-fix-access")
+
+
+def test_bluevm_setup_ui_fix_access_without_record(make, tmp_path):
+    """Without a record there is no place for the way back: nothing changes"""
+    host, _paths = _with_closed_folders(_one_vm(), tmp_path)
+    ui = make(host).open()
+    host.plant(VM_A, "<provisioning>x</provisioning>")
+    ui.act("setup-fix-access")
+    ui.settle()
+    assert ui.calls("fix_access") == []
+    ((method, summary, *_others),) = ui.errors()
+    assert method == "show_err"
+    assert summary.startswith("The setup record is not valid")
+    # Without a Start button there is nothing to fix either
+    assert not ui.sees("setup-fix-access")
 
 
 def test_bluevm_setup_ui_host_keeps():
@@ -2837,7 +3172,9 @@ def test_bluevm_setup_ui_actions(make, stage, active, button, name, title, busy,
     assert ui.line() == IDLE_LINE
     assert button not in ui.buttons()
     assert ui.focus() == focus
-    assert len(ui.errors()) == 1
+    # Only the VM that is gone needs a word
+    deleted = ("show_info", "The VM 'win11-a' was deleted.", None, "")
+    assert ui.errors()[1:] == ([deleted] if button == "setup-start-over" else [])
     assert _rec(ui.engine).windows == 1
     assert ui.consoles() == []
 
@@ -2953,7 +3290,8 @@ def test_bluevm_setup_ui_start_over(make, monkeypatch, tick):
     """
     Start Over deletes the VM. The disk that blueVM created goes only with
     the tick, and virt-manager then reads its pool again. The page then
-    shows the next VM.
+    shows the next VM, so the notice has the name of the one that is gone
+    (gui-12).
     """
     refreshed = []
     monkeypatch.setattr(
@@ -2983,8 +3321,8 @@ def test_bluevm_setup_ui_start_over(make, monkeypatch, tick):
     assert ui.errors() == [
         (
             "show_info",
-            "Kept <something>",
-            "This may remain on the host: /nvram/<a>.fd, the TPM state",
+            "The VM 'win11-a' was deleted.",
+            "Kept <something>\n\nThis may remain on the host: /nvram/<a>.fd, the TPM state",
             "",
         )
     ]
@@ -3007,9 +3345,46 @@ def test_bluevm_setup_ui_start_over_own_disk(make):
     assert dialog.checkbox is None
     assert "blueVM never deletes disk images you chose yourself." in dialog.details
     assert ui.calls("discard_vm")[0]["delete_volume"] is False
-    assert ui.errors() == []
+    assert ui.errors() == [("show_info", "The VM 'win11-a' was deleted.", None, "")]
     assert ui.sees("setup-empty")
     assert ui.buttons() == {}
+
+
+def test_bluevm_setup_ui_start_over_access(make, monkeypatch):
+    """
+    gui-11: the folders that Fix Permissions opened stay open, so the notice
+    has the commands to undo that, in one piece
+    """
+    host = _one_vm(access_fixes=[AccessFix("/home/user/%s" % name, "qemu") for name in "ab"])
+    host.notices = ["The disk was kept."]
+    host.may_remain = ["the TPM state"]
+    lines = provisioning.access_fix_lines(host.record(VM_A))
+    shown = []
+    show_err = gtkstub.FakeErr.show_err
+
+    def record_err(err, *args, **kwargs):
+        shown.append(kwargs)
+        return show_err(err, *args, **kwargs)
+
+    monkeypatch.setattr(gtkstub.FakeErr, "show_err", record_err)
+    ui = make(host).open()
+    ui.act("setup-start-over")
+    ui.settle()
+    ((method, text, details, _title, more),) = ui.errors()
+    assert (method, text) == ("show_err", "The VM 'win11-a' was deleted.")
+    others = ["The disk was kept.", "This may remain on the host: the TPM state"]
+    # What Details is for comes first there, and nobody has to scroll to it
+    assert details == "\n\n".join([*lines, text, *others])
+    assert "setfacl -x user:qemu /home/user/b, and chmod o-x /home/user/b" in details
+    opened = (
+        "QEMU can still search the folders that Fix Permissions opened. Open Details for the "
+        "commands that undo this."
+    )
+    assert more == "\n\n".join([*others, opened])
+    # It is no error, and the user goes on without an answer to it
+    ((kind, modal),) = [(call["dialog_type"], call["modal"]) for call in shown]
+    assert (kind, modal) == (Gtk.MessageType.INFO, False)
+    assert ui.sees("setup-empty")
 
 
 def test_bluevm_setup_ui_start_over_refused(make):
@@ -3199,9 +3574,10 @@ def test_bluevm_setup_ui_two_actions(make, error, message):
     assert not any(can_use for _label, can_use, _reason in ui.buttons().values())
     assert _rec(ui.engine).windows == 2
 
-    host.notices = ["Deleted"]
+    host.notices = []
     ui.settle()
-    assert [call[:2] for call in ui.errors()] == messages + [("show_info", "Deleted")]
+    deleted = ("show_info", "The VM 'win11-c' was deleted.")
+    assert [call[:2] for call in ui.errors()] == [*messages, deleted]
     # Neither asked again
     assert len(ui.dialogs.shown) == 2
     assert ui.vm_names() == ["win11-a", "win11-b"]
@@ -3261,6 +3637,35 @@ def test_bluevm_setup_ui_console(make):
         ("show", "win11-b"),
     ]
     assert ui.dialogs.shown == []
+
+
+def test_bluevm_setup_ui_console_without_picture(make):
+    """
+    gui-13: the VM runs without an emulated display. Open Console asks
+    first, because the console would only take the keyboard and the mouse
+    away from Looking Glass.
+    """
+    host = _one_vm(STAGE_DONE)
+    ui = make(host)
+    ui.set_state(VM_A, True)
+    # Another program gave the VM a display for its next start
+    guest = host.guest(VM_A)
+    guest.devices.video[0].model = "vga"
+    host.conn.defineXML(guest.get_xml())
+    ui.open()
+    ui.act("setup-console", response=False)
+    (dialog,) = ui.dialogs.shown
+    assert dialog.text == "Open the console of 'win11-a'?"
+    assert dialog.details == "\n\n".join(provisioning.console_confirmation(guest).details)
+    assert ui.consoles() == []
+    ui.act("setup-console")
+    assert ui.consoles()[-1] == ("show", "win11-a")
+
+    # The connection is lost while the question shows
+    ui.dialogs.meanwhile = lambda: ui.set_conn_state("disconnected")
+    ui.act("setup-console")
+    ui.settle()
+    assert len(ui.consoles()) == 3
 
 
 def test_bluevm_setup_ui_console_later(make):
@@ -3524,10 +3929,26 @@ def test_bluevm_setup_ui_named_widgets(make):
         ui.choose_vm(uuid)
         ui.settle()
         buttons.update(_named(label) for label, _can_use, _reason in ui.buttons().values())
+    buttons.add(page["setup-fix-access"])
     texts = _translated_texts(provisioning.__file__)
-    for name in ("Force Off", "Reset Setup Record", "Restore Setup Display", "Set Up This VM"):
+    buttons.add(page["setup-new"])
+    # And this choice in the wizard
+    buttons.add(_labels("bluevm-wizard.ui")["disk-existing"])
+    for name in (
+        "Fix Permissions",
+        "Force Off",
+        "New Windows VM",
+        "Reset Setup Record",
+        "Restore Setup Display",
+        "Set Up This VM",
+        "Use an existing disk image file",
+    ):
         assert name in buttons
         assert [text for text in texts if name in text and _named(text) != name] != []
+    # The fields of virt-manager's own page about the memory
+    for name in ("Current allocation", "Maximum allocation"):
+        assert name + ":" in _labels("details.ui").values()
+        assert [text for text in texts if name in text] != []
 
 
 def test_bluevm_setup_ui_blocked_text():
@@ -3564,7 +3985,9 @@ def test_bluevm_setup_ui_reason_text():
     assert reason_text("Short.") == "Short."
     assert reason_text("x" * 512) == "x" * 512
     assert reason_text("x" * 513) == more
-    assert reason_text("x" * 513, "Do this.") == more + "\n\nDo this."
     # The last paragraph of the model says what to do
-    assert reason_text("x" * 513 + "\n\nDo that.", "Do this.") == more + "\n\nDo that."
+    assert reason_text("x" * 513 + "\n\nNot this.\n\nDo that.") == more + "\n\nDo that."
     assert reason_text("x" * 513 + "\n\n" + "y" * 513) == more
+    # What the hook says is all that counts
+    assert reason_text(_HOOK_ERROR + "\n\nDo that.") == "The memory is full: close applications."
+    assert reason_text("blueVM hook: " + "x" * 513 + "\n\nDo that.") == more

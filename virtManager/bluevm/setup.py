@@ -22,6 +22,7 @@ import collections
 import dataclasses
 import datetime
 import functools
+import shlex
 import traceback
 import typing
 
@@ -34,6 +35,7 @@ from virtinst import log
 from virtinst import xmlutil
 from virtinst.bluevm import hostcheck
 from virtinst.bluevm import provisioning
+from virtinst.bluevm import wizard
 from virtinst.bluevm.hostcheck import status_text
 from virtinst.bluevm.profile import parse_guest
 from virtinst.bluevm.wizard import format_size
@@ -99,7 +101,8 @@ class _Action:
 class _Loaded:
     """
     What _load() read: the SetupVM list, and for the VM to show its Guest,
-    its record, its SetupView and the GateItems that block a start
+    its record, its SetupView, the GateItems that block a start and the
+    AccessProblems among them
     """
 
     vms: typing.List[provisioning.SetupVM]
@@ -109,6 +112,9 @@ class _Loaded:
     record_state: str = provisioning.RECORD_NONE
     view: typing.Optional[provisioning.SetupView] = None
     blocking: typing.List[provisioning.GateItem] = dataclasses.field(default_factory=list)
+    access_problems: typing.List[provisioning.AccessProblem] = dataclasses.field(
+        default_factory=list
+    )
 
 
 ###########
@@ -160,7 +166,11 @@ def _load(backend, wanted, shown):
         results=results,
         live_guest=live_guest,
     )
-    return _Loaded(vms, uuid, guest, record, record_state, view, gate.blocking if gate else [])
+    loaded = _Loaded(vms, uuid, guest, record, record_state, view)
+    if gate:
+        loaded.blocking = gate.blocking
+        loaded.access_problems = gate.access_problems
+    return loaded
 
 
 def _store_answer(backend, uuid, step_id, value, build):
@@ -205,6 +215,29 @@ def _check_start(backend, uuid):
 def _start_vm(backend, uuid, gate, acknowledged):
     dom, record = _read_vm(backend, uuid)
     return provisioning.start_vm(backend, dom, record, gate, acknowledged=acknowledged)
+
+
+def _fix_access(backend, uuid, problems):
+    """
+    Let QEMU search the folders of the AccessProblems: the AccessFixResult.
+    The record names the folders with the way back, like after Create.
+    """
+    # Before anything changes: there is a record that can keep the way back
+    dom, record = _read_vm(backend, uuid)
+    result = wizard.fix_access(problems)
+    fixes = result.access_fixes
+    if fixes:
+        try:
+            provisioning.update_record(
+                backend, dom, lambda current: current.with_access_fixes(fixes)
+            )
+        except Exception as e:
+            undo = provisioning.access_fix_lines(record.with_access_fixes(fixes))
+            raise provisioning.ActionError(
+                _("blueVM changed the folder permissions, but could not store how to undo that."),
+                "\n\n".join([str(e) or type(e).__name__] + undo),
+            ) from e
+    return result
 
 
 def _force_off(backend, uuid):
@@ -265,7 +298,10 @@ def _state_text(loaded):
 
 
 def _last_error_text(error):
-    """A provisioning.LastError, with its time in the time zone of the user"""
+    """
+    A provisioning.LastError, with its time in the time zone of the user.
+    Older versions stored more than the reason of the hook.
+    """
     actions = {
         provisioning.ACTION_START: _("Start"),
         provisioning.ACTION_FORCE_OFF: _("Force Off"),
@@ -281,35 +317,35 @@ def _last_error_text(error):
         # The time zone would leave the calendar, which only a damaged record
         # comes to
         time = when.strftime("%x %H:%M %Z")
-    return _("The last try failed: %(action)s, %(time)s.\n%(error)s") % {
+    return _("The last try on this page failed: %(action)s, %(time)s.\n%(error)s") % {
         "action": actions.get(error.action, error.action),
         "time": time,
-        "error": error.text,
+        "error": provisioning.hook_reason(error.text) or error.text,
     }
 
 
 def _merge_fixes(items):
     """
     GateItems that one change on the host repairs, as one item: the
-    functions of a GPU have the same long advice, apart from the name of
-    their host driver
+    functions of a GPU have the same title and the same advice, apart from
+    the name of their host driver
     """
-    merged = {}
+    groups = {}
     for item in items:
         advice = item.advice
         if not advice and item.action:
             advice = _("Run 'sudo bluevm-host %s' in a terminal.") % item.action
         item = dataclasses.replace(item, advice=advice)
         fix = (advice or "").replace(item.driver or "", "") or item.check_id
-        if fix in merged:
-            first = merged[fix]
-            item = dataclasses.replace(
-                first,
-                title="%s, %s" % (first.title, item.title),
-                detail="%s\n%s" % (first.detail, item.detail),
-            )
-        merged[fix] = item
-    return list(merged.values())
+        groups.setdefault(fix, []).append(item)
+    return [
+        dataclasses.replace(
+            group[0],
+            title=", ".join(dict.fromkeys(item.title for item in group)),
+            detail="\n".join(item.detail for item in group),
+        )
+        for group in groups.values()
+    ]
 
 
 def _paragraphs(*texts):
@@ -335,17 +371,16 @@ def _blocked_text(items):
     )
 
 
-def _reason_text(details, next_step=None):
+def _reason_text(details):
     """
     What the dialog for a failed action shows besides its closed Details:
-    all of them when they fit, else ``next_step``, or their last paragraph,
-    where the model says what to do
+    what the hook of blueVM says, or all of them. When that does not fit,
+    the last paragraph, where the model says what to do.
     """
-    paragraphs = details.split("\n\n")
-    if len(paragraphs) > 1:
-        next_step = paragraphs[-1]
+    reason = provisioning.hook_reason(details) or details
+    _first, *others = reason.split("\n\n")
     more = _("Open Details for the reason.")
-    return _first_fit(details, _paragraphs(more, next_step), more)
+    return _first_fit(reason, _paragraphs(more, *others[-1:]), more)
 
 
 def _answers(kind):
@@ -466,8 +501,10 @@ class vmmBlueVMSetup(vmmGObjectUI):
         # its entry in the security stage
         self._build = ""
         self._build_entry = None
-        # The GateItems in the list of what blocks a start
+        # The GateItems in the list of what blocks a start, and the
+        # AccessProblems that Fix Permissions repairs
         self._blocking = []
+        self._access_problems = []
 
         # The code changes the lists of VMs and stages, not the user
         self._filling = False
@@ -500,6 +537,7 @@ class vmmBlueVMSetup(vmmGObjectUI):
             {
                 "on_bluevm_setup_vm_changed": self._vm_chosen_cb,
                 "on_bluevm_setup_new_clicked": self._new_clicked_cb,
+                "on_bluevm_setup_fix_access_clicked": self._fix_access_clicked_cb,
                 "on_bluevm_setup_host_check_clicked": self._host_check_clicked_cb,
                 "on_bluevm_setup_stages_focus": _leave_list_cb,
                 "on_bluevm_setup_stage_selected": self._stage_selected_cb,
@@ -716,7 +754,8 @@ class vmmBlueVMSetup(vmmGObjectUI):
             text = _("Connecting... The setup shows when the connection is active.")
         else:
             text = _(
-                "The connection is not active. Connect it in the main window to continue the setup."
+                "The connection is not active. Connect it in the main window to continue the "
+                "setup, and enter the password within 30 seconds when a window asks for it."
             )
         self._show_line(text, hostcheck.STATUS_INFO)
 
@@ -793,7 +832,9 @@ class vmmBlueVMSetup(vmmGObjectUI):
         self.widget("setup-error-box").set_visible(error is not None)
         # Without a Start button there is nothing to keep from starting
         can_try = view.actions[provisioning.ACTION_START].visible
-        self._show_blocking(loaded.blocking if can_try else [])
+        self._show_blocking(
+            loaded.blocking if can_try else [], loaded.access_problems if can_try else []
+        )
         # Without a valid record there are no answers to show
         self.widget("setup-checklist").set_visible(loaded.record is not None)
         if loaded.record is not None:
@@ -803,8 +844,13 @@ class vmmBlueVMSetup(vmmGObjectUI):
         self._set_text("setup-access-fixes-text", "\n\n".join(view.access_fix_text))
         self.widget("setup-access-fixes").set_visible(bool(view.access_fix_text))
 
-    def _show_blocking(self, items):
-        """The rows of what keeps the VM from starting, with the way to fix it"""
+    def _show_blocking(self, items, access_problems):
+        """
+        The rows of what keeps the VM from starting, with the way to fix it,
+        and the button for its AccessProblems
+        """
+        self._access_problems = access_problems
+        self.widget("setup-fix-access").set_visible(bool(access_problems))
         if items != self._blocking:
             self._blocking = items
             listbox = self.widget("setup-blocking")
@@ -825,6 +871,7 @@ class vmmBlueVMSetup(vmmGObjectUI):
             return
         for action, name in _ACTION_BUTTONS.items():
             self.widget(name).set_sensitive(ready and view.actions[action].enabled)
+        self.widget("setup-fix-access").set_sensitive(ready)
         if self._loaded.record is None:
             return
         steps = self._shown_stage().steps
@@ -844,7 +891,7 @@ class vmmBlueVMSetup(vmmGObjectUI):
         if wanted is None:
             return
         names = [_ACTION_BUTTONS[_STEP_ACTIONS[step_id]] for step_id in self._step_hints]
-        names += [*_ACTION_BUTTONS.values(), "setup-new"]
+        names += [*_ACTION_BUTTONS.values(), "setup-fix-access", "setup-new"]
         if wanted in names:
             # After a button no answer gets it: Windows Setup asks for a key
             # right after the start, and here that key would change the answer
@@ -1148,8 +1195,6 @@ class vmmBlueVMSetup(vmmGObjectUI):
             error = "%s: %s" % (action.worker.failed, error)
             # The details are a traceback
             text = _("Try again. If it fails again, Details has the text for a bug report.")
-        elif action.worker.func is _start_vm:
-            text = _reason_text(details, _("The Setup tab lists what the host still needs."))
         else:
             text = _reason_text(details)
         self.err.show_err(error, details=details, text2=text or None)
@@ -1246,7 +1291,7 @@ class vmmBlueVMSetup(vmmGObjectUI):
             self._confirm_start(check, gate, host_changed)
             return
 
-        self._show_blocking(gate.blocking)
+        self._show_blocking(gate.blocking, gate.access_problems)
         self._scroll_to_top()
         self.err.val_err(
             _("The VM cannot start yet."),
@@ -1289,27 +1334,74 @@ class vmmBlueVMSetup(vmmGObjectUI):
                 _("blueVM could not start the VM"),
                 _start_vm,
                 [check.uuid, gate, checked],
-                functools.partial(self._started, check.uuid),
+                functools.partial(self._started, check.guest),
                 "setup-start",
             )
         )
 
-    def _started(self, uuid, result):
+    def _started(self, guest, result):
         # Without events from libvirt the connection would see the running
         # VM only with its next regular poll. Of a VM that it knows, a tick
         # reads the state only together with the statistics.
         self.conn.schedule_priority_tick(pollvm=True, stats_update=True)
-        # The console opens last and has the keyboard: Windows Setup waits
-        # only a few seconds for a key
         self._show_notices(result.notices)
-        self._open_console(uuid)
+        if provisioning.has_emulated_display(guest):
+            # The console opens last and has the keyboard: Windows Setup
+            # waits only a few seconds for a key
+            self._open_console(guest.uuid)
 
     #################
     # Other actions #
     #################
 
+    def _fix_access_clicked_cb(self, src_ignore):
+        uuid = self._uuid
+        problems = self._access_problems
+        # The question of the wizard. Here nothing asks by itself, so there is
+        # no question to switch off, and no other file to choose either.
+        conf = wizard.access_fix_confirmation(problems, ())
+        conf.checkbox = None
+        response, _checked = self._confirm(conf)
+        if not response:
+            return
+        self._run_action(
+            _Worker(
+                _("Changing the folder permissions..."),
+                _("blueVM could not change the folder permissions"),
+                _fix_access,
+                [uuid, problems],
+                self._access_fixed,
+                "setup-fix-access",
+            )
+        )
+
+    def _access_fixed(self, result):
+        if not result.errors:
+            return
+        folders = sorted(result.errors)
+        command = ["sudo", "setfacl", "--modify", "user:%s:x" % result.user] + folders
+        self.err.show_err(
+            _("blueVM could not open every folder for QEMU."),
+            details="\n\n".join(
+                [
+                    _("Run this in a terminal:"),
+                    " ".join(shlex.quote(word) for word in command),
+                    "\n".join("%s: %s" % (folder, result.errors[folder]) for folder in folders),
+                ]
+            ),
+            text2=_(
+                "Open Details and run the command there in a terminal. Then start the VM on this "
+                "page."
+            ),
+        )
+
     def _console_clicked_cb(self, src_ignore):
-        self._open_console(self._uuid)
+        loaded = self._loaded
+        if not loaded.view.console_after_start:
+            response, _checked = self._confirm(provisioning.console_confirmation(loaded.guest))
+            if not response:
+                return
+        self._open_console(loaded.uuid)
 
     def _force_off_clicked_cb(self, src_ignore):
         loaded = self._loaded
@@ -1405,7 +1497,21 @@ class vmmBlueVMSetup(vmmGObjectUI):
                 _("This may remain on the host: %(items)s")
                 % {"items": ", ".join(result.may_remain)}
             )
-        self._show_notices(notices)
+        if not result.access_fix_text:
+            self._show_notices(notices)
+            return
+        opened = _(
+            "QEMU can still search the folders that Fix Permissions opened. Open Details for the "
+            "commands that undo this."
+        )
+        # The dialog of _show_notices() would cut the commands and break their lines
+        self.err.show_err(
+            notices[0],
+            details=_paragraphs(*result.access_fix_text, *notices),
+            text2=_paragraphs(*notices[1:], opened),
+            dialog_type=Gtk.MessageType.INFO,
+            modal=False,
+        )
 
     ################
     # UI listeners #

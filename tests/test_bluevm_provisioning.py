@@ -11,17 +11,20 @@ under tmp_path are used; static fixture domains are never changed.
 """
 
 import dataclasses
+import io
 import logging
 import os
 import re
 import stat
 import subprocess
 import sys
+import types
 import xml.etree.ElementTree as ET
 
 import libvirt
 import pytest
 
+from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from tests.bluevm_testutil import (
@@ -54,8 +57,8 @@ from tests.bluevm_testutil import (
 from tests.bluevm_testutil import xml_backend_fixture  # noqa: F401  # pylint: disable=unused-import
 
 from virtinst import DeviceDisk, Guest, StoragePool, StorageVolume
-from virtinst.bluevm import hostcheck, provisioning
-from virtinst.bluevm.detect import PCIAddress
+from virtinst.bluevm import hooks, hostcheck, provisioning, qemuhook
+from virtinst.bluevm.detect import PCIAddress, read_pci_devices
 from virtinst.bluevm.hostcheck import (
     STATUS_ERROR,
     STATUS_INFO,
@@ -63,6 +66,7 @@ from virtinst.bluevm.hostcheck import (
     STATUS_WARNING,
     CheckResult,
 )
+from virtinst.bluevm.hostfs import HostFS
 from virtinst.bluevm.profile import BLUEVM_XMLNS, build_guest, parse_guest
 from virtinst.bluevm.provisioning import (
     ACTION_CONSOLE,
@@ -122,6 +126,7 @@ from virtinst.bluevm.provisioning import (
     UNDEFINE_REDUCED,
     VALUE_DONE,
     AccessFix,
+    AccessProblem,
     ActionError,
     CreatedVolume,
     FinalizationPlan,
@@ -139,6 +144,7 @@ from virtinst.bluevm.provisioning import (
     apply_finalization,
     apply_plan,
     boot_vga_state,
+    console_confirmation,
     describe_finalization,
     device_keys,
     discard_vm,
@@ -152,6 +158,7 @@ from virtinst.bluevm.provisioning import (
     force_off_confirmation,
     gpu_handoff_text,
     has_emulated_display,
+    hook_reason,
     hostdev_address,
     hugepage_status,
     is_finalized,
@@ -200,6 +207,8 @@ IGPU_AUDIO = "0000:0a:00.1"
 NVME = "0000:02:00.0"
 USB = "0000:05:00.0"
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_NO_VIDEO = '<model type="none"/>'
 
 _INACTIVE = libvirt.VIR_DOMAIN_XML_INACTIVE
 _SECURE = libvirt.VIR_DOMAIN_XML_INACTIVE | libvirt.VIR_DOMAIN_XML_SECURE
@@ -410,6 +419,20 @@ def _copy_static(conn, name, new_name, new_uuid):
     xml = _replace_once(xml, "<name>%s</name>" % name, "<name>%s</name>" % new_name)
     xml = _replace_once(xml, "<uuid>%s</uuid>" % STATIC_UUIDS[name], "<uuid>%s</uuid>" % new_uuid)
     return conn.defineXML(xml)
+
+
+def _checker(closed=None, asked=None):
+    """
+    A stand-in for DeviceDisk.check_path_search: ``closed`` maps a path to
+    the folders that QEMU cannot search, and ``asked`` gets every path
+    """
+
+    def check(_conn, path):
+        if asked is not None:
+            asked.append(path)
+        return types.SimpleNamespace(user="qemu", uid=107, fixlist=(closed or {}).get(path, []))
+
+    return check
 
 
 def _hostdev_xml(address, managed=True):
@@ -1181,9 +1204,51 @@ def test_bluevm_provisioning_start_running_refused(monkeypatch):
     assert vm.read() == vm.record
 
 
+def test_bluevm_provisioning_store_start_error():
+    """
+    gui-19: a VM that runs was started since the error of a start, for
+    example in the main window. The next write forgets that error.
+    """
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    failed = vm.record.with_error(ACTION_START, "earlier", NOW)
+    write_record(conn, vm.dom, failed, now=NOW)
+
+    def answer(record):
+        return record.with_step("boot-from-dvd", VALUE_DONE, NOW)
+
+    # Shut off it stays, whatever else is stored
+    assert update_record(conn, vm.dom, answer, now=LATER).last_error == failed.last_error
+    assert vm.read().last_error == failed.last_error
+    vm.dom.create()
+    assert update_record(conn, vm.dom, answer, now=LATER).last_error is None
+    assert vm.read().last_error is None
+    assert record_from_xml(_record_text(vm.dom, _LIVE)).last_error is None
+
+    # The VM runs in spite of the error of another action
+    other = vm.record.with_error(ACTION_FORCE_OFF, "later", NOW)
+    write_record(conn, vm.dom, other, now=LATER)
+    assert vm.read().last_error == other.last_error
+
+
 ############
 # evaluate #
 ############
+
+
+@pytest.mark.parametrize(
+    "action",
+    provisioning._ERROR_ACTIONS,  # pylint: disable=protected-access
+)
+def test_bluevm_provisioning_evaluate_last_error(action):
+    """gui-19: the page shows no error of a start while the VM runs"""
+    conn = wizard_conn()
+    guest, record = _install_guest(conn)
+    record = record.with_error(action, "earlier", NOW)
+    assert evaluate(guest, record, STATE_SHUTOFF, False).last_error == record.last_error
+    for state in (STATE_RUNNING, STATE_PAUSED):
+        shown = evaluate(guest, record, state, True).last_error
+        assert shown == (None if action == ACTION_START else record.last_error)
 
 
 def test_bluevm_provisioning_evaluate_first_start():
@@ -1255,6 +1320,19 @@ def test_bluevm_provisioning_evaluate_walk(looking_glass):
     assert ("lg-host" in ids) == looking_glass
     assert ("test-clipboard" in ids) == looking_glass
     assert ("monitor" in ids) == (not looking_glass)
+
+
+@pytest.mark.parametrize("mode", [DISPLAY_LG, DISPLAY_DIRECT])
+def test_bluevm_provisioning_driver_steps(mode):
+    """gui-22: the steps that install a driver say where it is, not only what"""
+    helps = {definition.step_id: definition.help_text for definition in step_definitions(mode)}
+    assert helps["guest-tools"] == (
+        "In Windows, open the DVD drive virtio-win in Explorer and run virtio-win-guest-tools.exe."
+    )
+    assert helps["nvidia-driver"] == (
+        "In Windows, download the driver for your card from nvidia.com and install it. Device "
+        "Manager then shows the GPU without an error."
+    )
 
 
 def test_bluevm_provisioning_evaluate_going_back():
@@ -1524,7 +1602,7 @@ def test_bluevm_provisioning_evaluate_result_wording():
     view = evaluate(final, one, STATE_SHUTOFF, False)
     assert view.current_stage == STAGE_DONE
     assert view.open_items == ["Virtualization-based security: off"]
-    assert "but 1 item is not working yet:" in view.result_text
+    assert "but 1 item is not confirmed as working:" in view.result_text
     assert "Setup finished" not in view.result_text
 
     four = (
@@ -1539,9 +1617,20 @@ def test_bluevm_provisioning_evaluate_result_wording():
         "Sound: not tested",
         "A game or 3D application runs on the NVIDIA GPU: not working",
     ]
-    assert "but 4 items are not working yet:" in view.result_text
+    assert "but 4 items are not confirmed as working:" in view.result_text
     assert "\n- Sound: not tested" in view.result_text
     assert "Setup finished" not in view.result_text
+
+    # gui-14: nobody has said that one of these does not work
+    open_ones = every.with_step("hvci", REPORT_UNKNOWN, NOW).with_step(
+        "test-audio", RESULT_SKIP, NOW
+    )
+    view = evaluate(final, open_ones, STATE_SHUTOFF, False)
+    assert view.result_text.split("\n\n")[0] == (
+        "All steps are answered, but 2 items are not confirmed as working:\n"
+        "- Memory integrity: unknown\n"
+        "- Sound: not tested"
+    )
 
 
 def test_bluevm_provisioning_evaluate_banner():
@@ -1605,9 +1694,21 @@ def test_bluevm_provisioning_evaluate_display_hint():
     view = evaluate(guest, record, STATE_RUNNING, True, live_guest=default)
     assert view.display_hint == "Looking Glass client: SPICE at 127.0.0.1, port 5902"
 
+    # What the VM runs with counts, and not what its next start will have
     final = _finalize(parse_guest(conn, xml), record)
     view = evaluate(final, record, STATE_RUNNING, True, live_guest=live)
-    assert "The console window stays black now" in view.display_hint
+    assert "console window" not in view.display_hint
+    dark = parse_guest(conn, _replace_once(live.get_xml(), '<model type="vga"/>', _NO_VIDEO))
+    view = evaluate(guest, record, STATE_RUNNING, True, live_guest=dark)
+    assert view.display_hint == (
+        "Looking Glass client: SPICE at 192.0.2.10, port 5900\n"
+        'The console window has no picture now and only says "Connecting to graphical console for '
+        'guest". Windows shows in the Looking Glass client.'
+    )
+    # The console window of virt-manager says it with the same text, and so
+    # in the same language
+    with open(os.path.join(REPO, "virtManager", "details", "console.py"), encoding="utf-8") as f:
+        assert '_("Connecting to graphical console for guest")' in f.read()
 
     assert evaluate(guest, record, STATE_SHUTOFF, False, live_guest=live).display_hint is None
     assert evaluate(guest, record, STATE_RUNNING, True).display_hint is None
@@ -1616,6 +1717,45 @@ def test_bluevm_provisioning_evaluate_display_hint():
     direct, direct_record = _install_guest(conn, looking_glass=False)
     view = evaluate(direct, direct_record, STATE_RUNNING, True, live_guest=live)
     assert view.display_hint is None
+
+
+def test_bluevm_provisioning_has_emulated_display():
+    """gui-13: the console has a picture with any video device but "none" """
+    conn = wizard_conn()
+    vga = "<video><model type='vga'/></video>"
+    none = "<video><model type='none'/></video>"
+    qxl = "<video><model type='qxl'/></video>"
+    for devices, expected in (
+        (vga, True),
+        (none, False),
+        (none + qxl, True),
+        (none + none, False),
+        ("", False),
+    ):
+        assert has_emulated_display(_mini_guest(conn, devices)) is expected, devices
+
+
+def test_bluevm_provisioning_console_after_start():
+    """
+    gui-13: the console opens after a start as long as the VM has an
+    emulated display. Without Looking Glass it always keeps one.
+    """
+    conn = wizard_conn()
+    for looking_glass in (True, False):
+        guest, record = _install_guest(conn, looking_glass)
+        assert evaluate(guest, record, STATE_SHUTOFF, False).console_after_start is True
+        final = _finalize(parse_guest(conn, guest.get_xml()), record)
+        view = evaluate(final, record, STATE_SHUTOFF, False)
+        assert view.console_after_start is not looking_glass
+        # While the VM runs, what it runs with counts
+        view = evaluate(final, record, STATE_RUNNING, True, live_guest=guest)
+        assert view.console_after_start is True
+        view = evaluate(guest, record, STATE_RUNNING, True, live_guest=final)
+        assert view.console_after_start is not looking_glass
+        assert evaluate(guest, record, STATE_RUNNING, True).console_after_start is True
+        # Also for a VM that blueVM only reads
+        view = evaluate(final, None, STATE_SHUTOFF, False)
+        assert view.console_after_start is not looking_glass
 
 
 def test_bluevm_provisioning_evaluate_read_only():
@@ -1683,6 +1823,14 @@ def test_bluevm_provisioning_access_fix_lines():
         "if 'ls -ld' shows that other users can search it now."
     ]
     assert not access_fix_lines(None)
+
+    # The Setup tab adds the folders that it opened later, each one once
+    more = [AccessFix("/home/user", "qemu"), AccessFix("/home/user/My ISOs", "qemu")]
+    both = fixed.with_access_fixes(more)
+    assert [fix.dir for fix in both.access_fixes] == ["/home/user/My ISOs", "/home/user"]
+    assert both.with_access_fixes(more) == both
+    assert [fix.dir for fix in fixed.access_fixes] == ["/home/user/My ISOs"]
+    assert record_from_xml(record_to_xml(both)) == both
 
 
 ##############################
@@ -1797,7 +1945,9 @@ def test_bluevm_provisioning_gate_media(tmp_path):
     assert "The Windows ISO /isos/Win11.iso is gone" in item.detail
     assert _item(gate.items, "start-media:sdb").status == STATUS_OK
     tree.write(local_iso)
-    gate = evaluate_start_gate(conn, local.dom, local.guest(), record, [], hostfs=tree.hostfs)
+    gate = evaluate_start_gate(
+        conn, local.dom, local.guest(), record, [], hostfs=tree.hostfs, checker=_checker()
+    )
     assert _item(gate.items, "start-media:sda").status == STATUS_OK
     # A local test connection without a HostFS cannot tell
     gate = evaluate_start_gate(conn, local.dom, local.guest(), record, [])
@@ -1822,6 +1972,147 @@ def test_bluevm_provisioning_gate_media(tmp_path):
     gate = evaluate_start_gate(conn, vm2.dom, vm2.guest(), vm2.record, [])
     assert not [item for item in gate.items if item.check_id == "start-media:sdb"]
     assert _item(gate.items, "start-media:sda").status == STATUS_OK
+
+
+def test_bluevm_provisioning_gate_access(tmp_path, monkeypatch):
+    """gui-10: the folders of every disk and DVD of the VM, before QEMU finds them closed"""
+    monkeypatch.setattr(hostcheck, "run_host_checks", _no_host_checks)
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    paths = [disk.get_source_path() for disk in vm.guest().devices.disk]
+    disk, windows, drivers = paths
+    assert (windows, drivers) == (WINDOWS_ISO, VIRTIO_WIN_ISO)
+    tree = FakeHostTree(tmp_path)
+    for address in (GPU, GPU_AUDIO):
+        tree.pci_device(address, driver="vfio-pci")
+    closed = {disk: ["/home/user", "/home/user/VMs"], windows: ["/home/user"], drivers: []}
+
+    def gate_with(checker):
+        return evaluate_start_gate(
+            conn, vm.dom, vm.guest(), vm.record, [], hostfs=tree.hostfs, checker=checker
+        )
+
+    # A file that is gone is no matter of permissions
+    asked = []
+    gate = gate_with(_checker(closed, asked))
+    assert not asked
+    assert gate.can_start
+    assert not gate.access_problems
+
+    for path in paths:
+        tree.write(path)
+    gate = gate_with(_checker(closed, asked))
+    assert asked == paths
+    assert [item.check_id for item in gate.blocking] == ["start-access:vda", "start-access:sda"]
+    for item, title, path, dirs in zip(
+        gate.blocking,
+        ["Disk vda", "DVD drive sda"],
+        [disk, windows],
+        ["/home/user, /home/user/VMs", "/home/user"],
+    ):
+        assert item.status == STATUS_ERROR
+        assert item.title == title
+        assert item.detail == (
+            "QEMU runs as user qemu and cannot open %s, because it may not search these folders: "
+            "%s." % (path, dirs)
+        )
+        assert item.advice == "Click Fix Permissions to let QEMU search these folders."
+    assert gate.access_problems == [
+        AccessProblem(disk, "qemu", ["/home/user", "/home/user/VMs"]),
+        AccessProblem(windows, "qemu", ["/home/user"]),
+    ]
+
+    # The start looks again: a folder can be closed since the question
+    wrapped = RecordingDomain(vm.dom)
+    shown = gate_with(_checker())
+    assert shown.can_start
+    assert not shown.access_problems
+    with pytest.raises(ActionError) as error:
+        start_vm(
+            conn,
+            wrapped,
+            vm.record,
+            shown,
+            hostfs=tree.hostfs,
+            checker=_checker(closed),
+            now=LATER,
+        )
+    assert error.value.message == "The VM cannot start yet."
+    assert "Disk vda: QEMU runs as user qemu and cannot open %s" % disk in error.value.details
+    assert not wrapped.calls
+    start_vm(
+        conn, vm.dom, vm.record, shown, hostfs=tree.hostfs, checker=_checker({}, asked), now=LATER
+    )
+    assert vm.dom.isActive()
+    assert asked == paths * 2
+
+
+def test_bluevm_provisioning_gate_access_hidden(tmp_path):
+    """
+    gui-10: a folder that keeps the user out too hides the VM's files, so
+    blueVM cannot look whether they exist. It still sees that this folder is
+    closed for QEMU, but nothing about the folders in it.
+    """
+    folder, inner = "/private", "/private/vms"
+    disk, iso = inner + "/win11.qcow2", folder + "/win11.iso"
+    conn = wizard_conn()
+    vm = _define_vm(
+        conn,
+        record=False,
+        edit=lambda xml: _replace_once(_replace_once(xml, EXISTING_DISK, disk), WINDOWS_ISO, iso),
+    )
+    record = write_record(conn, vm.dom, new_record(vm.guest(), now=NOW), now=NOW)
+    tree = FakeHostTree(tmp_path)
+    for address in (GPU, GPU_AUDIO):
+        tree.pci_device(address, driver="vfio-pci")
+    tree.write(disk)
+    tree.write(iso)
+    hidden = HostFS(tree.root, deny=[(folder, "dir")])
+
+    def gate_with(closed):
+        return evaluate_start_gate(
+            conn, vm.dom, vm.guest(), record, [], hostfs=hidden, checker=_checker(closed)
+        )
+
+    # The check of upstream calls every folder closed that the user cannot look at
+    gate = gate_with({disk: [folder, inner], iso: [folder]})
+    assert [item.check_id for item in gate.blocking] == ["start-access:vda", "start-access:sda"]
+    assert gate.access_problems == [
+        AccessProblem(disk, "qemu", [folder, inner]),
+        AccessProblem(iso, "qemu", [folder]),
+    ]
+    # Nobody but root knows whether the ISO is gone
+    assert _item(gate.items, "start-media:sda").status == STATUS_INFO
+
+    # It still says so after QEMU got access, and that must not block the start for ever
+    gate = gate_with({disk: [inner]})
+    assert gate.can_start
+    assert not gate.access_problems
+    text = (
+        "Not checked: DVD drive sda. blueVM may not look into the folder of /private/win11.iso, "
+        "so it cannot tell whether the file is there."
+    )
+    assert text in start_confirmation(vm.guest(), None, gate).details
+
+
+def test_bluevm_provisioning_gate_access_not_checked():
+    """gui-10: without the files of this computer nothing is asked"""
+    asked = []
+    for conn, hostfs in ((wizard_conn(), None), (wizard_conn(VARIANT_REMOTE), RecordingHostFS())):
+        vm = _define_vm(conn)
+        closed = {disk.get_source_path(): ["/home/user"] for disk in vm.guest().devices.disk}
+        gate = evaluate_start_gate(
+            conn,
+            vm.dom,
+            vm.guest(),
+            vm.record,
+            [],
+            hostfs=hostfs,
+            checker=_checker(closed, asked),
+        )
+        assert not asked
+        assert not gate.access_problems
+        assert not [item for item in gate.items if item.check_id.startswith("start-access")]
 
 
 @pytest.mark.usefixtures("xml_backend")
@@ -1963,6 +2254,13 @@ def test_bluevm_provisioning_gate_pci_functions(tmp_path, functions, check_id, s
             assert "at boot" not in found.detail, found.check_id
 
 
+_CARD = "NVIDIA GeForce RTX 3070 Ti (0000:01:00)"
+_BIND = (
+    "Run 'sudo bluevm-host setup-vfio' in a terminal, then restart the computer. The blueVM guide "
+    "explains the step in 'Prepare the GPU for the VM'."
+)
+
+
 def test_bluevm_provisioning_gate_pci_details(tmp_path):
     conn = wizard_conn()
     tree = FakeHostTree(tmp_path)
@@ -1977,11 +2275,12 @@ def test_bluevm_provisioning_gate_pci_details(tmp_path):
     assert _item(items, "start-hostdev:invalid").status == STATUS_ERROR
     item = _item(items, "start-gpu-driver:" + GPU)
     assert "The host driver nouveau uses the GPU function 0000:01:00.0" in item.detail
-    assert item.title == "PCI device 0000:01:00.0"
+    assert item.title == _CARD
     assert item.advice.startswith(
         "The host driver nouveau uses the NVIDIA card. Before the VM can start"
     )
     igpu = _item(items, "start-hostdev:" + IGPU)
+    assert igpu.title == "PCI device 0000:0a:00.0"
     assert "The host driver amdgpu uses 0000:0a:00.0 (PCI class 0x030000)" in igpu.detail
     assert "Remove it in the VM details." in igpu.detail
     assert igpu.advice is None
@@ -2003,6 +2302,162 @@ def test_bluevm_provisioning_gate_pci_details(tmp_path):
     assert _item(items, "start-hostdev:" + GPU_AUDIO).status == STATUS_INFO
 
 
+@pytest.mark.parametrize(
+    ("driver", "audio_driver", "managed", "details"),
+    [
+        (
+            "nouveau",
+            "snd_hda_intel",
+            False,
+            [
+                "The host driver nouveau uses 0000:01:00.0, and libvirt does not take it for this "
+                "VM.",
+                "The host driver snd_hda_intel uses 0000:01:00.1, and libvirt does not take it for "
+                "this VM.",
+            ],
+        ),
+        (
+            "nouveau",
+            "vfio-pci",
+            True,
+            [
+                "The host driver nouveau uses the GPU function 0000:01:00.0. libvirt would unbind "
+                "it when the VM starts, and doing that while the desktop runs can freeze the host.",
+            ],
+        ),
+        (
+            "",
+            "",
+            False,
+            [
+                "libvirt does not bind 0000:01:00.0 to vfio-pci for this VM.",
+                "libvirt does not bind 0000:01:00.1 to vfio-pci for this VM.",
+            ],
+        ),
+    ],
+    ids=["unmanaged", "managed", "no-driver"],
+)
+def test_bluevm_provisioning_gate_card(tmp_path, driver, audio_driver, managed, details):
+    """gui-9: the start check names the card and the command, and does it once for all functions"""
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    tree = FakeHostTree(tmp_path)
+    tree.fixture_device(GPU, driver, "0")
+    tree.fixture_device(GPU_AUDIO, audio_driver)
+    tree.fixture_device(USB, "xhci_hcd")
+    guest = vm.guest()
+    for hostdev in guest.devices.hostdev:
+        hostdev.managed = managed
+
+    def errors(results=()):
+        gate = evaluate_start_gate(
+            conn, vm.dom, guest, vm.record, list(results), hostfs=tree.hostfs, checker=_checker()
+        )
+        return [item for item in gate.blocking if item.check_id.endswith((GPU, GPU_AUDIO))]
+
+    items = errors()
+    assert [item.detail for item in items] == details
+    assert {(item.title, item.advice) for item in items} == {(_CARD, _BIND)}
+    # The Host Check knows better, for example which card to name
+    binding = CheckResult("gpu-binding:" + GPU, STATUS_WARNING, "GPU", "x", "Run the step.")
+    assert all(item.advice.endswith(": Run the step.") for item in errors([binding]))
+
+
+@pytest.mark.parametrize(
+    ("name", "title"),
+    [
+        ("GA104 [GeForce RTX 3070 Ti]", _CARD),
+        ("GeForce RTX Graphics", "NVIDIA GeForce RTX Graphics (0000:01:00)"),
+        (None, "NVIDIA 10de:2482 (0000:01:00)"),
+        # libvirt does not list the card
+        ("", "PCI device 0000:01:00.1"),
+    ],
+    ids=["box", "one-name", "no-name", "not-listed"],
+)
+def test_bluevm_provisioning_gate_card_name(tmp_path, monkeypatch, name, title):
+    """gui-9: the name on the box of the card, also for its audio function"""
+    conn = wizard_conn()
+    tree = FakeHostTree(tmp_path)
+    tree.fixture_device(GPU, "vfio-pci", "0")
+    tree.fixture_device(GPU_AUDIO, "snd_hda_intel")
+    devices = read_pci_devices(conn)
+    gpu = devices[PCIAddress.from_string(GPU)]
+    if name == "":
+        del devices[gpu.address]
+    else:
+        gpu.product_name = name
+    monkeypatch.setattr(provisioning, "read_pci_devices", lambda _conn: devices)
+    guest = _mini_guest(conn, _hostdev_xml(GPU, False) + _hostdev_xml(GPU_AUDIO, False))
+    items = readiness_items(conn, guest, [], hostfs=tree.hostfs)
+    assert _item(items, "start-hostdev:" + GPU_AUDIO).title == title
+
+
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_provisioning_gate_card_user(variant):
+    """
+    gui-18: libvirt refuses a start while another VM runs with the card, and
+    nothing said which VM that is
+    """
+    conn = wizard_conn(variant)
+    vm = _define_vm(conn)
+    card = _hostdev_xml(GPU) + _hostdev_xml(GPU_AUDIO)
+    user = _define_other_vm(conn, card, name="win11-b")
+
+    def users():
+        gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, [])
+        return [item for item in gate.items if item.check_id.startswith("start-card-user:")]
+
+    # It has the card, but it does not run with it
+    assert users() == []
+    user.create()
+    # Once for the card, not once for each of its functions
+    [item] = users()
+    assert item == GateItem(
+        "start-card-user:" + GPU,
+        STATUS_ERROR,
+        _CARD,
+        "The VM win11-b uses this card and runs now. Shut it down first.",
+    )
+    # The VM itself is no other VM
+    vm.dom.create()
+    assert len(users()) == 1
+    user.destroy()
+    assert users() == []
+    # One function is enough, and each VM that has one is named
+    for name, uuid, address in (("win11-b", OTHER_UUID, GPU), ("win11-c", COPY_UUID, GPU_AUDIO)):
+        xml = _other_vm_xml(_hostdev_xml(address), name).replace(OTHER_UUID, uuid)
+        conn.defineXML(xml).create()
+    assert sorted(item.detail for item in users()) == [
+        "The VM win11-b uses this card and runs now. Shut it down first.",
+        "The VM win11-c uses this card and runs now. Shut it down first.",
+    ]
+
+
+def test_bluevm_provisioning_gate_card_user_others(monkeypatch):
+    """gui-18: a VM that runs with another device, or is gone meanwhile, does not count"""
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    other = _define_other_vm(conn, _hostdev_xml(USB), running=True)
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, [])
+    assert "start-card-user:" not in " ".join(item.check_id for item in gate.items)
+
+    other.destroy()
+    _define_other_vm(conn, _hostdev_xml(GPU_AUDIO), running=True)
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, [])
+    # One function is enough
+    assert _item(gate.items, "start-card-user:" + GPU_AUDIO).status == STATUS_ERROR
+    describe = libvirt.virDomain.XMLDesc
+
+    def gone(dom, *args):
+        if dom.name() == OTHER_VM:
+            raise libvirt_error(libvirt.VIR_ERR_NO_DOMAIN, "no domain")
+        return describe(dom, *args)
+
+    monkeypatch.setattr(libvirt.virDomain, "XMLDesc", gone)
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, [])
+    assert "start-card-user:" not in " ".join(item.check_id for item in gate.items)
+
+
 def test_bluevm_provisioning_gpu_handoff_text():
     iommu = CheckResult(hostcheck.CHECK_GPU_IOMMU_PREFIX + GPU, STATUS_OK, "GPU", "ready", "advice")
     binding = CheckResult("gpu-binding:" + GPU, STATUS_WARNING, "GPU", "x", "Run the step.")
@@ -2017,6 +2472,9 @@ def test_bluevm_provisioning_gpu_handoff_text():
     assert "run 'sudo bluevm-host setup-vfio' in a terminal on the host" in guide
     assert "'Prepare the GPU for the VM'" in guide
     assert gpu_handoff_text(None, "not an address", "") == guide
+    # The start check names the driver itself (gui-9)
+    assert gpu_handoff_text([iommu, other], GPU, "nouveau", created=True) == _BIND
+    assert gpu_handoff_text([binding], GPU, "nouveau", created=True) == text
 
 
 def test_bluevm_provisioning_gate_remote_reads_nothing(monkeypatch):
@@ -2068,12 +2526,50 @@ def test_bluevm_provisioning_gate_hugepages(tmp_path, free, reserved, status):
     guest = _mini_guest(conn, hugepages=True, memory_kib=24 * 1024 * 1024)
     item = _item(readiness_items(conn, guest, [], hostfs=tree.hostfs), "start-hugepages")
     assert item.status == status
-    assert "the VM needs 24 GiB" in item.detail
-    command = "'sudo bluevm-host hugepages alloc --gib 24' on the host"
-    assert (command in item.detail) == (status == STATUS_WARNING)
+    assert "the VM needs 24 GiB." in item.detail
+    # gui-4: right with and without the hook, which only root can see
+    text = (
+        " The blueVM hook reserves them when the VM starts. If it is not installed yet, run "
+        "'sudo bluevm-host install-hooks' once."
+    )
+    assert item.detail.endswith(text) == (status == STATUS_WARNING)
     hook = CheckResult(CHECK_HOOK, STATUS_OK, "Hook", "installed")
     item = _item(readiness_items(conn, guest, [hook], hostfs=tree.hostfs), "start-hugepages")
     assert item.status == (STATUS_OK if status == STATUS_OK else STATUS_INFO)
+    assert "install" not in item.detail
+
+
+@pytest.mark.parametrize("state", ["missing", "installed", "old", "unknown"])
+def test_bluevm_provisioning_gate_hugepages_hook(tmp_path, state):
+    """gui-4: what the check of the hook as root says decides the text"""
+    conn = wizard_conn()
+    env = fakes.make_env(tmp_path / "host", euid=1000 if state == "unknown" else 0)
+    build = fakes.SysfsBuilder(env.root, env)
+    path = os.path.join(REPO, "virtinst", "bluevm", "qemuhook.py")
+    with open(path, "rb") as f:
+        data = f.read()
+    if state in ("installed", "old"):
+        build.write(hooks.HOOK_PATH, data + (b"# old\n" if state == "old" else b""), 0o755)
+    elif state == "unknown":
+        build.mkdir("/etc/libvirt", 0o700)
+    results = hooks.check_hook(env, None)
+    tree = FakeHostTree(tmp_path / "tree")
+    guest = _mini_guest(conn, hugepages=True, memory_kib=24 * 1024 * 1024)
+    item = _item(readiness_items(conn, guest, results, hostfs=tree.hostfs), "start-hugepages")
+    start = (
+        "The host has 0 bytes free in huge pages; the VM needs 24 GiB. The blueVM hook reserves "
+        "them when the VM starts"
+    )
+    if state == "missing":
+        assert (item.status, item.detail) == (STATUS_ERROR, start + ", but it is not installed.")
+        assert item.advice == "Run 'sudo bluevm-host install-hooks' once in a terminal."
+    elif state == "installed":
+        assert (item.status, item.detail, item.advice) == (STATUS_INFO, start + ".", None)
+    else:
+        assert item.status == STATUS_WARNING
+        assert item.detail == (
+            start + ". If it is not installed yet, run 'sudo bluevm-host install-hooks' once."
+        )
 
 
 def test_bluevm_provisioning_gate_hugepages_sources(tmp_path, monkeypatch):
@@ -2088,9 +2584,16 @@ def test_bluevm_provisioning_gate_hugepages_sources(tmp_path, monkeypatch):
     assert "blueVM counts 2 MiB pages here." in item.detail
     assert pages.calls == [([2048], 0, 1)]
     assert hugepage_status(conn) == HugepageStatus(2048, 7, "freepages")
-    # bluevm-host reserves whole GiB: never less than the VM needs
-    more = _mini_guest(conn, hugepages=True, memory_kib=24 * 1024 * 1024 + 2048)
-    assert "alloc --gib 25'" in _item(readiness_items(conn, more, []), "start-hugepages").detail
+    # blueVM installs its hook on this computer only: a remote host needs the
+    # pages first, in whole GiB, and never less than the VM needs
+    remote = wizard_conn(VARIANT_REMOTE)
+    for more, gib in ((0, 24), (2048, 25)):
+        guest = _mini_guest(remote, hugepages=True, memory_kib=24 * 1024 * 1024 + more)
+        item = _item(readiness_items(remote, guest, []), "start-hugepages")
+        assert item.status == STATUS_WARNING
+        assert "'sudo bluevm-host hugepages alloc --gib %d' on the host" % gib in item.detail
+        assert "hook" not in item.detail
+    guest = _mini_guest(conn, hugepages=True, memory_kib=24 * 1024 * 1024)
 
     # Every NUMA cell of getInfo() counts: 100 + 101 free pages in two cells
     info = list(conn.getInfo())
@@ -2125,6 +2628,143 @@ def test_bluevm_provisioning_gate_hugepages_sources(tmp_path, monkeypatch):
     )
     assert item.status == STATUS_OK
     assert item.detail == "The VM does not use huge pages."
+
+
+_GIB = 1024 * 1024
+
+
+def _memory_host(tmp_path, total, available, free_pages=0):
+    """A HostEnv with these sizes in KiB and this many free huge pages of 2 MiB"""
+    env = fakes.make_env(tmp_path)
+    build = fakes.SysfsBuilder(env.root, env)
+    build.mkdir("/run")
+    build.meminfo(total, available)
+    build.hugepage_pool(2048, free_pages, free_pages)
+    return env
+
+
+@pytest.mark.parametrize("free_pages", [0, 1, 6144, 12287, 12288, 20000])
+@pytest.mark.parametrize(("total", "available"), [(0, 0), (-1, 0), (0, -1), (0, -2049), (-1, -1)])
+def test_bluevm_provisioning_gate_memory(tmp_path, total, available, free_pages):
+    """
+    gui-4: with the numbers around both limits, the gate says beforehand
+    exactly what the hook says when the VM starts
+    """
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    domain = qemuhook.parse_domain(vm.dom.XMLDesc(0))
+    # The least that a VM of 24 GiB starts with, without huge pages before
+    needs = 24 * _GIB + domain.overhead_kib
+    env = _memory_host(
+        tmp_path,
+        needs + qemuhook.HOST_MIN_KIB + total,
+        needs + qemuhook.MIN_AVAILABLE_AFTER_KIB + available,
+        free_pages,
+    )
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, [], hostfs=env.hostfs)
+    try:
+        qemuhook.prepare_pages(domain, env.pool_io, env.ledger, fakes.ListLog())
+        code = None
+    except qemuhook.HookError as e:
+        code = e.code
+    expected = {
+        None: [],
+        "low-memory": [("Memory", STATUS_WARNING)],
+        "host-too-small": [("Memory", STATUS_ERROR)],
+    }[code]
+    found = [item for item in gate.items if item.check_id == "start-memory"]
+    assert [(item.title, item.status) for item in found] == expected
+    # Each refusal happens here, and none where the numbers fit
+    if total < 0:
+        assert code == "host-too-small"
+    elif not available or free_pages >= 12288:
+        assert code is None
+    elif not free_pages:
+        assert code == "low-memory"
+
+
+def test_bluevm_provisioning_gate_memory_texts(tmp_path):
+    """gui-4: how much is needed and there, and a way out that works"""
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+
+    def item(name, total, available, guest=None):
+        env = _memory_host(tmp_path / name, total, available)
+        gate = evaluate_start_gate(
+            conn, vm.dom, guest or vm.guest(), vm.record, [], hostfs=env.hostfs
+        )
+        return _item(gate.items, "start-memory")
+
+    # The reference host, with a browser open
+    low = item("low", 32559108, 25 * _GIB)
+    assert low.detail == ("The start needs 26.6 GiB of free memory, and only 25.0 GiB is free now.")
+    assert low.advice == (
+        "Close applications, for example the web browser, or restart the computer. Otherwise the "
+        "start fails."
+    )
+    # One KiB is missing: the numbers differ all the same
+    domain = qemuhook.parse_domain(vm.dom.XMLDesc(0))
+    needs = 24 * _GIB + domain.overhead_kib + 2 * _GIB
+    low = item("least", 32559108, needs - 1)
+    assert low.detail == ("The start needs 26.6 GiB of free memory, and only 26.5 GiB is free now.")
+
+    small = item("small", 24 * _GIB - 200000, 20 * _GIB)
+    assert small.detail == (
+        "The VM needs 24.0 GiB of memory, and QEMU about 0.6 GiB more. This computer has 23.8 GiB "
+        "and must keep 4 GiB for itself, so the VM cannot start."
+    )
+    assert small.advice == (
+        "In the VM details under Memory, lower Current allocation and then Maximum allocation to "
+        "19456 MiB (19 GiB) or less."
+    )
+    # The hook takes that size, and no GiB more, also where one KiB decides
+    edge = 24 * _GIB + domain.overhead_kib
+    for total, fits in ((24 * _GIB - 200000, 19), (edge - 1, 19), (edge, 20)):
+        advice = item(str(total), total, 20 * _GIB).advice
+        assert advice.endswith(" to %d MiB (%d GiB) or less." % (fits * 1024, fits))
+        for gib, refusal in ((fits, None), (fits + 1, "host-too-small")):
+            numbers = qemuhook.capacity(
+                {"MemTotal": total, "MemAvailable": total},
+                qemuhook.Pool(0, 0, 0, 0, 0),
+                qemuhook.pages_needed(gib * _GIB, 2048),
+                2048,
+                domain.overhead_kib,
+            )
+            assert numbers["refusal"] == refusal
+    # No size fits
+    assert item("tiny", 4 * _GIB, 3 * _GIB).advice is None
+
+
+def test_bluevm_provisioning_gate_memory_unknown(tmp_path):
+    """gui-4: without a number of the hook's rule the gate says nothing about it"""
+
+    def items(conn, guest, tree):
+        gate = evaluate_start_gate(conn, vm.dom, guest, vm.record, [], hostfs=tree.hostfs)
+        return [item for item in gate.items if item.check_id == "start-memory"]
+
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    tree = FakeHostTree(tmp_path)
+    # Both numbers are too small for the VM
+    full = "MemTotal: 1024 kB\nMemAvailable: 1024 kB\nHugepagesize: 2048 kB\n"
+    tree.write("/proc/meminfo", full)
+    assert len(items(conn, vm.guest(), tree)) == 1
+    for name in ("MemTotal", "MemAvailable", "Hugepagesize"):
+        tree.write("/proc/meminfo", full.replace(name, "Other"))
+        assert not items(conn, vm.guest(), tree)
+    tree.write("/proc/meminfo", full)
+    # The hook looks at no VM without huge pages
+    assert not items(conn, _mini_guest(conn), tree)
+    # Pages of another size, whose pool this is not
+    guest = vm.guest()
+    xml = _replace_once(
+        guest.get_xml(), "<hugepages/>", "<hugepages><page size='1' unit='G'/></hugepages>"
+    )
+    assert not items(conn, parse_guest(conn, xml), tree)
+    # Another computer
+    remote = wizard_conn(VARIANT_REMOTE)
+    vm = _define_vm(remote)
+    assert not items(remote, vm.guest(), tree)
 
 
 def test_bluevm_provisioning_meminfo_and_boot_vga(tmp_path):
@@ -2285,6 +2925,10 @@ def test_bluevm_provisioning_gate_signature():
     assert gate.signature() == StartGate([info, warning, ok]).signature()
     assert gate.signature() != StartGate([ok, warning]).signature()
     assert gate.signature() != StartGate([ok, warning, info], needs_ack=True).signature()
+    # The memory in use changes from one second to the next: no reason to ask
+    # again, because the hook looks at it when the VM starts
+    memory = GateItem("start-memory", STATUS_WARNING, "Memory", "x")
+    assert gate.signature() == StartGate([ok, warning, info, memory]).signature()
     assert StartGate([ok, error]).blocking == [error]
     assert not StartGate([ok, error]).can_start
 
@@ -2309,7 +2953,9 @@ def test_bluevm_provisioning_start_blocked(monkeypatch):
     with pytest.raises(ActionError) as error:
         start_vm(conn, wrapped, vm.record, gate, now=LATER)
     assert error.value.message == "The VM cannot start yet."
-    assert "isolated" in error.value.details
+    problem, hint = error.value.details.split("\n\n")
+    assert problem.startswith("Virtual network 'isolated': ")
+    assert hint == "The Setup tab lists what keeps the VM from starting, and how to fix it."
     assert not wrapped.calls
     assert not vm.dom.isActive()
     assert vm.read() == vm.record
@@ -2457,8 +3103,8 @@ def test_bluevm_provisioning_start_failed(monkeypatch):
     with pytest.raises(ActionError) as error:
         start_vm(conn, failing, vm.record, gate, now=LATER)
     assert error.value.message == "The VM did not start."
-    assert "synthetic start failure" in error.value.details
-    assert "Run the Host Check again" in error.value.details
+    # gui-5: the Host Check found nothing, so no text sends the user there
+    assert error.value.details == "synthetic start failure"
     assert not vm.dom.isActive()
     stored = vm.read()
     assert stored.last_error.action == ACTION_START
@@ -2481,6 +3127,110 @@ def test_bluevm_provisioning_start_failed(monkeypatch):
         error.value.details
     )
     assert vm.read() == stored
+
+
+@pytest.mark.parametrize(
+    ("results", "expected"),
+    [
+        ([], False),
+        ([("kvm", STATUS_OK), ("nested", STATUS_INFO)], False),
+        ([("iommu", STATUS_WARNING)], True),
+        # A status of a newer check
+        ([("iommu", "fatal")], True),
+        # A GPU that this VM does not have
+        ([("gpu-iommu:0000:04:00.0", STATUS_WARNING)], False),
+        ([("gpu-iommu:" + GPU, STATUS_WARNING)], True),
+    ],
+)
+def test_bluevm_provisioning_start_failed_next_step(monkeypatch, results, expected):
+    """
+    gui-5: after a failed start the text names the Host Check page only when
+    that page shows more than OK and information about this VM. The gate has
+    a warning of its own each time, which that page does not show.
+    """
+    results = [CheckResult(check_id, status, "Title", "x") for check_id, status in results]
+    monkeypatch.setattr(hostcheck, "run_host_checks", lambda _conn, **_kwargs: results)
+    conn = wizard_conn()
+    vm = _define_vm(conn, steps=[STEP_START_INSTALL])
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, results)
+    assert "start-hugepages" in [item.check_id for item in gate.warnings]
+    failing = FailingDomain(vm.dom, "create", libvirt_error(message="synthetic start failure"))
+    with pytest.raises(ActionError) as error:
+        start_vm(conn, failing, vm.record, gate, now=LATER)
+    text = "synthetic start failure"
+    assert vm.read().last_error.text == text
+    if expected:
+        text += "\n\nThe Host Check page shows what the host still needs."
+    assert error.value.details == text
+
+
+# What libvirt puts before the text of a hook that refuses (FASE4 F4.5)
+_HOOK_FAILED = (
+    "Hook script execution failed: internal error: Child process (LC_ALL=C PATH=/usr/bin HOME=/ "
+    "USER=root LOGNAME=root /etc/libvirt/hooks/qemu.d/bluevm win11-nvidia prepare begin -) "
+    "unexpected exit status 1: "
+)
+
+
+def test_bluevm_provisioning_hook_reason():
+    """gui-3: only what the hook says, up to the end of its line"""
+    assert hook_reason(None) is None
+    assert hook_reason("") is None
+    assert hook_reason("operation failed: no QEMU") is None
+    assert hook_reason(_HOOK_FAILED + "blueVM hook: \nmore") is None
+    assert hook_reason(_HOOK_FAILED + "blueVM hook: it is full.\nblueVM hook: no") == "It is full."
+    # An error may have more fields than its message names
+    fields = dict.fromkeys(re.findall(r"{(\w+)}", str(qemuhook.MESSAGES)), "a\nb")
+    for code in qemuhook.MESSAGES:
+        message = qemuhook.HookError(code, **fields).message()
+        reason = hook_reason(_HOOK_FAILED + "blueVM hook: %s\n" % message)
+        assert reason == message[0].upper() + message[1:]
+
+
+def test_bluevm_provisioning_start_refused_by_hook(tmp_path, monkeypatch, capsys):
+    """
+    gui-3, gui-5: the real hook refuses. The record gets its sentence alone,
+    and the details the whole text of libvirt. The hook says what to do, so
+    nothing sends the user to the Host Check, whatever that found.
+    """
+    results = [CheckResult(hostcheck.CHECK_IOMMU, STATUS_WARNING, "IOMMU", "x")]
+    monkeypatch.setattr(hostcheck, "run_host_checks", lambda _conn, **_kwargs: results)
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    env = _memory_host(tmp_path, 32559108, 20 * _GIB)
+    xml = _strip_devices(vm.dom.XMLDesc(0))
+    argv = ["qemu", "win11-nvidia", "prepare", "begin", "-"]
+    streams = {"io": env.pool_io, "ledger": env.ledger, "log": fakes.ListLog()}
+    assert qemuhook.run_hook(argv, io.BytesIO(xml.encode("utf-8")), **streams) == 1
+    printed = capsys.readouterr().err
+    assert printed.startswith("blueVM hook: ")
+    said = printed.removeprefix("blueVM hook: ").rstrip("\n")
+    failing = FailingDomain(
+        vm.dom, "createWithFlags", libvirt_error(message=_HOOK_FAILED + printed + "A second line")
+    )
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), vm.record, results)
+    with pytest.raises(ActionError) as error:
+        start_vm(conn, failing, vm.record, gate, now=LATER)
+    assert error.value.message == "The VM did not start."
+    assert error.value.details == _HOOK_FAILED + printed + "A second line"
+    reason = vm.read().last_error.text
+    assert reason == said[0].upper() + said[1:]
+    assert "VM 'win11-nvidia' needs " in reason
+
+    # The record cannot be written: the reason is still the first thing
+    both = RecordingDomain(
+        vm.dom,
+        fail={
+            "createWithFlags": libvirt_error(message=_HOOK_FAILED + printed),
+            "setMetadata": libvirt_error(message="synthetic metadata failure"),
+        },
+    )
+    with pytest.raises(ActionError) as error:
+        start_vm(conn, both, vm.record, gate, now=LATER)
+    assert hook_reason(error.value.details) == reason
+    assert error.value.details.endswith(
+        "blueVM could not save the error in its record: synthetic metadata failure"
+    )
 
 
 def test_bluevm_provisioning_started_record_write_failed(monkeypatch):
@@ -2546,6 +3296,11 @@ _FULL_UNDEFINE = (
     | libvirt.VIR_DOMAIN_UNDEFINE_CHECKPOINTS_METADATA
     | libvirt.VIR_DOMAIN_UNDEFINE_TPM
 )
+_DELETED = "The VM 'win11-nvidia' was deleted."
+_DISK_KEPT = (
+    "The disk %s was kept. To use it again, click New Windows VM and choose 'Use an existing disk "
+    "image file'."
+)
 
 
 @pytest.mark.parametrize("nvram", [False, True], ids=["no-nvram", "nvram"])
@@ -2561,7 +3316,8 @@ def test_bluevm_provisioning_discard_flags(nvram):
     assert result.undefined
     assert result.undefine_level == UNDEFINE_FULL
     assert not result.may_remain
-    assert not result.notices
+    assert result.notices == [_DELETED, _DISK_KEPT % EXISTING_DISK]
+    assert not result.access_fix_text
     assert _gone(conn, vm.uuid)
 
 
@@ -2627,6 +3383,56 @@ def test_bluevm_provisioning_discard_started_meanwhile():
     assert _volume_exists(conn, EXISTING_DISK)
 
 
+def test_bluevm_provisioning_discard_kept_disks():
+    """gui-12: the notice names each disk image of the VM that stays, and nothing else"""
+    more = (
+        "<disk type='file' device='disk'><source file='/bluevm-images/games.qcow2'/>"
+        "<target dev='vdb' bus='virtio'/></disk>"
+        "<disk type='block' device='disk'><source dev='/dev/sdb'/>"
+        "<target dev='vdc' bus='virtio'/></disk>"
+        "<disk type='file' device='cdrom'><target dev='sdd' bus='sata'/><readonly/></disk>"
+        "</devices>"
+    )
+    conn = wizard_conn()
+    vm = _define_vm(
+        conn,
+        created_volume=_created(conn, EXISTING_DISK),
+        edit=lambda xml: _replace_once(xml, "</devices>", more),
+    )
+    result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
+    assert result.volume_deleted
+    assert result.notices == [
+        _DELETED,
+        "blueVM deleted the volume %s." % EXISTING_DISK,
+        _DISK_KEPT % "/bluevm-images/games.qcow2",
+    ]
+
+
+def test_bluevm_provisioning_discard_access_fixes():
+    """
+    gui-11: the folders stay open for QEMU, but the record that has the
+    commands to undo that goes with the VM
+    """
+    conn = wizard_conn()
+    vm = _define_vm(conn)
+    fixes = [AccessFix("/home/user", "qemu"), AccessFix("/home/user/My ISOs", "qemu")]
+    record = write_record(conn, vm.dom, dataclasses.replace(vm.record, access_fixes=fixes))
+    lines = access_fix_lines(record)
+    assert len(lines) == 2
+
+    # While the VM is there, the page has them
+    error = libvirt_error(message="synthetic undefine failure")
+    failing = RecordingDomain(vm.dom, fail={"undefineFlags": error, "undefine": error})
+    assert not discard_vm(conn, failing, record).access_fix_text
+    assert discard_vm(conn, vm.dom, record).access_fix_text == lines
+
+    vm = _define_vm(conn)
+    write_record(conn, vm.dom, dataclasses.replace(vm.record, access_fixes=fixes))
+    result = discard_vm(conn, _StartsOnUndefine(vm.dom), vm.read())
+    assert "It runs until it stops" in result.notices[0]
+    assert result.access_fix_text == lines
+
+
 def test_bluevm_provisioning_discard_name_taken(monkeypatch):
     """A VM of the same name defined during the delete keeps the volume"""
 
@@ -2647,7 +3453,8 @@ def test_bluevm_provisioning_discard_name_taken(monkeypatch):
     assert result.undefined
     assert not result.volume_deleted
     assert result.notices == [
-        "blueVM kept the volume %s: a VM named 'win11-nvidia' exists." % EXISTING_DISK
+        _DELETED,
+        "blueVM kept the volume %s: a VM named 'win11-nvidia' exists." % EXISTING_DISK,
     ]
     assert _volume_exists(conn, EXISTING_DISK)
 
@@ -2668,7 +3475,7 @@ def test_bluevm_provisioning_discard_deletes_created_volume(monkeypatch):
     result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
     assert result.undefined
     assert result.volume_deleted
-    assert result.notices == ["blueVM deleted the volume %s." % EXISTING_DISK]
+    assert result.notices == [_DELETED, "blueVM deleted the volume %s." % EXISTING_DISK]
     assert not _volume_exists(conn, EXISTING_DISK)
     assert _gone(conn, vm.uuid)
 
@@ -2689,12 +3496,12 @@ def test_bluevm_provisioning_discard_deletes_created_volume(monkeypatch):
     assert result.volume_deleted
     assert not _volume_exists(conn, EXISTING_DISK)
 
-    # Without the tick the volume stays
+    # gui-12: without the tick the volume stays, and the notice names it
     conn = wizard_conn()
     vm = _define_vm(conn, created_volume=_created(conn, EXISTING_DISK))
     result = discard_vm(conn, vm.dom, vm.record)
     assert not result.volume_deleted
-    assert not result.notices
+    assert result.notices == [_DELETED, _DISK_KEPT % EXISTING_DISK]
     assert _volume_exists(conn, EXISTING_DISK)
 
 
@@ -2706,7 +3513,8 @@ def test_bluevm_provisioning_discard_user_storage():
     result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
     assert result.undefined
     assert not result.volume_deleted
-    assert not result.notices
+    # The ISOs are no disks that the user would look for
+    assert result.notices == [_DELETED, _DISK_KEPT % EXISTING_DISK]
     assert _volume_exists(conn, EXISTING_DISK)
     assert _volume_exists(conn, WINDOWS_ISO)
     assert _volume_exists(conn, VIRTIO_WIN_ISO)
@@ -2746,7 +3554,10 @@ def test_bluevm_provisioning_discard_keeps_volume(case):
     result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
     assert result.undefined
     assert not result.volume_deleted
-    assert result.notices == ["blueVM kept the volume %s: %s" % (path, reason)]
+    # One sentence for each file: the first one names the created volume
+    others = [_DISK_KEPT % EXISTING_DISK] if case == "disk-elsewhere" else []
+    kept = "blueVM kept the volume %s: %s" % (path, reason)
+    assert result.notices == [_DELETED, kept, *others]
     assert _volume_exists(conn, path)
     assert _volume_exists(conn, SHARED_DISK)
     assert _gone(conn, vm.uuid)
@@ -2764,7 +3575,8 @@ def test_bluevm_provisioning_discard_delete_fails(monkeypatch):
     assert result.undefined
     assert not result.volume_deleted
     assert result.notices == [
-        "blueVM could not delete the volume %s: synthetic delete failure" % EXISTING_DISK
+        _DELETED,
+        "blueVM could not delete the volume %s: synthetic delete failure" % EXISTING_DISK,
     ]
     assert _gone(conn, vm.uuid)
 
@@ -2833,22 +3645,31 @@ def _list_also(conn, *guests):
 def _assert_kept(conn, vm, reason):
     """Start Over deletes ``vm``, and keeps its created volume for this reason"""
     path = vm.record.created_volume.path
+    name = vm.dom.name()
     result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
     assert result.undefined
     assert _gone(conn, vm.uuid)
     assert not result.volume_deleted
-    assert result.notices == ["blueVM kept the volume %s: %s" % (path, reason)]
+    kept = "blueVM kept the volume %s: %s" % (path, reason)
+    assert result.notices[:2] == ["The VM '%s' was deleted." % name, kept]
+    # The reason is all that is said about this file
+    assert _DISK_KEPT % path not in result.notices
     assert _volume_exists(conn, path)
 
 
 def _assert_deleted(conn, vm):
     """Start Over deletes ``vm`` and its created volume, and no other volume"""
     path = vm.record.created_volume.path
+    name = vm.dom.name()
     before = state_snapshot(conn)
     result = discard_vm(conn, vm.dom, vm.record, delete_volume=True)
     assert result.undefined
     assert result.volume_deleted
-    assert result.notices == ["blueVM deleted the volume %s." % path]
+    # Nothing says that a disk was kept, whatever the VM called the file
+    assert result.notices == [
+        "The VM '%s' was deleted." % name,
+        "blueVM deleted the volume %s." % path,
+    ]
     del before["domains"][vm.uuid]
     before["pools"][vm.record.created_volume.pool][3].remove(vm.record.created_volume.name)
     assert state_snapshot(conn) == before
@@ -3286,7 +4107,9 @@ def test_bluevm_provisioning_discard_every_call_fails(monkeypatch):
             dom = _FailsAfterUndefine(vm.dom, patch, number)
             result = discard_vm(conn, dom, vm.record, delete_volume=True)
         assert result.undefined
-        assert len(result.notices) == 1
+        # The last one says what became of the disk
+        assert "deleted" in result.notices[0]
+        assert "disk" in result.notices[-1] or EXISTING_DISK in result.notices[-1]
         assert _volume_exists(conn, EXISTING_DISK) != result.volume_deleted
         return result.volume_deleted, dom.calls_after
 
@@ -3980,9 +4803,31 @@ def test_bluevm_provisioning_post_check_raises(monkeypatch, action, method):
     assert vm.read() == record
 
 
-def test_bluevm_provisioning_finalize_rollback_fails(monkeypatch):
+@pytest.mark.parametrize("restore", [False, True], ids=["finalize", "restore"])
+@pytest.mark.parametrize(
+    ("uri", "command"),
+    [
+        ("qemu:///system", "virsh -c qemu:///system edit win11-nvidia"),
+        (
+            "qemu+ssh://host.example.com/system?no_tty=1",
+            "virsh -c 'qemu+ssh://host.example.com/system?no_tty=1' edit win11-nvidia",
+        ),
+    ],
+    ids=["local", "remote"],
+)
+def test_bluevm_provisioning_rollback_fails(monkeypatch, uri, command, restore):
+    """
+    The command to check the devices names the connection: virsh run by a
+    user without -c usually connects to qemu:///session, which has no such VM
+    """
     conn = wizard_conn()
+    monkeypatch.setattr(conn, "getURI", lambda: uri)
     vm = _define_vm(conn, steps=_steps_before(STAGE_FINALIZE))
+    action = apply_finalization
+    if restore:
+        apply_finalization(conn, vm.dom, vm.record, now=LATER)
+        action = restore_setup_display
+    record = vm.read()
     original = conn.defineXML
     defined = []
 
@@ -3994,11 +4839,11 @@ def test_bluevm_provisioning_finalize_rollback_fails(monkeypatch):
 
     monkeypatch.setattr(conn, "defineXML", define)
     with pytest.raises(ActionError) as error:
-        apply_finalization(conn, vm.dom, vm.record, now=LATER)
+        action(conn, vm.dom, record, now=LATER)
     assert error.value.message == (
         "The change did not work as planned, and blueVM could not undo it."
     )
-    assert "virsh edit %s" % vm.uuid in error.value.details
+    assert error.value.details.endswith("\n\nCheck the devices with '%s'." % command)
     assert "synthetic rollback failure" in error.value.details
     assert isinstance(error.value.__cause__, libvirt.libvirtError)
     assert len(defined) == 2
@@ -4601,11 +5446,13 @@ def test_bluevm_provisioning_start_confirmation():
     assert "fine" not in text
     assert confirmation.checkbox is None
     assert not confirmation.checkbox_required
-    # SAF-11: the local recovery command names the UUID, not the name
-    recovery = [line for line in confirmation.details if "virsh" in line]
-    assert len(recovery) == 1
-    assert "'virsh -c qemu:///system destroy %s'" % PREDICTABLE_UUID in recovery[0]
-    assert "win11-nvidia" not in recovery[0]
+    # SAF-11: a command that a person can write down and type (gui-6)
+    [recovery] = [line for line in confirmation.details if "virsh" in line]
+    assert recovery == (
+        "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, "
+        "and run 'virsh -c qemu:///system destroy win11-nvidia'. Write it down before the first "
+        "start."
+    )
     assert "The host keeps" not in _all_text(start_confirmation(guest, None, gate))
 
     remote = wizard_conn(VARIANT_REMOTE)
@@ -4613,7 +5460,50 @@ def test_bluevm_provisioning_start_confirmation():
     confirmation = start_confirmation(far, None, StartGate(gate.items, needs_ack=True))
     assert confirmation.checkbox_required
     assert "keeps its own display, disks and input" in confirmation.checkbox
-    assert "'virsh destroy %s' there" % PREDICTABLE_UUID in _all_text(confirmation)
+    assert (
+        "If the remote host stops responding, use that host's own console and run 'virsh destroy "
+        "win11-nvidia' there. Write it down before the first start."
+    ) in confirmation.details
+
+
+@pytest.mark.parametrize(
+    ("name", "typed"),
+    [
+        ("win11-nvidia", True),
+        ("Win_11.x", True),
+        ("w", True),
+        # virsh reads it as the id of a VM or as an option
+        ("11", False),
+        ("11-win", False),
+        ("-win11", False),
+        ("--help", False),
+        # Nothing that a shell or a person could read in another way
+        (".win11", False),
+        ("_win11", False),
+        ("win 11", False),
+        ("win11;x", False),
+        ("win'11", False),
+        ("w\u00edn11", False),
+        ("win11\n", False),
+        # virsh looks for a VM with that UUID first
+        ("abcdef01-2345-6789-abcd-ef0123456789", False),
+        ("ABCDEF01-2345-6789-ABCD-EF0123456789", False),
+        ("abcdef0123456789abcdef0123456789", False),
+        # Not in the form of a UUID
+        ("abcdef01-2345-6789-abcd-ef012345678", True),
+        ("abcdeg01-2345-6789-abcd-ef0123456789", True),
+    ],
+)
+def test_bluevm_provisioning_start_confirmation_name(name, typed):
+    """gui-6: the command has the name of the VM, or the UUID where virsh could misread it"""
+    for variant, command in (
+        (VARIANT_MAIN, "'virsh -c qemu:///system destroy %s'"),
+        (VARIANT_REMOTE, "'virsh destroy %s' there"),
+    ):
+        guest, _record = _install_guest(wizard_conn(variant))
+        guest.name = name
+        text = _all_text(start_confirmation(guest, None, StartGate([])))
+        assert command % (name if typed else PREDICTABLE_UUID) in text
 
 
 def test_bluevm_provisioning_start_confirmation_advice():
@@ -4669,6 +5559,13 @@ def test_bluevm_provisioning_confirmations():
     assert "does not name one" not in _all_text(restore_display_confirmation(guest, "vga"))
 
     assert "pulling the power cable" in _all_text(force_off_confirmation(guest))
+    confirmation = console_confirmation(guest)
+    assert confirmation.text == "Open the console of 'win11-nvidia'?"
+    assert confirmation.details == [
+        "The console has no picture now, and it takes keyboard and mouse away from Looking Glass "
+        "if that is open."
+    ]
+    assert confirmation.checkbox is None
     assert reset_record_confirmation(guest, RECORD_NONE).text == (
         "Start a setup record for 'win11-nvidia'?"
     )
@@ -4704,6 +5601,7 @@ def test_bluevm_provisioning_confirmation_names():
         finalize_confirmation(guest, plan_finalization(guest, record)),
         restore_display_confirmation(guest),
         force_off_confirmation(guest),
+        console_confirmation(guest),
         reset_record_confirmation(guest, RECORD_MISMATCH),
         start_over_confirmation(guest, record),
     ]

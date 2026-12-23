@@ -42,8 +42,14 @@ import libvirt
 
 from ..devices import DeviceDisk, DeviceVideo
 from ..logger import log
-from . import hostcheck
-from .detect import VENDOR_NVIDIA, PCIAddress, sysfs_class_lookup, sysfs_driver_lookup
+from . import hostcheck, qemuhook
+from .detect import (
+    VENDOR_NVIDIA,
+    PCIAddress,
+    read_pci_devices,
+    sysfs_class_lookup,
+    sysfs_driver_lookup,
+)
 from .diskusers import disk_users, is_host_device, same_file
 from .hostfs import local_hostfs
 from .profile import LOOKING_GLASS_SHMEM_NAME, is_bluevm_guest, marker_version, parse_guest
@@ -191,7 +197,10 @@ UNDEFINE_PLAIN = "plain"
 
 # The Host Check result of Phase 4's installed libvirt hook
 CHECK_HOOK = "hook"
+# How the line begins in which that hook says why it refuses a start
+_HOOK_PREFIX = "blueVM hook: "
 _PREFIX_GPU_DRIVER = "start-gpu-driver:"
+_ITEM_MEMORY = "start-memory"
 _HOOK_SAFE_STATUS = hostcheck.STATUS_OK
 _STATUSES = (
     hostcheck.STATUS_OK,
@@ -213,6 +222,9 @@ _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 _VERSION_RE = re.compile(r"[1-9][0-9]{0,8}")
 _TARGET_RE = re.compile(r"sd[a-z]{1,2}")
 _USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}")
+# The start of a VM name that virsh takes for no option and no id, and
+# characters that need no quotes in a shell
+_VIRSH_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]*")
 _STEP_ID_RE = re.compile(r"[a-z0-9-]{1,40}")
 _STEP_VALUE_RE = re.compile(r"[a-z0-9-]{1,32}")
 # C0 and C1 controls, surrogates and the non-characters U+FFFE/U+FFFF
@@ -391,6 +403,12 @@ class ProvisioningRecord:
     def without_step(self, step_id):
         record = self.copy()
         record.steps.pop(step_id, None)
+        return record
+
+    def with_access_fixes(self, fixes):
+        """A copy that also has the AccessFix list ``fixes``, each folder once"""
+        record = self.copy()
+        record.access_fixes = list(dict.fromkeys(record.access_fixes + list(fixes)))
         return record
 
     def with_error(self, action, text, now=None):
@@ -959,12 +977,19 @@ def read_record_state(conn, dom):
     return record, RECORD_OK
 
 
+def _current_error(record, active):
+    """The last error of ``record``, but not that of a start while the VM runs (``active``)"""
+    error = record.last_error if record else None
+    return None if active and error and error.action == ACTION_START else error
+
+
 def write_record(conn, dom, record, now=None):
     """
     Store ``record`` in the persistent configuration of ``dom``, and in
     the live one while it runs. Checks the marker and the UUID first, and
     refuses a record whose version is not RECORD_VERSION. Sets
-    record.updated and returns the record.
+    record.updated and returns the record. While the VM runs, the error of
+    a start goes: another start worked since then.
     """
     require_bluevm_domain(conn, dom, record.uuid)
     if record.version != RECORD_VERSION:
@@ -976,9 +1001,11 @@ def write_record(conn, dom, record, now=None):
             % {"version": RECORD_VERSION, "record": record.version}
         )
     stamp = _timestamp(now)
-    xml = record_to_xml(dataclasses.replace(record, updated=stamp))
+    active = dom.isActive()
+    error = _current_error(record, active)
+    xml = record_to_xml(dataclasses.replace(record, updated=stamp, last_error=error))
     flags = libvirt.VIR_DOMAIN_AFFECT_CONFIG
-    if dom.isActive():
+    if active:
         flags |= libvirt.VIR_DOMAIN_AFFECT_LIVE
     dom.setMetadata(
         libvirt.VIR_DOMAIN_METADATA_ELEMENT,
@@ -988,6 +1015,7 @@ def write_record(conn, dom, record, now=None):
         flags,
     )
     record.updated = stamp
+    record.last_error = error
     return record
 
 
@@ -1061,11 +1089,17 @@ def _step_texts(mode):
         ),
         "guest-tools": (
             _("Installed the virtio-win guest tools from the virtio-win DVD"),
-            None,
+            _(
+                "In Windows, open the DVD drive virtio-win in Explorer and run "
+                "virtio-win-guest-tools.exe."
+            ),
         ),
         "nvidia-driver": (
             _("Installed the official NVIDIA driver"),
-            _("Device Manager shows the GPU without an error."),
+            _(
+                "In Windows, download the driver for your card from nvidia.com and install it. "
+                "Device Manager then shows the GPU without an error."
+            ),
         ),
         "windows-update": (_("Installed the Windows updates and restarted Windows"), None),
         "lg-host": (
@@ -1227,6 +1261,7 @@ class SetupView:
     banner: typing.Optional[str]
     display_hint: typing.Optional[str]
     access_fix_text: typing.List[str]
+    console_after_start: bool
 
 
 def domain_state(dom):
@@ -1342,9 +1377,8 @@ def start_over_allowed(guest, record):
 
 
 def _stages(guest, record, mode, active, read_only):
-    """(stage views, current stage, finalized, start-install done)"""
+    """(stage views, current stage, start-install done)"""
     entries = record.steps if record else {}
-    finalized = is_finalized(guest, record)
     started = (
         bool(active)
         or STEP_START_INSTALL in entries
@@ -1361,7 +1395,7 @@ def _stages(guest, record, mode, active, read_only):
             entry = entries.get(definition.step_id)
             done = _entry_done(definition.kind, entry)
             if definition.step_id == STEP_FINALIZE:
-                done = finalized
+                done = is_finalized(guest, record)
             elif definition.step_id == STEP_START_INSTALL:
                 done = done or started
             steps.append(StepView(definition, entry, False, done))
@@ -1375,7 +1409,7 @@ def _stages(guest, record, mode, active, read_only):
             step.enabled = reached and not read_only
         if view.stage == current:
             reached = False
-    return views, current, finalized, started
+    return views, current, started
 
 
 def _open_items(stages):
@@ -1407,8 +1441,8 @@ def _result_text(current, open_items):
     elif current == STAGE_DONE:
         count = len(open_items)
         text = ngettext(
-            "All steps are answered, but %(count)d item is not working yet:",
-            "All steps are answered, but %(count)d items are not working yet:",
+            "All steps are answered, but %(count)d item is not confirmed as working:",
+            "All steps are answered, but %(count)d items are not confirmed as working:",
             count,
         ) % {"count": count}
         text += "".join("\n- " + item for item in open_items)
@@ -1449,7 +1483,7 @@ def _spice_address(graphics):
     return "127.0.0.1"
 
 
-def _display_hint(mode, active, live_guest, finalized):
+def _display_hint(mode, active, live_guest):
     if mode != DISPLAY_LG or not active or live_guest is None:
         return None
     for graphics in live_guest.devices.graphics:
@@ -1459,10 +1493,13 @@ def _display_hint(mode, active, live_guest, finalized):
             "address": _spice_address(graphics),
             "port": graphics.port,
         }
-        if finalized:
+        if not has_emulated_display(live_guest):
+            # What virt-manager's console says then, in the language of the user
+            waiting = _("Connecting to graphical console for guest")
             hint += "\n" + _(
-                "The console window stays black now; Windows shows in the Looking Glass client."
-            )
+                'The console window has no picture now and only says "%(text)s". Windows shows in '
+                "the Looking Glass client."
+            ) % {"text": waiting}
         return hint
     return None
 
@@ -1488,6 +1525,15 @@ def access_fix_lines(record):
 
 def _video_models(guest):
     return [video.model for video in guest.devices.video]
+
+
+def has_emulated_display(guest):
+    """
+    Whether the console window has a picture: ``guest`` has a video device
+    with another model than "none". While the VM runs its live XML counts,
+    else the stored one.
+    """
+    return any(model != "none" for model in _video_models(guest))
 
 
 def _actions(guest, record, record_state, current, active, read_only, mode, start_done):
@@ -1559,7 +1605,8 @@ def evaluate(
     XML; ``record`` and ``record_state`` come from read_record_state();
     ``state`` and ``active`` from domain_state(). ``readiness`` (GateItem
     list) and ``results`` (Host Check results) drive the unguarded-start
-    banner; ``live_guest`` (parsed live XML) the Looking Glass hint.
+    banner; ``live_guest`` (parsed live XML) the Looking Glass hint and
+    whether the console has a picture.
     """
     if record is None and record_state == RECORD_OK:
         record_state = RECORD_NONE
@@ -1567,7 +1614,8 @@ def evaluate(
     usable = record if record_state == RECORD_OK else None
     read_only = reason is not None
     mode = display_mode(guest)
-    stages, current, finalized, start_done = _stages(guest, usable, mode, active, read_only)
+    use_live = bool(active) and live_guest is not None
+    stages, current, start_done = _stages(guest, usable, mode, active, read_only)
     open_items = _open_items(stages)
     return SetupView(
         name=guest.name,
@@ -1583,10 +1631,11 @@ def evaluate(
         open_items=open_items,
         result_text=_result_text(current, open_items),
         finalization=plan_finalization(guest, usable),
-        last_error=usable.last_error if usable else None,
+        last_error=_current_error(usable, active),
         banner=_banner(guest, readiness, results),
-        display_hint=_display_hint(mode, active, live_guest, finalized),
+        display_hint=_display_hint(mode, active, live_guest),
         access_fix_text=access_fix_lines(usable),
+        console_after_start=has_emulated_display(live_guest if use_live else guest),
     )
 
 
@@ -1611,12 +1660,26 @@ class GateItem:
     driver: typing.Optional[str] = None
 
 
-class StartGate:
-    """The start checks of one VM; ``needs_ack``: the user confirms what blueVM cannot see"""
+@dataclasses.dataclass
+class AccessProblem:
+    """The folders of ``path``, outermost first, that QEMU's user may not search"""
 
-    def __init__(self, items=(), needs_ack=False):
+    path: str
+    user: str
+    dirs: typing.List[str]
+
+
+class StartGate:
+    """
+    The start checks of one VM. ``needs_ack``: the user confirms what blueVM
+    cannot see. ``access_problems``: the AccessProblems behind the items, for
+    wizard.fix_access().
+    """
+
+    def __init__(self, items=(), needs_ack=False, access_problems=()):
         self.items = list(items)
         self.needs_ack = bool(needs_ack)
+        self.access_problems = list(access_problems)
 
     def _with_status(self, status):
         return [item for item in self.items if item.status == status]
@@ -1638,11 +1701,15 @@ class StartGate:
         return not self.blocking
 
     def signature(self):
-        """The ids and states of the non-OK items, and needs_ack"""
+        """
+        The ids and states of the non-OK items, and needs_ack. The memory in
+        use does not count: it changes all the time, and the hook of blueVM
+        looks at it again.
+        """
         changed = sorted(
             (item.check_id, item.status)
             for item in self.items
-            if item.status != hostcheck.STATUS_OK
+            if item.status != hostcheck.STATUS_OK and item.check_id != _ITEM_MEMORY
         )
         return (tuple(changed), self.needs_ack)
 
@@ -1725,6 +1792,16 @@ def _hook_ok(results):
     )
 
 
+def _hook_missing(results):
+    """True when Host Check says that the hook is not there, which only root can see"""
+    # How hooks.check_hook() begins then
+    missing = _("The hook of blueVM is not installed.")
+    return any(
+        result.check_id == CHECK_HOOK and (result.detail or "").startswith(missing)
+        for result in results or ()
+    )
+
+
 def _read_int(hfs, path):
     text = hfs.read_text(path)
     if text is None or not text.strip().isdigit():
@@ -1788,12 +1865,23 @@ def _format_kib(kib):
     return "%d KiB" % kib
 
 
-def gpu_handoff_text(results, address, driver):
+def _tenths_text(kib, up=False):
+    """
+    ``kib`` in GiB with one digit, rounded down, or up with ``up``: what is
+    needed never looks like less than what is there
+    """
+    tenths = -(-kib * 10 // _GIB_KIB) if up else kib * 10 // _GIB_KIB
+    return "%d.%d GiB" % divmod(tenths, 10)
+
+
+def gpu_handoff_text(results, address, driver, created=False):
     """
     What to do when the host driver ``driver`` (None or "" for none) holds
     the GPU function ``address``: the Host Check's advice when a result
     for a function of that slot carries advice or an action (Phase 4's
     gpu-binding:<addr>), else the command of bluevm-host and the guide.
+    For a VM that is ``created`` that is short: its start check says what
+    is wrong, function by function.
     """
     slot = _as_address(address)
     intro = ""
@@ -1811,6 +1899,11 @@ def gpu_handoff_text(results, address, driver):
             return intro + _("The Host Check shows how to change that: %(advice)s") % {
                 "advice": advice
             }
+    if created:
+        return _(
+            "Run 'sudo bluevm-host setup-vfio' in a terminal, then restart the computer. The "
+            "blueVM guide explains the step in 'Prepare the GPU for the VM'."
+        )
     return intro + _(
         "Before the VM can start, the card must be bound to vfio-pci when the computer boots, "
         "so that the host desktop never uses it. To set this up, run 'sudo bluevm-host "
@@ -1936,7 +2029,25 @@ def _sysfs_vendor(hfs, address):
         return None
 
 
-def _classify_function(address, managed, pci_class, driver, gpu_slots, results):
+def _card_title(conn, address):
+    """
+    The title of an entry about the card with the PCI function ``address``:
+    the name on the box of an NVIDIA card and its slot, such as "NVIDIA
+    GeForce RTX 3070 Ti (0000:01:00)", or else the function
+    """
+    for info in read_pci_devices(conn).values():
+        is_card = info.is_display and info.vendor_id == VENDOR_NVIDIA
+        if not is_card or info.address.slot_key != address.slot_key:
+            continue
+        name = info.product_name or "%04x:%04x" % (info.vendor_id, info.product_id or 0)
+        # libvirt names the chip too: "GA104 [GeForce RTX 3070 Ti]"
+        on_box = re.search(r"\[(.+)\]", name)
+        slot = str(address).rpartition(".")[0]
+        return "NVIDIA %s (%s)" % (on_box.group(1) if on_box else name, slot)
+    return _("PCI device %s") % str(address)
+
+
+def _classify_function(address, managed, pci_class, driver, gpu_slots, results, created=False):
     """
     GateItem for one PCI hostdev function on a local host (SAF-02).
     ``gpu_slots`` holds the slots of the VM's NVIDIA display functions: only
@@ -1961,7 +2072,7 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results):
         return GateItem(
             hostdev_id, hostcheck.STATUS_OK, title, _("The device is bound to vfio-pci.")
         )
-    handoff = gpu_handoff_text(results, address, driver) if in_gpu_slot else None
+    handoff = gpu_handoff_text(results, address, driver, created) if in_gpu_slot else None
     if driver in ("", "pci-stub"):
         if managed:
             return GateItem(
@@ -1973,17 +2084,10 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results):
                     "starts."
                 ),
             )
-        return GateItem(
-            hostdev_id,
-            error,
-            title,
-            _(
-                "libvirt does not bind %(address)s to vfio-pci for this VM. Bind it to vfio-pci "
-                "first."
-            )
-            % names,
-            handoff,
-        )
+        text = _("libvirt does not bind %(address)s to vfio-pci for this VM.") % names
+        if not in_gpu_slot:
+            text += " " + _("Bind it to vfio-pci first.")
+        return GateItem(hostdev_id, error, title, text, handoff)
     if in_gpu_slot and not managed:
         return GateItem(
             (_PREFIX_GPU_DRIVER + str(address)) if display else hostdev_id,
@@ -1991,7 +2095,7 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results):
             title,
             _(
                 "The host driver %(driver)s uses %(address)s, and libvirt does not take it for "
-                "this VM. Bind it to vfio-pci at boot first."
+                "this VM."
             )
             % names,
             handoff,
@@ -2038,7 +2142,7 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results):
     )
 
 
-def _pci_items(guest, results, remote, hfs):
+def _pci_items(conn, guest, results, remote, hfs, created):
     hostdevs = _pci_hostdevs(guest)
     if not hostdevs:
         return []
@@ -2105,12 +2209,44 @@ def _pci_items(guest, results, remote, hfs):
                     % str(address),
                 )
             )
-        items.append(
-            _classify_function(
-                address, managed, classes[address], driver_of(address), gpu_slots, results
-            )
+        item = _classify_function(
+            address, managed, classes[address], driver_of(address), gpu_slots, results, created
         )
+        if item.advice:
+            # The hand-off is for the whole card, whatever the function
+            item.title = _card_title(conn, address)
+        items.append(item)
     return items
+
+
+def _card_user_items(conn, guest):
+    """
+    An error for each VM that runs with a PCI device of ``guest`` now, once
+    for all functions of a card: libvirt would refuse the start
+    """
+    addresses = [hostdev_address(hostdev) for hostdev in _pci_hostdevs(guest)]
+    items = {}
+    for dom in conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE):
+        try:
+            other = parse_guest(conn, dom.XMLDesc(0))
+        except libvirt.libvirtError as e:
+            log.debug("Skipping a VM that is gone: %s", e)
+            continue
+        if other.uuid == guest.uuid:
+            continue
+        taken = [hostdev_address(hostdev) for hostdev in _pci_hostdevs(other)]
+        for address in addresses:
+            if address is None or address not in taken:
+                continue
+            item = GateItem(
+                "start-card-user:" + str(address),
+                hostcheck.STATUS_ERROR,
+                _card_title(conn, address),
+                _("The VM %(name)s uses this card and runs now. Shut it down first.")
+                % {"name": other.name},
+            )
+            items.setdefault((other.uuid, address.slot_key), item)
+    return list(items.values())
 
 
 def _disk_items(guest, remote):
@@ -2225,24 +2361,107 @@ def _hugepage_item(conn, guest, results, remote, hfs):
             % names
             + assumption,
         )
+    if remote:
+        return GateItem(
+            "start-hugepages",
+            hostcheck.STATUS_WARNING,
+            title,
+            _(
+                "The host has %(free)s free in huge pages; the VM needs %(need)s. The start fails "
+                "unless the pages are reserved first, for example with 'sudo bluevm-host hugepages "
+                "alloc --gib %(gib)d' on the host; the guide explains the step."
+            )
+            % names
+            + assumption,
+        )
+    if _hook_missing(results):
+        return GateItem(
+            "start-hugepages",
+            hostcheck.STATUS_ERROR,
+            title,
+            _(
+                "The host has %(free)s free in huge pages; the VM needs %(need)s. The blueVM hook "
+                "reserves them when the VM starts, but it is not installed."
+            )
+            % names
+            + assumption,
+            _("Run 'sudo bluevm-host install-hooks' once in a terminal."),
+        )
+    # Only root can see the hook
     return GateItem(
         "start-hugepages",
         hostcheck.STATUS_WARNING,
         title,
         _(
-            "The host has %(free)s free in huge pages; the VM needs %(need)s. The start fails "
-            "unless the pages are reserved first, for example with 'sudo bluevm-host hugepages "
-            "alloc --gib %(gib)d' on the host; the guide explains the step."
+            "The host has %(free)s free in huge pages; the VM needs %(need)s. The blueVM hook "
+            "reserves them when the VM starts. If it is not installed yet, run 'sudo bluevm-host "
+            "install-hooks' once."
         )
         % names
         + assumption,
     )
 
 
-def _readiness(conn, guest, results, remote, hfs):
+def _memory_items(guest, hfs):
+    """
+    A GateItem when the hook would refuse the VM for the memory of this
+    computer. The numbers and the rule are those of the hook; without one of
+    them blueVM cannot tell and says nothing.
+    """
+    if hfs is None or not guest.memoryBacking.hugepages:
+        return []
+    pages = _hugepage_status(guest.conn, False, hfs)
+    try:
+        meminfo = qemuhook.read_meminfo(hfs)
+        domain = qemuhook.parse_domain(guest.get_xml())
+    except (OSError, qemuhook.HookError) as e:
+        log.debug("Cannot tell what the hook says about the memory: %s", e)
+        return []
+    if pages is None or domain.page_kib not in (None, pages.page_kib):
+        return []
+    pool = qemuhook.Pool(pages.available_pages, pages.available_pages, 0, 0, 0)
+    overhead = domain.overhead_kib
+    needed = qemuhook.pages_needed(domain.memory_kib, pages.page_kib)
+    numbers = qemuhook.capacity(meminfo, pool, needed, pages.page_kib, overhead)
+    if numbers["refusal"] is None:
+        return []
+    if numbers["refusal"] == "low-memory":
+        need = numbers["shortfall"] * pages.page_kib + overhead + qemuhook.MIN_AVAILABLE_AFTER_KIB
+        text = _("The start needs %(need)s of free memory, and only %(free)s is free now.")
+        names = {
+            "need": _tenths_text(need, up=True),
+            "free": _tenths_text(meminfo["MemAvailable"]),
+        }
+        advice = _(
+            "Close applications, for example the web browser, or restart the computer. Otherwise "
+            "the start fails."
+        )
+        return [GateItem(_ITEM_MEMORY, hostcheck.STATUS_WARNING, _("Memory"), text % names, advice)]
+    text = _(
+        "The VM needs %(need)s of memory, and QEMU about %(overhead)s more. This computer has "
+        "%(total)s and must keep %(floor)s for itself, so the VM cannot start."
+    )
+    names = {
+        "need": _tenths_text(needed * pages.page_kib, up=True),
+        "overhead": _tenths_text(overhead, up=True),
+        "total": _tenths_text(meminfo["MemTotal"]),
+        "floor": _format_kib(qemuhook.HOST_MIN_KIB),
+    }
+    advice = None
+    most = (meminfo["MemTotal"] - qemuhook.HOST_MIN_KIB - overhead) // _GIB_KIB
+    if most > 0:
+        # virt-manager keeps the maximum from going below the current allocation
+        advice = _(
+            "In the VM details under Memory, lower Current allocation and then Maximum "
+            "allocation to %(mib)d MiB (%(gib)d GiB) or less."
+        ) % {"mib": most * 1024, "gib": most}
+    return [GateItem(_ITEM_MEMORY, hostcheck.STATUS_ERROR, _("Memory"), text % names, advice)]
+
+
+def _readiness(conn, guest, results, remote, hfs, created):
     items = [_connection_item(conn)]
     items += _network_items(conn, guest)
-    items += _pci_items(guest, results, remote, hfs)
+    items += _pci_items(conn, guest, results, remote, hfs, created)
     items += _disk_items(guest, remote)
     items += _usb_items(guest)
     items.append(_hugepage_item(conn, guest, results, remote, hfs))
@@ -2259,7 +2478,7 @@ def readiness_items(conn, guest, results, hostfs=None):
     """
     remote = conn.is_remote()
     hfs = None if remote else local_hostfs(conn, hostfs)
-    return _readiness(conn, guest, results, remote, hfs)
+    return _readiness(conn, guest, results, remote, hfs, False)
 
 
 def start_paths_unguarded(guest, results):
@@ -2282,12 +2501,29 @@ def _vm_state_item(dom):
     return GateItem("start-vm-state", hostcheck.STATUS_OK, title, _("The VM is shut off."))
 
 
+def _is_there(hfs, path):
+    """
+    Whether ``path`` exists. None when blueVM cannot tell: without ``hfs``,
+    or when a folder on the way to it keeps the user out.
+    """
+    if hfs is None:
+        return None
+    try:
+        hfs.resolve(path)
+    except PermissionError:
+        return None
+    except (OSError, ValueError):
+        return False
+    return True
+
+
 def _media_items(conn, guest, record, remote, hfs):
     items = []
     for medium in _attached_media(guest, record):
         check_id = "start-media:%s" % medium.target
         title = _("DVD drive %s") % medium.target
         names = {"path": medium.source, "target": medium.target}
+        there = _is_there(hfs, medium.source)
         try:
             conn.storageVolLookupByPath(medium.source)
             found = True
@@ -2310,9 +2546,9 @@ def _media_items(conn, guest, record, remote, hfs):
                     % names,
                 )
             )
-        elif hfs is not None and hfs.exists(medium.source):
+        elif there:
             items.append(GateItem(check_id, hostcheck.STATUS_OK, title, _("The ISO exists.")))
-        elif hfs is not None:
+        elif there is False:
             if medium.role == ROLE_WINDOWS:
                 detail = _(
                     "The Windows ISO %(path)s is gone. Put it back, or remove the DVD drive "
@@ -2324,6 +2560,19 @@ def _media_items(conn, guest, record, remote, hfs):
                     "%(target)s in the VM details."
                 )
             items.append(GateItem(check_id, hostcheck.STATUS_ERROR, title, detail % names))
+        elif hfs is not None:
+            items.append(
+                GateItem(
+                    check_id,
+                    hostcheck.STATUS_INFO,
+                    title,
+                    _(
+                        "blueVM may not look into the folder of %(path)s, so it cannot tell "
+                        "whether the file is there."
+                    )
+                    % names,
+                )
+            )
         else:
             items.append(
                 GateItem(
@@ -2334,6 +2583,62 @@ def _media_items(conn, guest, record, remote, hfs):
                 )
             )
     return items
+
+
+def find_access_problems(conn, paths, *, checker=None):
+    """
+    The paths that QEMU's user cannot reach, because it may not search a
+    folder above them. ``checker(conn, path)`` defaults to
+    DeviceDisk.check_path_search, which reads the real file system with
+    os.stat() and getfacl. A remote connection is never checked.
+    """
+    if conn.is_remote():
+        return []
+    if checker is None:
+        checker = DeviceDisk.check_path_search
+    problems = []
+    for path in paths:
+        if not path:
+            continue
+        found = checker(conn, path)
+        if found.fixlist:
+            problems.append(AccessProblem(path, found.user, list(found.fixlist)))
+    return problems
+
+
+def _access_items(conn, guest, hfs, checker):
+    """(GateItems, AccessProblems) for the disks and ISOs that QEMU cannot open"""
+    items = []
+    found = []
+    for disk in guest.devices.disk:
+        path = disk.get_source_path()
+        if hfs is None or not path:
+            continue
+        there = _is_there(hfs, path)
+        if there is False:
+            # A folder that is gone too would look like a closed one
+            continue
+        for problem in find_access_problems(conn, [path], checker=checker):
+            # So does a folder that the user cannot look at, also when QEMU
+            # can search it. One that is closed for certain has to be among them.
+            if there is None and not any(_is_there(hfs, folder) for folder in problem.dirs):
+                continue
+            found.append(problem)
+            title = _("DVD drive %s") if disk.is_cdrom() else _("Disk %s")
+            items.append(
+                GateItem(
+                    "start-access:%s" % disk.target,
+                    hostcheck.STATUS_ERROR,
+                    title % disk.target,
+                    _(
+                        "QEMU runs as user %(user)s and cannot open %(path)s, because it may not "
+                        "search these folders: %(dirs)s."
+                    )
+                    % {"user": problem.user, "path": path, "dirs": ", ".join(problem.dirs)},
+                    _("Click Fix Permissions to let QEMU search these folders."),
+                )
+            )
+    return items, found
 
 
 def _host_check_items(results, addresses):
@@ -2353,21 +2658,27 @@ def _host_check_items(results, addresses):
     return items
 
 
-def evaluate_start_gate(conn, dom, guest, record, results, hostfs=None):
+def evaluate_start_gate(conn, dom, guest, record, results, hostfs=None, checker=None):
     """
-    The start gate of a VM: readiness_items(), the VM state, the recorded
-    install ISOs that are still attached, and the relevant Host Check
-    results (an unknown status counts as WARNING). Reads only.
+    The start gate of a VM: readiness_items(), other VMs that run with its
+    card, the memory that the hook wants on this computer, the VM state, the
+    recorded install ISOs that are still attached, the folders of the VM's
+    files, and the relevant Host Check results (an unknown status counts as
+    WARNING). ``checker`` goes to find_access_problems(). Reads only.
     """
     remote = conn.is_remote()
     hfs = None if remote else local_hostfs(conn, hostfs)
-    items = _readiness(conn, guest, results, remote, hfs)
+    items = _readiness(conn, guest, results, remote, hfs, True)
+    items += _card_user_items(conn, guest)
+    items += _memory_items(guest, hfs)
     items.append(_vm_state_item(dom))
     items += _media_items(conn, guest, record, remote, hfs)
+    access_items, access_problems = _access_items(conn, guest, hfs, checker)
+    items += access_items
     addresses = [hostdev_address(hostdev) for hostdev in _pci_hostdevs(guest)]
     items += _host_check_items(results, [address for address in addresses if address])
     needs_ack = remote and bool(_pci_hostdevs(guest))
-    return StartGate(items, needs_ack)
+    return StartGate(items, needs_ack, access_problems)
 
 
 #####################
@@ -2384,11 +2695,17 @@ class StartResult:
 
 @dataclasses.dataclass
 class DiscardResult:
+    """
+    What discard_vm() did. ``access_fix_text``: access_fix_lines() of the
+    record, because the folders stay open after the record is gone
+    """
+
     undefined: bool
     undefine_level: typing.Optional[str]
     may_remain: typing.List[str]
     volume_deleted: bool
     notices: typing.List[str]
+    access_fix_text: typing.List[str] = dataclasses.field(default_factory=list)
 
 
 def _ack_text():
@@ -2400,6 +2717,22 @@ def _ack_text():
 
 def _item_lines(items):
     return "\n".join("%s: %s" % (item.title, item.detail) for item in items)
+
+
+def hook_reason(text):
+    """
+    Why the hook of blueVM refused a start, from the error ``text`` of
+    libvirt, which has the whole command of the hook before the reason and
+    may have more lines after it. None when the hook did not refuse.
+    """
+    reason = (text or "").partition(_HOOK_PREFIX)[2].split("\n")[0].strip()
+    return reason[:1].upper() + reason[1:] or None
+
+
+def _host_has_warnings(gate, results):
+    """True when the Host Check behind ``gate`` found more than OK and information"""
+    checks = {result.check_id for result in results}
+    return any(item.check_id in checks for item in gate.warnings)
 
 
 def _start_domain(dom, record):
@@ -2432,7 +2765,9 @@ def _start_domain(dom, record):
     ]
 
 
-def start_vm(conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, now=None):
+def start_vm(
+    conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, checker=None, now=None
+):
     """
     Start the VM after a fresh start gate. ``shown_gate`` is the gate the
     user confirmed: a gate that now blocks raises ActionError, a changed
@@ -2448,9 +2783,12 @@ def start_vm(conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, 
         raise ActionError(_("The VM is already running."))
     remote = conn.is_remote()
     results = hostcheck.run_host_checks(conn, hostfs=None if remote else hostfs)
-    gate = evaluate_start_gate(conn, dom, checked.guest, record, results, hostfs=hostfs)
+    gate = evaluate_start_gate(
+        conn, dom, checked.guest, record, results, hostfs=hostfs, checker=checker
+    )
     if gate.blocking:
-        raise ActionError(_("The VM cannot start yet."), _item_lines(gate.blocking))
+        hint = _("The Setup tab lists what keeps the VM from starting, and how to fix it.")
+        raise ActionError(_("The VM cannot start yet."), _item_lines(gate.blocking) + "\n\n" + hint)
     # needs_ack is part of the signature: an equal gate needs the
     # acknowledgement exactly when the shown one did, checked above
     if gate.signature() != shown_gate.signature():
@@ -2460,15 +2798,19 @@ def start_vm(conn, dom, record, shown_gate, *, acknowledged=False, hostfs=None, 
         reset_nvram, notices = _start_domain(dom, record)
     except libvirt.libvirtError as e:
         details = str(e)
+        reason = hook_reason(details)
+        text = reason or details
         try:
             update_record(
-                conn, dom, lambda current: current.with_error(ACTION_START, details, now), now
+                conn, dom, lambda current: current.with_error(ACTION_START, text, now), now
             )
         except Exception as write_error:
             details += "\n\n" + _("blueVM could not save the error in its record: %(error)s") % {
                 "error": write_error
             }
-        details += "\n\n" + _("Run the Host Check again; it shows what the host still needs.")
+        # The hook says itself what to do
+        if reason is None and _host_has_warnings(gate, results):
+            details += "\n\n" + _("The Host Check page shows what the host still needs.")
         raise ActionError(_("The VM did not start."), details) from e
 
     def started(current):
@@ -2504,19 +2846,20 @@ def _shut_down_first():
     )
 
 
-def _rollback(conn, dom, before_raw, reason):
+def _rollback(conn, guest, before_raw, reason):
     """Define libvirt's own text again after a failed post-check; always raises"""
     try:
         conn.defineXML(before_raw)
     except Exception as e:
-        uuid = dom.UUIDString()
+        # Without -c, virsh of a user usually connects to qemu:///session
+        command = "virsh -c %s edit %s" % (shlex.quote(conn.getURI()), _virsh_name(guest))
         raise ActionError(
             _("The change did not work as planned, and blueVM could not undo it."),
             reason
             + "\n\n"
             + _("libvirt refused the old definition: %(error)s") % {"error": e}
             + "\n\n"
-            + _("Check the devices with 'virsh edit %(uuid)s'.") % {"uuid": uuid},
+            + _("Check the devices with '%(command)s'.") % {"command": command},
         ) from e
     raise ActionError(_("The change did not work as planned. blueVM undid it."), reason)
 
@@ -2607,7 +2950,7 @@ def apply_finalization(conn, dom, record, *, now=None):
     except Exception as e:
         problem = _post_check_failure(e)
     if problem:
-        _rollback(conn, dom, before_raw, problem)
+        _rollback(conn, checked.guest, before_raw, problem)
     notices = list(plan.notices)
     try:
         update_record(
@@ -2699,7 +3042,7 @@ def restore_setup_display(conn, dom, record, *, now=None):
     except Exception as e:
         problem = _post_check_failure(e)
     if problem:
-        _rollback(conn, dom, before_raw, problem)
+        _rollback(conn, guest, before_raw, problem)
 
     def restored(current):
         changed = (
@@ -2843,19 +3186,28 @@ def _stored_record_allows_discard(conn, dom, guest, record):
     return stored.uuid == guest.uuid and start_over_allowed(guest, stored)
 
 
+def _kept_disk_text(path):
+    # The last words are the option of the wizard
+    return _(
+        "The disk %(path)s was kept. To use it again, click New Windows VM and choose 'Use an "
+        "existing disk image file'."
+    ) % {"path": path}
+
+
 def discard_vm(conn, dom, record, *, delete_volume=False):
     """
     Delete a blueVM VM that is shut off (Start Over), with its firmware
     variables and TPM state where libvirt can. With a record, only when
     start_over_allowed() holds for it and for the record stored in the
     VM: before Windows is installed and before finalization, and never
-    with an adopted record. Without a record (the wizard's Create
-    rollback), only when the VM has no stored record or one that allows
-    Start Over (_stored_record_allows_discard()). With ``delete_volume``,
-    the volume blueVM created is deleted only when the VM used it, the VM
-    is gone, disk_users() finds no other VM and no image built on it, and
-    its key and path match. Every doubt, also a libvirt error, keeps it.
-    Disk images the user chose are never deleted.
+    with an adopted record. The notices then name the VM and every disk
+    image that stays. Without a record (the wizard's Create rollback),
+    only when the VM has no stored record or one that allows Start Over
+    (_stored_record_allows_discard()). With ``delete_volume``, the volume
+    blueVM created is deleted only when the VM used it, the VM is gone,
+    disk_users() finds no other VM and no image built on it, and its key
+    and path match. Every doubt, also a libvirt error, keeps it. Disk
+    images the user chose are never deleted.
     """
     checked = require_bluevm_domain(conn, dom, record.uuid if record else None)
     if dom.isActive():
@@ -2881,6 +3233,7 @@ def discard_vm(conn, dom, record, *, delete_volume=False):
     nvram = guest.os.nvram
     disk_paths = [disk.get_source_path() for disk in guest.devices.disk if disk.get_source_path()]
     has_tpm = any(tpm.type == "emulator" for tpm in guest.devices.tpm)
+    access_fix_text = access_fix_lines(record)
 
     level = _undefine(dom, bool(nvram))
     if level is None:
@@ -2903,13 +3256,24 @@ def discard_vm(conn, dom, record, *, delete_volume=False):
                 )
                 % name
             ],
+            access_fix_text,
         )
-    notices = []
+    if record is None:
+        # The rollback of the wizard says itself what is left
+        return DiscardResult(True, level, may_remain, False, [])
+    notices = [_("The VM '%s' was deleted.") % name]
     deleted = False
-    if delete_volume and record is not None and record.created_volume is not None:
+    named = None
+    if delete_volume and record.created_volume is not None:
+        named = record.created_volume.path
         deleted, notice = _delete_created_volume(conn, record.created_volume, name, disk_paths)
         notices.append(notice)
-    return DiscardResult(True, level, may_remain, deleted, notices)
+    for disk in guest.devices.disk:
+        path = disk.get_source_path()
+        is_image = disk.device == DeviceDisk.DEVICE_DISK and disk.type == DeviceDisk.TYPE_FILE
+        if is_image and path and not _same_path(conn, named, path):
+            notices.append(_kept_disk_text(path))
+    return DiscardResult(True, level, may_remain, deleted, notices, access_fix_text)
 
 
 def reset_record(conn, dom, now=None):
@@ -3226,6 +3590,17 @@ def _with_advice(text, item):
     return "%s\n%s" % (text, advice) if advice else text
 
 
+def _virsh_name(guest):
+    """
+    The VM in a virsh command that the user types by hand: its name, which
+    is shorter than the UUID, unless virsh or the shell could take that for
+    something else, such as the UUID of another VM
+    """
+    name = guest.name
+    is_uuid = re.fullmatch(r"[0-9A-Fa-f]{32}", name.replace("-", ""))
+    return name if _VIRSH_NAME_RE.fullmatch(name) and not is_uuid else guest.uuid
+
+
 def start_confirmation(guest, host_keeps_text, gate):
     """
     The Start confirmation: what libvirt does with the GPU and the memory,
@@ -3234,7 +3609,7 @@ def start_confirmation(guest, host_keeps_text, gate):
     out of sight. ``host_keeps_text`` is the memory the host keeps, as
     text, or None.
     """
-    names = {"name": guest.name, "uuid": guest.uuid}
+    names = {"name": guest.name, "vm": _virsh_name(guest), "uri": _LOCAL_RECOVERY_URI}
     addresses = [hostdev_address(hostdev) for hostdev in _pci_hostdevs(guest)]
     details = []
     if addresses:
@@ -3257,7 +3632,7 @@ def start_confirmation(guest, host_keeps_text, gate):
         details.append(
             _(
                 "If the remote host stops responding, use that host's own console and run "
-                "'virsh destroy %(uuid)s' there."
+                "'virsh destroy %(vm)s' there. Write it down before the first start."
             )
             % names
         )
@@ -3265,9 +3640,10 @@ def start_confirmation(guest, host_keeps_text, gate):
         details.append(
             _(
                 "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), "
-                "log in, and run 'virsh -c %(uri)s destroy %(uuid)s'."
+                "log in, and run 'virsh -c %(uri)s destroy %(vm)s'. Write it down before the "
+                "first start."
             )
-            % {"uri": _LOCAL_RECOVERY_URI, "uuid": guest.uuid}
+            % names
         )
     details.append(_("If the start fails, the VM stays shut off and you can try again."))
     for item in gate.warnings:
@@ -3338,6 +3714,19 @@ def force_off_confirmation(guest):
                 "Force off ends the VM at once, like pulling the power cable. Unsaved work in "
                 "Windows is lost. Use it before Windows Setup copies files, when Windows does "
                 "not respond, or when the VM is paused."
+            )
+        ],
+    )
+
+
+def console_confirmation(guest):
+    """The question before the console window opens without an emulated display"""
+    return Confirmation(
+        _("Open the console of '%(name)s'?") % {"name": guest.name},
+        [
+            _(
+                "The console has no picture now, and it takes keyboard and mouse away from "
+                "Looking Glass if that is open."
             )
         ],
     )

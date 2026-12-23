@@ -17,12 +17,16 @@ from ..connmanager import vmmConnectionManager
 
 def _selected_conn(manager, title):
     """
-    The connection that is selected in the manager window. None, after a
+    The connection that is selected in the manager window, or the only one
+    there is: right after the start nothing is selected. None, after a
     message with ``title``, without one or while it is not active.
     """
     conn = manager.current_conn()
+    conns = list(vmmConnectionManager.get_instance().conns.values())
+    if conn is None and len(conns) == 1:
+        conn = conns[0]
     if conn is None:
-        if vmmConnectionManager.get_instance().conns:
+        if conns:
             hint = _("Select a connection in the main window, then try again.")
         else:
             # The list is empty: there is nothing to select
@@ -33,7 +37,10 @@ def _selected_conn(manager, title):
         if conn.is_connecting():
             hint = _("Wait until the main window shows it as connected, then try again.")
         else:
-            hint = _("Double-click it in the main window to connect it, then try again.")
+            hint = _(
+                "Double-click it in the main window to connect it, and enter the password within "
+                "30 seconds when a window asks for it. Then try again."
+            )
         manager.err.val_err(_("The connection is not active."), hint, title=title)
         return None
     return conn
@@ -66,7 +73,9 @@ def _continue_setup_cb(src_ignore, manager):
 
     from .window import vmmBlueVM
 
-    vmmBlueVM.show_instance(manager, conn, page="setup")
+    # The Setup tab passes over a VM that is not one of blueVM
+    vm = manager.current_vm()
+    vmmBlueVM.show_instance(manager, conn, page="setup", vm_uuid=vm.get_uuid() if vm else None)
 
 
 def setup_menu(manager):
