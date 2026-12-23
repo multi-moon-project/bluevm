@@ -1447,8 +1447,10 @@ monitor or GNOME.
   exit 11; after that the rollback gives 0, or 10 when dracut ended while it waited, and then 0 at the next try.
 - A loss of power while `setup-vfio` builds an image is harmless, because dracut itself freezes and thaws `/boot`: the VM
   starts, `check` names the open record, and `rollback` undoes it. The images that blueVM put back itself were only
-  synchronised: a cut within about 30 seconds after a rollback started the old image, and with two kernels ended in a kernel
-  panic until another entry had been started once.
+  synchronised: a cut soon after a rollback started the old image, and with two kernels ended in a kernel panic until another
+  entry had been started once. Soon can be a minute: on a busy PC GRUB still saw the old file 47 and 62 seconds after the
+  rename. After `sync -f /boot`, `sync` or a freeze it saw the new one at once (ext4), and a cut right after a rollback and
+  `sync -f /boot` started the restored image.
 - A full `/boot`, one that is mounted read-only or not mounted at all, configuration files that cannot be written, a file of
   somebody else at blueVM's place: refused or restored, never a half change.
 - Root can use the reserved blocks of ext4. A rollback still worked with 61 MiB "available" in `df`, and failed only when
@@ -1462,8 +1464,8 @@ monitor or GNOME.
 - From that start `rollback` works, from the rescue entry `remove-vfio`.
 - Starting the rescue entry, or an entry with an edited line, changes neither `grubby --default-index` nor the default kernel.
 - A dead rescue entry can be made again while early binding is off: its three files are removed, then
-  `kernel-install add <version> /lib/modules/<version>/vmlinuz`, one to two minutes. The image of the running kernel is built
-  again too. Tried as root, not in the form with `sudo`.
+  `kernel-install add <version> /lib/modules/<version>/vmlinuz`, one to two and a half minutes. The image of the running
+  kernel is built again too. Tried as root and with `sudo`; the new entry starts, also after early binding is on again.
 
 **F9.47 Other programs while blueVM changes boot files.** (high; VM)
 - dnf through a pipe fails at once with "Rpm transaction failed.", exit 1, and installs nothing. dnf on a terminal waits and
@@ -1475,7 +1477,11 @@ monitor or GNOME.
   `/var/tmp` held 323 MB of dracut's files at one look. `/boot` must have 1.2 times the size of the image plus 16 MiB free.
 - Read on the reference PC as a normal user: its image has 161,915,391 bytes, the rescue image 274,724,947, and `/boot` (ext4,
   1946 MiB) has 1360 MiB free. By that formula `setup-vfio` needs about 201 MiB there.
-- Evidence for F9.45 to F9.47: the transcripts of the drills, kept outside this repository (`transcripts/drills*`).
+- `menu_show_once=1` in grubenv (`sudo grub2-editenv - set menu_show_once=1`) shows the menu at the next start for a minute. After
+  a start without a login (`boot_success=0`) it comes by itself for some seconds. F4 or F8, pressed again and again, opens it
+  and it stays; Esc again and again ends at `grub>`, where `normal`, Enter and an arrow key bring it back.
+- Evidence for F9.45 to F9.47: the transcripts of the drills and of the agent that repeated them, kept outside this
+  repository (`transcripts/drills*`, `transcripts/confirm*`).
 
 ### What stays open
 
