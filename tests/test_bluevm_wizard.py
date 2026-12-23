@@ -380,9 +380,11 @@ class _Folders:
         self.refreshed.append(name)
         if name in self.errors:
             raise self.errors[name]
+        # A call that libvirt refuses measures nothing
+        result = self._refresh(pool, flags)
         if name in self.free:
             self._found[name] = self.free[name]
-        return self._refresh(pool, flags)
+        return result
 
 
 def _host(tmp_path, driver="nouveau", audio_driver="snd_hda_intel", **kwargs):
@@ -947,15 +949,19 @@ def test_bluevm_wizard_refresh_pools_error(monkeypatch, caplog, name, code, reas
 
 
 @pytest.mark.parametrize("code", [libvirt.VIR_ERR_NO_SUPPORT, libvirt.VIR_ERR_INTERNAL_ERROR])
-def test_bluevm_wizard_refresh_pools_no_list(monkeypatch, code):
+def test_bluevm_wizard_refresh_pools_no_list(monkeypatch, caplog, code):
     """
     Without storage pools, or without an answer about them, there is nothing
-    to refresh: gather_host_facts() tells the two apart
+    to refresh: gather_host_facts() tells the two apart. The log has the
+    reason.
     """
+    caplog.set_level(logging.DEBUG, logger="virtinst")
     conn = wizard_conn(VARIANT_NONQEMU)
     monkeypatch.setattr(libvirt.virStoragePool, "refresh", _never("virStoragePool.refresh"))
-    monkeypatch.setattr(libvirt.virConnect, "listAllStoragePools", _fail(libvirt_error(code)))
+    error = libvirt_error(code, "synthetic answer")
+    monkeypatch.setattr(libvirt.virConnect, "listAllStoragePools", _fail(error))
     refresh_pools(conn)
+    assert "Cannot list the storage pools to refresh them: synthetic answer" in caplog.text
 
 
 ###########
@@ -3486,9 +3492,9 @@ def test_bluevm_wizard_access_fix_confirmation_facts():
 _FAILED = "blueVM could not create the VM 'win11-nvidia'."
 _IN_USE = "The disk image is in use now. Review the choices and create again."
 _NO_ANSWER = (
-    "blueVM could not check whether another VM uses %s. Nothing was created or changed. If the "
-    "details name a missing file, refresh its storage pool in Connection Details > Storage. Then "
-    "create again."
+    "blueVM could not check whether another VM uses %s. Nothing was created or changed. Click "
+    "Create again. If that fails too and the details name a missing file, refresh its storage "
+    "pool in Connection Details > Storage."
 )
 _STILL_DEFINED = "The VM 'win11-nvidia' is still defined. Delete it in the main window."
 _VOLUME_KEPT = "The disk volume '%s' was kept because the VM still refers to it." % NEW_DISK

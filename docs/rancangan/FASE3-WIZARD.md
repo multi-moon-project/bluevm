@@ -647,7 +647,8 @@ virtinst/diskbackend.py:138-166), and that can be the download folder. The
 search does not pass over such a volume, because it can also be an overlay on an
 unplugged disk. The refresh before the preview takes such a file off the list
 (POOL-1). So it stops Create only when it was deleted after that, or when its
-pool is a network share. Start Over refreshes nothing. So the texts of both say
+pool is a network share. In the first case the next click on Create works
+(section 3.10). Start Over refreshes nothing (POOL-N1). So the texts of both say
 how to go on.
 
 **`check_page` rules.** Every page check is also re-run by `build_preview`,
@@ -1083,9 +1084,11 @@ confirmation.
    file, or new users have appeared that the tick did not cover. Any exception
    of the search, here and in step 3.1, stops Create before it makes anything:
    "blueVM could not check whether another VM uses %(path)s. Nothing was created
-   or changed. If the details name a missing file, refresh its storage pool in
-   Connection Details > Storage. Then create again." The details have the text
-   of libvirt.
+   or changed. Click Create again. If that fails too and the details name a
+   missing file, refresh its storage pool in Connection Details > Storage." The
+   details have the text of libvirt. For a file that was deleted by hand a second
+   click is enough: after a failed Create the window makes a new summary, and
+   that refreshes the pools of the types `dir` and `fs` first (POOL-N3).
 3. **New volume** (if any):
    1. Look the pool up by name. Refuse when `UUIDString()` differs from
       `preview.new_volume.pool_uuid` (SAF-24) or when `not pool.isActive()`.
@@ -2462,7 +2465,20 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   refresh can take a while, so it never runs in the GTK thread. Back and Cancel
   do not wait for a worker, so the next one can start while the last one still
   refreshes. A lock of the window lets one refresh end before the next begins.
-  Only the workers take it.
+  It opens after every error, also one that nobody expected, as when the
+  connection is closed meanwhile: otherwise each later worker would wait without
+  an end (POOL-N2). Only the workers take it. After a failed Create with a new
+  disk, their refresh for the new summary can overlap with that of
+  `_refresh_pool()` below. That does no harm (POOL-N5).
+  - **Limit (POOL-N4).** Once the user has opened the storage browser of the
+    wizard, the window can stand still for a moment after a refresh. That browser
+    follows the pool that it shows, also while it is hidden, and makes its list of
+    files again in the GTK thread ([S] virtManager/hoststorage.py,
+    `_populate_vols()`). It was measured on the test driver, with 150
+    microseconds more for each call of libvirt and on a busy computer: less than
+    0.1 s with 20 files in that pool, up to 0.5 s with 300 and up to 2.7 s with
+    1500. A browser that is still open also loses the file that is chosen in it.
+    A pool with disk images has few files, so the program does nothing about it.
 - **Busy state of the wizard.** While a worker runs, the spinner shows and
   Forward and Create are insensitive. Back and Cancel stay sensitive, and a
   Back click increases the generation.
@@ -3384,14 +3400,16 @@ of these:
   `offline` is not listed and stays inactive (T-13). Both networks are
   listed with their state.
 - **Refresh of the pools (POOL-1).** The test driver takes a refresh and changes
-  nothing, so stand-ins let `info()` give what the last refresh found.
+  nothing, so stand-ins let `info()` give what the last refresh found. They ask
+  the driver first: a refresh that it refuses finds nothing (POOL-N2).
   - The facts have the free space of now after `refresh_pools()`, and not
     before, on the main and the remote URI.
   - Each active pool of the types `dir` and `fs` is refreshed once. `offline`,
     `blockpool` and a pool of the type `netfs` are not.
   - Three errors of libvirt, each in each of the three pools: this pool keeps its
     old number, the others get the new one, and the log has the reason. No error
-    leaves the function, also not when libvirt has no list of pools.
+    leaves the function, also not when libvirt has no list of pools. The log has
+    the reason then too.
 - **Connection gate.**
   - The session URI sets `conn_problem`.
   - The non-QEMU URI sets the "Connect to qemu:///system" text (T-20).
@@ -3737,6 +3755,8 @@ selected pool".
     refreshes them, and neither does a page without an error.
   - Two workers never refresh at the same time.
   - When libvirt refuses, the wizard goes on to Create with the old number.
+  - After an error that nobody expected, Try Again refreshes the pools and does
+    not wait for the worker before it (POOL-N2).
   - An error that holds only for the old facts keeps nobody on the page. What it
     said about other VMs with the disk image is gone too.
 - **Resources.** The memory radios and the custom spin feed
@@ -3786,6 +3806,8 @@ selected pool".
     and `on_created(uuid)` runs.
   - On `CreateError`, `show_err` receives every leftover line in its details,
     and no "Traceback" (T-02).
+  - When a file of a pool was deleted by hand after the summary, Create refuses,
+    and the next click makes the VM (POOL-N3).
   - An unexpected exception shows upstream's traceback in the details.
   - virt-manager refreshes the pool of a new disk once, after Create and also
     after a failed one, and none for an existing disk (gui-20). With the real
@@ -4050,6 +4072,8 @@ make at least one test fail.
     `gather_host_facts()`;
   - refresh an inactive pool or one of the type `netfs`, or leave out the type
     `fs`;
+  - refresh with a flag that libvirt refuses, or keep the lock after an error that
+    nobody expected;
   - let an error of libvirt stop the wizard or the refresh of the other pools, or
     keep it out of the log.
 
@@ -4555,3 +4579,17 @@ first one was seen on libvirt's test driver too.
 | POOL-1 | minor | fixed | **Problem:** the media page showed the free space of the time when virt-manager connected, because libvirt measures a pool only at a refresh. After the user had made room for the disk, the page still said "Choose at most 62 GiB", and nothing said that virt-manager had to be started again. For the same reason a file of a pool that was deleted by hand stopped Create. <br>**Fix:** `refresh_pools()`. The workers of the window have libvirt refresh the pools before they read the host facts, one refresh at a time, and check a page with an error again (§3.3, §5.4, §5.5). Pools of the type `netfs` keep the old number: their refresh can wait without an end. <br>**Tests:** §6.5, §6.6. |
 | POOL-2 | nit | fixed | **Problem:** "as libvirt last measured it" tells the owner nothing, and since POOL-1 the number is as new as the page. <br>**Fix:** the words are gone from the media page, the summary and the question before Create (§3.4, §5.3, §5.6). <br>**Tests:** §6.5, §6.6. |
 | POOL-3 | nit | left as it is | **Problem:** who clicks into the field for the disk size, which shows 75, and types 70 gets 7570. Seen on a virtual screen with GTK 3.24.52: Tab selects the number, and so does the wizard when it sets the focus after an error, so typing replaces it. A click selects nothing, as in every field of GTK. The guide says to delete the number first. |
+
+### Check of the refresh, 23 December 2026
+
+An independent check of POOL-1 to POOL-3 used the real window on a virtual
+screen, with libvirt's test driver, and planted 15 bugs. Three of them passed
+all tests; each fails at least one test now (section 6.8).
+
+| ID | Severity | Disposition | What changed |
+|---|---|---|---|
+| POOL-N1 | minor | open | **Problem:** two places of the Setup tab still use the lists of the last refresh. After a file of any active pool was deleted by hand, Start Over keeps the disk that it should delete, and its notice says how to delete it. After the ISO of an install was deleted from a pool, the start check says that it is there, so only the start itself fails. Both are safe: no data is lost. <br>**Open:** `setup.py` and `provisioning.py` did not belong to this change. For Start Over, `refresh_pools()` before the deletion is enough. Its price: an overlay on an unplugged disk is off the lists then and does not protect its base image any more (§3.4). The start check must not refresh, because that can wait without an end (§3.3). There "the file is gone" has to win over the list, which changes the rule `start-media` (§4.7). |
+| POOL-N2 | minor | fixed | **Problem:** three planted bugs passed all tests: a refresh that libvirt always refuses, a lock that stays closed after an unexpected error, and a missing line in the log. <br>**Fix:** tests only; the program was right. <br>**Tests:** §6.5, §6.6. |
+| POOL-N3 | nit | fixed | **Problem:** after a failed Create the text sent the user to Connection Details, although the window refreshes the pools itself by then. <br>**Fix:** the text says to click Create again, and names Connection Details only for the case that this fails too (§3.10). <br>**Tests:** §6.5, §6.6. |
+| POOL-N4 | nit | left as it is | **Problem:** once the storage browser of the wizard was opened, the window stands still for a moment after each refresh, and longer with many files in the pool. <br>**Decision:** a limit (§5.5). |
+| POOL-N5 | nit | fixed | **Problem:** the docstring of `_read_facts()` said that libvirt gets one refresh at a time from the window. That holds for its workers only. <br>**Fix:** it says so now, and so does §5.5. |

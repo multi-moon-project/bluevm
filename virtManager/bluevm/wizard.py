@@ -616,8 +616,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
     def _read_facts(self, backend):
         """
         New HostFacts, with the free space that the storage pools have now.
-        Only for the workers: a refresh can take a while. libvirt gets one at
-        a time from this window.
+        Only for the workers: a refresh can take a while. The workers of this
+        window ask libvirt for one at a time.
         """
         with self._refresh_lock:
             wizard.refresh_pools(backend)

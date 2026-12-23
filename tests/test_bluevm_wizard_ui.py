@@ -747,9 +747,11 @@ def _measure(monkeypatch, free):
         return state[:3] + [found[pool.name()] * GIB] if pool.name() in found else state
 
     def refresh(pool, flags=0):
+        # A call that libvirt refuses measures nothing
+        result = real_refresh(pool, flags)
         if pool.name() in free:
             found[pool.name()] = free[pool.name()]
-        return real_refresh(pool, flags)
+        return result
 
     monkeypatch.setattr(libvirt.virStoragePool, "info", info)
     monkeypatch.setattr(libvirt.virStoragePool, "refresh", refresh)
@@ -1540,6 +1542,29 @@ def test_bluevm_wizard_ui_refresh_error(make, monkeypatch):
     assert ui.errors() == []
     assert ui.win._facts.pool("default").available == free
     assert ui.can_use("wizard-create")
+
+
+def test_bluevm_wizard_ui_refresh_bug(make):
+    """
+    POOL-1: a refresh that ends with an error of another kind, as when the
+    connection is closed meanwhile, does not keep the next worker waiting
+    """
+    ui = make()
+    recorder = ui.recorders["wizard.refresh_pools"]
+    refresh_pools = recorder.func
+
+    def fail(_conn):
+        raise AttributeError("'NoneType' object has no attribute 'listAllStoragePools'")
+
+    recorder.func = fail
+    ui.open()
+    assert ui.sees("wizard-retry")
+    # With a closed lock Try Again would wait here without an end
+    assert not ui.win._refresh_lock.locked()
+    recorder.func = refresh_pools
+    ui.click("wizard-retry")
+    ui.work()
+    assert ui.can_use("wizard-forward")
 
 
 @pytest.mark.parametrize("page", [PAGE_RESOURCES, PAGE_MEDIA])
@@ -4099,3 +4124,39 @@ def test_bluevm_wizard_ui_create_after_a_change(make):
     name, reason = ui.rows("summary-problems")[0]
     assert name == "Error: Name, memory and CPU"
     assert "The name 'win11-nvidia-2' is free." in reason
+
+
+def test_bluevm_wizard_ui_create_missing_file(make, monkeypatch):
+    """
+    POOL-1: a file of another pool is deleted by hand after the summary was
+    made, so Create refuses. Its message says to click Create again, and that
+    is enough: the wizard refreshes the pools for the new summary.
+    """
+    ui = make()
+    ui.host.preview = None
+    ui.goto(PAGE_SUMMARY)
+    describe = libvirt.virStorageVol.XMLDesc
+    refresh = libvirt.virStoragePool.refresh
+
+    def no_file(vol, *args):
+        if vol.path() == OTHER_ISO:
+            raise libvirt_error(libvirt.VIR_ERR_NO_STORAGE_VOL, "no storage vol " + OTHER_ISO)
+        return describe(vol, *args)
+
+    def read_folder(pool, flags=0):
+        if pool.name() == "isos":
+            pool.storageVolLookupByName("other.iso").delete(0)
+        return refresh(pool, flags)
+
+    monkeypatch.setattr(libvirt.virStorageVol, "XMLDesc", no_file)
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", read_folder)
+    _create(ui)
+    gtkstub.run_job(ui.jobs)
+    ((_method, summary, details, _title),) = ui.errors()
+    assert details.endswith("no storage vol " + OTHER_ISO)
+    ui.work()
+    _create(ui)
+    gtkstub.run_job(ui.jobs)
+    assert len(ui.errors()) == 1
+    assert ui.created == [ui.host.conn.lookupByName(DEFAULT_VM_NAME).UUIDString()]
+    assert "Nothing was created or changed. Click Create again. If that fails too" in summary

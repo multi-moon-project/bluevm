@@ -2025,8 +2025,8 @@ class _Creation:
             raise CreateError(
                 _(
                     "blueVM could not check whether another VM uses %(path)s. Nothing was created "
-                    "or changed. If the details name a missing file, refresh its storage pool in "
-                    "Connection Details > Storage. Then create again."
+                    "or changed. Click Create again. If that fails too and the details name a "
+                    "missing file, refresh its storage pool in Connection Details > Storage."
                 )
                 % {"path": path},
                 _error_details(e),
