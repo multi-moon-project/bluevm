@@ -45,7 +45,7 @@ from tests import test_bluevm_vfio as vfiotests
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
-from virtinst.bluevm import hostcli, hostinspect, hostrun, hostwrite, txn, txncmd
+from virtinst.bluevm import hooks, hostcli, hostinspect, hostrun, hostwrite, txn, txncmd
 
 A = "/etc/modprobe.d/bluevm-vfio.conf"
 B = "/etc/dracut.conf.d/bluevm-vfio.conf"
@@ -2173,6 +2173,11 @@ def test_bluevm_txn_journal_unreadable(hosts, content):
     assert _mode(env, txn.JOURNAL + ".invalid") == 0o600
     assert fakes.journal_states(env) == {txid: "applied"}
     _agree(env, txid, "applied")
+    # Such a journal does not list the change as unfinished: a rollback
+    # undoes it at once
+    _put(env, txn.JOURNAL, content, 0o644)
+    _run(env, "rollback", "--last", "--yes")
+    _agree(env, txid, "rolled-back")
 
 
 @pytest.mark.usefixtures("ops")
@@ -2567,8 +2572,8 @@ def _with_hook(env):
 
 @pytest.mark.usefixtures("ops")
 @pytest.mark.parametrize("damaged", [False, True])
-@pytest.mark.parametrize("left", ["hook", "leftover", "nothing"])
-def test_bluevm_txn_abandon_removed_hook(hosts, left, damaged):
+@pytest.mark.parametrize("left", ["hook", "leftover", "nothing", "unknown"])
+def test_bluevm_txn_abandon_removed_hook(hosts, monkeypatch, left, damaged):
     # S7N-04: with the hook and all that libvirt would run in its place gone,
     # remove-hooks has done its job. The commands of the undo bring it back.
     env = hosts(prepare=_with_hook)
@@ -2581,12 +2586,33 @@ def test_bluevm_txn_abandon_removed_hook(hosts, left, damaged):
         os.unlink(_local(env, HOOK))
     if left == "leftover":
         _put(env, QEMU_D + "/.bluevm-bluevm.0123abcd.tmp", NEW_HOOK, 0o755)
+    elif left == "unknown":
+
+        def hook_state(_env):
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+        monkeypatch.setattr(hooks, "hook_state", hook_state)
     [change] = _json(env, "rollback", txid, "--abandon", "--dry-run")["plan"]["changes"]
     details = change["details"]
     gone = "The hook is gone already, so nothing is left to do by hand."
     assert (gone in details) is (left == "nothing")
     # A record without steps has no commands to undo them
     assert (GUIDE in details) is ("sudo " in "\n".join(details)) is (damaged and left != "nothing")
+
+
+@pytest.mark.usefixtures("ops")
+@pytest.mark.parametrize("state", txn.OPEN_STATES + ("applied",))
+def test_bluevm_txn_abandon_hook_wanted(hosts, state):
+    # Whoever undoes a remove-hooks wants the hook back, and --abandon does
+    # not bring it. In every other state it was to go.
+    env = hosts()
+    txid = "20261220T080000Z-remove-hooks-00aa"
+    _put_record(env, txid, _data(txid, state, ["file:" + HOOK]))
+    [change] = _json(env, "rollback", txid, "--abandon", "--dry-run")["plan"]["changes"]
+    lines = ["The hook is gone already, so nothing is left to do by hand."]
+    if state in ("rolling-back", "rollback-failed"):
+        lines.append("To have it back, run 'sudo bluevm-host install-hooks' after this.")
+    assert change["details"] == lines
 
 
 @pytest.mark.usefixtures("ops")
@@ -5861,6 +5887,17 @@ def test_bluevm_txn_check(hosts, ops):
     assert _setup_results(env, hostcli.EXIT_CHECK_WARNINGS) == [restart] + wanted[2:]
 
 
+def test_bluevm_txn_check_restart_beside(hosts, ops):
+    # A record that only cannot be read is no half of a change, so the
+    # restart does not wait for it (owner-10)
+    ops.images()
+    env = hosts(prepare=_with_images)
+    _apply(env, *IMAGES)
+    _damaged(env, "unparsable")
+    titles = [item[1] for item in _setup_results(env, hostcli.EXIT_CHECK_ERRORS)]
+    assert titles == ["Unreadable record " + TXID, "Restart to apply test-image"]
+
+
 # What works beside an unfinished change, by its operation
 BESIDE = {
     "setup-iommu": "remove-hooks, remove-vfio and the hugepages commands",
@@ -5990,6 +6027,10 @@ def test_bluevm_txn_restart_pending(hosts, ops, monkeypatch):
     assert _restarts(env) == ([], [])
     txid = _apply(env, *IMAGES)
     assert _restarts(env) == (["Restart to apply test-image"], [txid])
+    # The preview of its rollback has the same facts (owner-09)
+    [entry] = _json(env, "history")["transactions"]
+    assert entry["restart_pending"] is True
+    assert _json(env, "rollback", "--last", "--dry-run")["transaction"] == entry
     # The rollback of a restart-pending change is one too: blueVM cannot
     # know whether a restart came in between (R7-T-09)
     make = _copies(env)

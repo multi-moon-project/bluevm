@@ -174,7 +174,7 @@ class Host:
     def killed(self, command, point, **where):
         """bluevm-host is killed at a ``point`` of ``command``; what it did until then stays"""
         plan = fakes.FaultPlan().at(point, crash=True, **where)
-        fakes.run_cli(self.env(answer="y", faults=plan), [command], expect_crash=True)
+        fakes.run_cli(self.env(answer="y", faults=plan), command.split(), expect_crash=True)
         shutil.rmtree(self.root)
         os.rename(plan.frozen, self.root)
 
@@ -1833,6 +1833,43 @@ def test_bluevm_hostflow_unfinished(path, command, way):
     assert "Nothing to do" in outs[-1]
     pc.reboot()
     assert _differences(start, pc.tree()) == []
+
+
+@pytest.mark.parametrize("state", ["rolling-back", "rollback-failed"])
+def test_bluevm_hostflow_hook_wanted(path, state):
+    # The owner undoes remove-hooks to have the hook again, and that rollback
+    # does not finish. The commands that the answers name lead to it.
+    pc = PC(path)
+    pc.run("install-hooks", "--yes")
+    pc.run("remove-hooks", "--yes")
+    txid = pc.newest("remove-hooks")
+    if state == "rolling-back":
+        pc.killed("rollback --last", "undo:1:undo")
+        out = pc.check(ERRORS).text
+    else:
+        pc.build.write(txn.TxStore.txdir(txid) + "/backup/0-0.bin", "damaged", mode=0o600)
+        out = pc.run("rollback", "--last", wanted=INCOMPLETE, answer="y")
+    assert pc.transactions("remove-hooks", state) == [txid]
+    abandon = ["rollback", txid, "--abandon"]
+    assert "sudo bluevm-host " + " ".join(abandon) in out
+    [install] = _named(pc.run(*abandon, answer="y"))
+    pc.run(*install, answer="y")
+    assert pc.check(ERRORS).status("hook") == ["ok"]
+
+
+def test_bluevm_hostflow_hook_not_written(path):
+    # install-hooks is killed before there is a hook. Unlike a remove-hooks
+    # it has not done its job then: what it made is named.
+    pc = PC(path)
+    start = pc.tree()
+    hooks = os.path.dirname(os.path.dirname(HOOK))
+    pc.killed("install-hooks", "label", path=hooks)
+    txid = pc.newest("install-hooks", "applying")
+    out = pc.run("rollback", txid, "--abandon", answer="y")
+    commands = [line.strip() for line in out.splitlines() if line.strip().startswith("sudo ")]
+    assert commands == ["sudo rmdir " + hooks]
+    os.rmdir(pc.local(hooks))
+    assert pc.tree() == start
 
 
 @pytest.mark.parametrize("mode", [mode for mode in fakes.FakeDracut.MODES if mode != "noise"])

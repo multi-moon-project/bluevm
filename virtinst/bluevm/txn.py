@@ -2927,7 +2927,11 @@ def _by_hand_lines(env, tx, entry):
     """
     if entry["operation"] == "remove-hooks" and _hook_is_gone(env):
         # The commands of the undo would bring it back
-        return [_("The hook is gone already, so nothing is left to do by hand.")]
+        lines = [_("The hook is gone already, so nothing is left to do by hand.")]
+        if entry["state"] in ("rolling-back", "rollback-failed"):
+            # Whoever asked for this rollback wants the hook back
+            lines.append(_("To have it back, run 'sudo bluevm-host install-hooks' after this."))
+        return lines
     if tx is None:
         lines = [removal_guide_text()]
         command = MANUAL_REMOVAL.get(entry["operation"])
