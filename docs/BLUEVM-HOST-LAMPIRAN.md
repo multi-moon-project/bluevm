@@ -85,7 +85,7 @@ Kalau file `/etc/kernel/cmdline` belum ada sebelum `setup-iommu` dijalankan, hap
 sudo rm -f /etc/kernel/cmdline
 ```
 
-Terakhir, jalankan ini dan restart PC:
+Terakhir, jalankan ini dan restart PC. Kalau `/etc/kernel/cmdline` baru saja Anda hapus, jalankan `sudo restorecon /etc/default/grub` saja:
 
 ```bash
 sudo restorecon /etc/default/grub /etc/kernel/cmdline

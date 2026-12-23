@@ -19,7 +19,7 @@ Urutan ini sudah dicoba di VM dengan Fedora 45, tetapi belum di PC ini. Karena i
 - Kabel monitor di port HDMI **motherboard**, di belakang PC dekat port USB. RTX 3070 Ti belum diberi kabel monitor; kabel dayanya tetap terpasang.
 - Semua flashdisk dicabut, supaya PC tidak menyala dari sana. Flashdisk Fedora disimpan di dekat PC.
 - Panduan ini terbuka juga di HP, karena PC akan di-restart tiga kali. Kalau belum, minta tautannya ke Claude.
-- Untuk langkah 8: kabel DisplayPort, input DisplayPort kosong di monitor, serta file ISO (isi DVD) Windows 11 dan virtio-win di folder **Downloads**.
+- Untuk langkah 8: kabel DisplayPort, input DisplayPort kosong di monitor, serta file ISO (isi DVD) Windows 11 dan virtio-win di folder **Downloads**. Ruang kosong di SSD Fedora paling sedikit 85 GB (kolom **Avail** dari perintah `df -h /`); kalau kurang, minta Claude membersihkan berkas kerjanya dulu.
 
 Anda boleh berhenti di antara dua langkah. Hanya langkah 5 yang harus selesai sampai PC di-restart.
 
@@ -56,7 +56,7 @@ Paket blueVM menggantikan paket virt-manager dari Fedora. Aplikasi **Virtual Mac
    sudo dnf install ~/bluevm-paket/virt-manager-*.noarch.rpm
    ```
 
-   Muncul daftar paket dan pertanyaan **Is this ok [y/N]:** (boleh dilanjutkan?). Daftarnya harus memuat `virt-manager` dan `virt-manager-common`; paket lain boleh ikut. Jawab `y`, lalu tunggu **Complete!** (selesai). Peringatan **skipped OpenPGP checks** (tanda tangan paket tidak diperiksa) normal, karena paket ini tidak berasal dari server Fedora. **Nothing to do** (tidak ada yang perlu dilakukan) berarti paketnya sudah terpasang.
+   Muncul daftar paket dan pertanyaan **Is this ok [y/N]:** (boleh dilanjutkan?). Daftarnya harus memuat `virt-manager` dan `virt-manager-common`; paket lain boleh ikut. Jawab `y`, lalu tunggu **Complete!** (selesai). Peringatan **skipped OpenPGP checks** (tanda tangan paket tidak diperiksa) normal, karena paket ini tidak berasal dari server Fedora. **Pending offline transaction has been invalidated** (update Fedora yang sudah diunduh dibatalkan) juga normal: jangan jalankan perintah di baris **To reschedule, run:**, karena Fedora akan menyiapkan update-nya lagi sendiri. **Nothing to do** (tidak ada yang perlu dilakukan) berarti paketnya sudah terpasang.
 2. Pastikan yang terpasang memang paket blueVM:
 
    ```bash
@@ -95,9 +95,9 @@ Menu saat PC menyala punya satu baris cadangan (entri) bernama rescue, artinya p
    ```
 
    Perintah ini tidak menulis apa-apa di layar. Untuk menyembunyikan menunya lagi nanti: `sudo grub2-editenv - set menu_auto_hide=1`.
-2. Restart dari desktop: klik pojok kanan atas layar, klik ikon power, pilih **Restart…**, lalu klik **Restart**. Siapkan jari di tombol panah bawah.
+2. Restart dari desktop: klik pojok kanan atas layar, klik ikon power, lalu pilih **Restart…**. Kalau di jendela yang muncul ada centang **Install pending software updates** (pasang update yang menunggu), **hapus dulu centangnya**. Lakukan ini di setiap restart di panduan ini; update Fedora dipasang setelah langkah 7. Lalu klik **Restart**, dan siapkan jari di tombol panah bawah.
 3. Sesudah logo ASRock muncul menu hitam dengan beberapa baris **Fedora Linux**. Tekan panah bawah: hitungan waktunya berhenti. Pilih `Fedora Linux (0-rescue-…)`, lalu tekan **Enter**. Kalau terlambat, Fedora menyala seperti biasa; restart dan coba lagi.
-4. Tunggu paling lama tiga menit, lalu masuk seperti biasa. Kalau desktop muncul, entri rescue berfungsi.
+4. Tunggu paling lama tiga menit, lalu masuk seperti biasa. Kalau desktop muncul, entri rescue berfungsi. Kalau layar menampilkan angka persen, Fedora sedang memasang update: tunggu sampai selesai dan jangan matikan PC. Sesudah itu ulangi langkah 3, karena PC menyala lagi dengan entri yang biasa.
 5. Restart sekali lagi tanpa menekan apa pun. PC menyala dengan entri yang biasa.
 
 Kalau baris `0-rescue` tidak ada, atau desktop tidak muncul, **jangan kerjakan langkah 5** dan kabari Claude. Dari layar yang macet, tahan tombol power sampai PC mati, lalu nyalakan lagi: entri yang biasa tidak berubah.
@@ -107,6 +107,8 @@ Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedo
 ### Langkah 4: Foto petunjuk darurat ini
 
 **Belum sampai langkah 5? Cukup foto petunjuk ini dengan HP; jangan dikerjakan.** Kerjakan hanya kalau setelah langkah 5 layar tetap gelap lebih dari tiga menit, atau Fedora tidak sampai ke desktop.
+
+**Layar menampilkan angka persen, atau Installing Updates...?** Fedora sedang memasang update. Tunggu sampai PC menyala lagi sendiri, dan jangan matikan PC.
 
 1. Kalau kabel DisplayPort sudah terpasang di RTX, cabut dulu. Pilih input **HDMI** dengan tombol di monitor. Kalau desktop muncul, PC Anda baik-baik saja: berhenti di sini.
 2. Tahan tombol power 5 sampai 10 detik sampai PC mati, lalu nyalakan lagi. Di sini cara ini aman: file boot sudah tersimpan waktu PC di-restart.
@@ -151,9 +153,9 @@ Setelah langkah ini dan satu kali restart, RTX dipegang oleh **vfio-pci**, drive
    ```
 
    Artinya: sudah diterapkan, cara membatalkannya, dan perlu restart. Kode panjang itu nomor perubahannya, dan di PC Anda berbeda. Kalau hasilnya lain, jangan restart dulu. Cari [arti pesannya](#perintah-ditolak-atau-gagal-arti-pesannya).
-4. Restart dari desktop, seperti di langkah 3. **Jangan menekan tombol power atau reset di casing PC sekarang:** file boot yang baru ditulis bisa belum tersimpan, dan PC bisa gagal menyala. Kalau itu terlanjur terjadi, lihat [Muncul KERNEL PANIC!](#muncul-kernel-panic).
+4. Restart dari desktop, seperti di langkah 3 nomor 2. **Jangan menekan tombol power atau reset di casing PC sekarang:** file boot yang baru ditulis bisa belum tersimpan, dan PC bisa gagal menyala. Kalau itu terlanjur terjadi, lihat [Muncul KERNEL PANIC!](#muncul-kernel-panic).
 
-Desktop muncul seperti biasa di monitor yang sama. Kalau sesudah tiga menit layar tetap gelap, larangan tadi tidak berlaku lagi: kerjakan [langkah 4](#langkah-4-foto-petunjuk-darurat-ini).
+Desktop muncul seperti biasa di monitor yang sama. Kalau layar menampilkan angka persen, Fedora sedang memasang update: tunggu sampai selesai. Kalau sesudah tiga menit layar tetap gelap, larangan tadi tidak berlaku lagi: kerjakan [langkah 4](#langkah-4-foto-petunjuk-darurat-ini).
 
 Berubah pikiran? Cara mengembalikan RTX ada di [Riwayat dan pembatalan](#riwayat-dan-pembatalan).
 
@@ -185,6 +187,8 @@ Jawab `y`. Selesai dalam beberapa detik, tanpa restart. Jangan menyalakan VM seb
 
 Lalu jalankan `sudo bluevm-host check` sekali lagi. Baris terakhirnya harus **No problems found.** (tidak ada masalah). **1 check has a warning.** (satu peringatan) juga baik kalau peringatannya hanya **Memory for huge pages**.
 
+Sekarang update Fedora yang menunggu boleh dipasang: restart dari desktop dan biarkan centang **Install pending software updates** terpasang. Layar menampilkan angka persen selama beberapa menit. Setelah desktop muncul, jalankan `check` sekali lagi; hasilnya harus sama.
+
 ### Langkah 8: Sambungkan DisplayPort, lalu buat VM
 
 1. Sambungkan RTX 3070 Ti ke monitor yang sama dengan kabel DisplayPort. PC boleh tetap menyala, dan kabel HDMI tetap terpasang. Kalau monitor tidak punya input DisplayPort, kabari Claude dulu.
@@ -196,7 +200,7 @@ Lalu jalankan `sudo bluevm-host check` sekali lagi. Baris terakhirnya harus **No
    - **virtio-win ISO** (driver untuk VM): file `virtio-win…`, dengan cara yang sama.
    - **Create a new disk in a storage pool** (buat disk baru di SSD Fedora). **Jangan memilih SSD 512 GB:** penjaga VM tidak melindunginya, dan isinya bisa tertimpa.
    - **Fix Permissions...** (perbaiki izin) di halaman terakhir kalau ada, baru **Create** (buat).
-5. Tab **Setup** (penyiapan) lalu menuntun Anda menyalakan VM dan memasang Windows. Membukanya lagi nanti: menu **blueVM > Continue Setup...**. Panduan ini selesai di sini.
+5. Tab **Setup** (penyiapan) lalu menuntun Anda menyalakan VM dan memasang Windows. Membukanya lagi nanti: klik baris **QEMU/KVM**, lalu menu **blueVM > Continue Setup...**. Panduan ini selesai di sini.
 
 Sebelum mengembalikan RTX ke Fedora, cabut kabel DisplayPort-nya. Kalau tidak, kotak login bisa muncul di layar yang tidak terlihat. Cabut juga kabel itu kalau jendela atau penunjuk mouse hilang di Windows asli.
 
@@ -356,7 +360,7 @@ Di jendela blueVM, klik **Details** untuk melihat pesan lengkapnya. Kalau ada tu
 | **Timeout was reached** sesaat setelah `install-hooks` | Nyalakan VM sekali lagi |
 | Pesan lain | Foto layarnya dan kabari Claude |
 
-**Copot penjaga VM hanya kalau penjaganya sendiri yang rusak:** pesannya **cannot execute binary … Permission denied**, atau **internal error** tepat sesudah **blueVM hook:**.
+**Copot penjaga VM hanya kalau penjaganya sendiri yang rusak:** pesannya memuat **cannot execute binary … Permission denied** atau **blueVM hook: internal error**. Tulisan **internal error** di depan **blueVM hook:** ada di setiap penolakan, dan bukan tanda penjaganya rusak.
 
 ```bash
 sudo bluevm-host remove-hooks
