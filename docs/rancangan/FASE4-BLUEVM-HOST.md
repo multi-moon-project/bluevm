@@ -1758,10 +1758,22 @@ def read_history(hostfs) -> list      # /var/lib/bluevm/journal.json, unprivileg
 
 ### 9.3 GUI (optional slice S10)
 
-- `virtManager/bluevm/hostsetup.py` adds `vmmBlueVMHostSetup(vmmGObjectUI)` from `ui/bluevm-hostsetup.ui` (GTK 3.22): summary label, monospace TextView with the plan and notes, Apply and Cancel.
-- In the Host Check tab, a result whose `action` is set and allowed by `hostclient.GUI_ACTIONS` gets a "Fix..." button; only for local connections, the same rule as `local_hostfs`.
-- Fix runs `hostclient.preview()` in a thread and shows the dialog. For `rollback` that is `preview("rollback", [txid], privileged=True)`, because only root can read the record (section 3.9), so the user gives the password for the plan and again for the change. Apply runs `hostclient.apply()` in a thread with Cancel disabled, shows the result and the restart note, and re-runs the checks.
-- The page calls `hostcheck.summarize()` on its own results together with those of `check --setup-only --json` (section 4.4), which `hostclient.check_results()` turns into `CheckResult`s with their `note` (section 3.7); otherwise every note would count as a check that could not be completed (S2 review, V-04). Without root check #8 can only say that it needs root, so the page offers one run of `check` with `preview(..., privileged=True)`.
+- `virtManager/bluevm/hostsetup.py` adds `vmmBlueVMHostSetup(vmmGObjectUI)` from `ui/bluevm-hostsetup.ui` (GTK 3.22), a modal window: what the command is for, a status line, the plan with its notes in a monospace TextView, Apply and Cancel. The plan is the text of the dry run in full (section 3.6) without its digest, with the warnings first. Refusals replace the changes, each with its advice, and there is no Apply then.
+- In the Host Check tab, a result whose `action` is set and allowed by `hostclient.GUI_ACTIONS` gets a "Fix..." button; only for local connections, the same rule as `local_hostfs`, and never a note. A check result has no field for arguments: the TXID for `rollback` comes from its title and its advice, and without exactly one there is no button; the address for `setup-vfio` comes from its id.
+- Fix opens the dialog and runs `hostclient.preview()` in a thread. The plan of a rollback needs root, because only root can read the record (section 3.9): the dialog first says that the password will be asked twice, and runs `preview(..., privileged=True)` when the user clicks Show Changes.
+- Apply runs `hostclient.apply()` in a thread with the digest of the plan on display. While pkexec asks or bluevm-host works as root, Cancel, Escape and the close button do nothing, and the app does not exit when its other windows close. Then the dialog shows the result, the restart note last, and the page re-runs the checks without root, so without a password window that nobody asked for.
+
+| Apply ends with | The dialog shows |
+|---|---|
+| 126, 127, `HelperUnavailable` | the message, "Nothing was changed.", and the same plan with Apply |
+| 11 | the text of bluevm-host, and the same plan with Apply |
+| 8 or 10 | the plan of the answer as a new preview; a changed one waits for another Apply |
+| 0 | what the state in the JSON says: made, undone, or nothing to do |
+| 6 | the change was undone |
+| 7 | it was not undone completely: `manual_steps` first, in their order, then the messages |
+| anything else, such as a signal, an answer that cannot be read or a `PermissionError` | blueVM does not know whether the change was made; `sudo bluevm-host history` tells it |
+
+- The page calls `hostcheck.summarize()` on its own results together with those of `check --setup-only --json` (section 4.4), which `hostclient.check_results()` turns into `CheckResult`s with their `note` (section 3.7); otherwise every note would count as a check that could not be completed (S2 review, V-04). Without root check #8 can only say that it needs root, so while `complete_view` is false the page offers one run of `check` with `preview(..., privileged=True)` (`ui/bluevm-hostcheck.ui`). That run makes the host checks too; the page keeps its own result for each id that both have. When `bluevm-host` gives no answer, the page still lists its own results, and an INFO result says why the setup checks are missing.
 - Tests in `tests/test_bluevm_ui.py` with the existing `_FakeGObjectUI` stand-ins and a fake spawn.
 
 ---

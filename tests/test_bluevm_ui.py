@@ -6,7 +6,8 @@
 """
 Tests of the blueVM GTK UI (virtManager/bluevm) that need no display: the
 texts, icons and result rows of the Host Check page, Host Check runs and the
-reaction of the page to connection state changes, the blueVM menu of the
+reaction of the page to connection state changes, its checks through
+bluevm-host and the dialog of its Fix buttons, the blueVM menu of the
 manager window, the blueVM window, its signal handlers, its one instance per
 connection and its cleanup, the blueVM .ui files, and the import of each
 virtManager/bluevm module without a display. The summary line and the
@@ -25,7 +26,9 @@ FakeObject lists it, keeps its state in a private record that the code under
 test cannot reach through a public attribute, and does what GTK 3 does for
 the calls that it models, show_all() included. Worker threads and idle
 callbacks run when the test says so, and an idle callback that returns a
-true value runs again, like in GLib.
+true value runs again, like in GLib. Nothing starts bluevm-host or pkexec:
+the FakeSpawn of tests/bluevm_fakes.py answers for them, or runs bluevm-host
+in this process on a fake host.
 
 The stand-ins are tested here too: against the real GTK, GLib, Pango and
 virt-manager classes as far as those work without a display (signatures,
@@ -43,10 +46,12 @@ rest.
 # pylint: disable=use-implicit-booleaness-not-comparison
 
 import ast
+import collections
 import fnmatch
 import functools
 import glob
 import inspect
+import json
 import logging
 import os
 import re
@@ -62,8 +67,13 @@ import libvirt
 import pytest
 
 from virtinst.bluevm import hostcheck
+from virtinst.bluevm import hostcli
+from virtinst.bluevm import hostclient
+from virtinst.bluevm import hostfs
+from virtinst.bluevm import txn
 from virtinst.bluevm.hostcheck import CheckResult
 
+from tests import bluevm_fakes as fakes
 from tests import bluevm_gtkstub as gtkstub
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
@@ -86,6 +96,7 @@ from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable
     vmmerror,
     vmmstoragebrowse,
     uihostcheck,
+    uihostsetup,
     uimenu,
     uisetup,
     uiwindow,
@@ -105,6 +116,7 @@ from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable
     "virtManager.error",
     "virtManager.storagebrowse",
     "virtManager.bluevm.hostcheck",
+    "virtManager.bluevm.hostsetup",
     "virtManager.bluevm.menu",
     "virtManager.bluevm.setup",
     "virtManager.bluevm.window",
@@ -168,9 +180,10 @@ def _result(status, title="Title", detail="Detail.", advice=None):
     return CheckResult("check", status, title, detail, advice)
 
 
-# The real Host Check page, Setup tab and blueVM window on the stand-in
-# vmmGObjectUI
+# The real Host Check page and its Fix dialog, Setup tab and blueVM window on
+# the stand-in vmmGObjectUI
 _FakePage = _on_fake_base(uihostcheck.vmmBlueVMHostCheck)
+_FakeHostSetup = _on_fake_base(uihostsetup.vmmBlueVMHostSetup)
 _FakeSetup = _on_fake_base(uisetup.vmmBlueVMSetup)
 _FakeWindow = _on_fake_base(uiwindow.vmmBlueVM)
 
@@ -181,11 +194,16 @@ def _fake_ui(monkeypatch):
     class, Gtk, the window class (show_instance() makes a window with
     vmmBlueVM(conn)), the vmmEngine and the vmmConnectionManager, a
     recorder in place of each pure function that reads libvirt or the host,
-    and a FakeConfig. Returns the engine, with one window counted, the
+    and a FakeConfig. No connection is one to this computer, so nothing
+    runs bluevm-host. Returns the engine, with one window counted, the
     connection manager, the recorders and the config.
     """
     monkeypatch.setattr(uihostcheck, "vmmGObjectUI", _FakeGObjectUI)
     monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk())
+    monkeypatch.setattr(uihostsetup, "vmmGObjectUI", _FakeGObjectUI)
+    monkeypatch.setattr(uihostsetup, "Gtk", _FakeGtk())
+    monkeypatch.setattr(uihostsetup, "vmmBlueVMHostSetup", _FakeHostSetup)
+    monkeypatch.setattr(hostfs, "local_hostfs", lambda conn: None)
     monkeypatch.setattr(uisetup, "vmmGObjectUI", _FakeGObjectUI)
     monkeypatch.setattr(uisetup, "Gtk", _FakeGtk())
     monkeypatch.setattr(uiwindow, "vmmGObjectUI", _FakeGObjectUI)
@@ -4265,8 +4283,10 @@ def test_bluevm_ui_page_init(monkeypatch):
     conn = _FakeConn("active")
     page = _new_page(monkeypatch, conn)
     assert _status(page) == (False, None, None, True)
-    # The .ui file shows everything but the spinner and the status icon
+    # The .ui file shows everything but the offer to check as root, the
+    # spinner and the status icon
     assert _hidden(page.top_box) == [
+        page.widget("hostcheck-root-box"),
         page.widget("hostcheck-spinner"),
         page.widget("hostcheck-status-icon"),
     ]
@@ -4347,8 +4367,12 @@ def test_bluevm_ui_page_run(monkeypatch):
     assert _rows(page) == ["OK: KVM", "Warning: IOMMU"]
     assert _status(page) == done
     assert page._results is results
-    # The rows show with everything in them, the spinner does not
-    assert _hidden(page.top_box) == [page.widget("hostcheck-spinner")]
+    # The rows show with everything in them, the spinner does not. Root
+    # would see no more: this is no connection to this computer.
+    assert _hidden(page.top_box) == [
+        page.widget("hostcheck-root-box"),
+        page.widget("hostcheck-spinner"),
+    ]
 
     # Run Again: the old results go while the checks run
     _emit(page.widget("hostcheck-run"), "clicked")
@@ -4457,6 +4481,1515 @@ def test_bluevm_ui_run_inactive(monkeypatch):
         assert _status(page) == inactive
         assert not page._threads
         assert _rows(page) == []
+
+
+################################
+# Host Check page: bluevm-host #
+################################
+
+_TXID = "20261221T101500Z-install-hooks-0001"
+_ASK_CHECK = (
+    "Enter the administrator password in the window that opens, or cancel that window. "
+    "The check only reads."
+)
+_NO_PKEXEC = (
+    "blueVM is running from a source tree; set BLUEVM_DEV_PKEXEC=1 to run this checkout as root."
+)
+
+
+def _offer(action, check_id="check", title="Title", advice="Advice.", note=False):
+    """A result that names the command ``action`` of bluevm-host"""
+    return CheckResult(check_id, WARNING, title, "Detail.", advice, action, note)
+
+
+def _answer(code, **fields):
+    """An answer of bluevm-host for a FakeSpawn: exit status ``code`` and a JSON object"""
+    return code, json.dumps(dict(fields, format=hostcli.JSON_FORMAT)), ""
+
+
+def _failed(message, code=hostcli.EXIT_ERROR, **fields):
+    """The answer of a run of bluevm-host that ended with the error ``message``"""
+    return _answer(code, error={"code": "error", "message": message}, **fields)
+
+
+def _checked(results, complete=True):
+    """What "bluevm-host check --json" answers: ``complete`` is True for root"""
+    fields = hostcli.check_json(results)
+    return _answer(hostcli.check_exit_code(results), complete_view=complete, **fields)
+
+
+class _LocalPage:
+    """
+    The Host Check page of a local connection, and the dialog of its Fix
+    buttons. bluevm-host runs through a FakeSpawn: on the fake host of
+    ``env``, or with ``answers``. The page itself finds the results ``own``.
+    """
+
+    def __init__(self, monkeypatch, env=None, answers=(), own=None):
+        self.page = _new_page(monkeypatch, _FakeConn("active"))
+        self.engine = uiwindow.vmmEngine.get_instance()
+        self.own = [CheckResult("kvm", OK, "KVM", "KVM works.")] if own is None else own
+        self.spawn = fakes.FakeSpawn(env, answers)
+        monkeypatch.setattr(hostclient, "default_spawn", self.spawn)
+        # Else nothing in a checkout may run as root
+        monkeypatch.setenv("BLUEVM_DEV_PKEXEC", "1")
+        # The HostFS of a real local connection reads this computer
+        monkeypatch.setattr(hostfs, "local_hostfs", lambda conn: object())
+        monkeypatch.setattr(hostcheck, "run_host_checks", self._run_host_checks)
+        # The calls of a text buffer that the stand-ins do not model
+        for name, method in (
+            ("set_text", lambda _buffer, _text, _length: None),
+            ("get_start_iter", lambda _buffer: "start"),
+            ("place_cursor", lambda _buffer, _where: None),
+        ):
+            monkeypatch.setitem(gtkstub._METHODS, (Gtk.TextBuffer, name), method)
+
+    def _run_host_checks(self, conn, **kwargs):
+        if kwargs:
+            # bluevm-host in this process, with the HostFS of the fake host
+            return gtkstub.REAL_WORKERS[hostcheck, "run_host_checks"](conn, **kwargs)
+        return list(self.own)
+
+    @property
+    def dialog(self):
+        return self.page._hostsetup
+
+    def settle(self):
+        """Run every worker thread and idle callback of the page and of the dialog"""
+        for _round in range(9):
+            busy = [ui for ui in (self.page, self.dialog) if ui and (ui._threads or ui._idles)]
+            if not busy:
+                return
+            for ui in busy:
+                while ui._threads:
+                    _run_thread(ui)
+                _run_idle(ui)
+        raise AssertionError("There is always more to run")
+
+    def check(self):
+        """Run Again, up to the results"""
+        _emit(self.page.widget("hostcheck-run"), "clicked")
+        self.settle()
+
+    def check_as_root(self):
+        """Check as Administrator..., while the password window is open"""
+        assert _visible(self.page.widget("hostcheck-root-box"))
+        button = self.page.widget("hostcheck-root-run")
+        assert _state(button, "sensitive")
+        _emit(button, "clicked")
+
+    def commands(self):
+        """The runs of bluevm-host since the last call: "$" stands for a user, "#" for root"""
+        calls = [argv for argv, _kwargs in self.spawn.calls]
+        del self.spawn.calls[:]
+        return [
+            " ".join(["#"] + argv[3:] if argv[0] == hostclient.PKEXEC else ["$"] + argv[1:])
+            for argv in calls
+        ]
+
+    def fixes(self):
+        """The Fix buttons by the title of their result"""
+        found = {}
+        for row in _children(self.page.widget("hostcheck-list")):
+            (box,) = _children(row)
+            _icon, textbox, *buttons = _children(box)
+            for button in buttons:
+                (markup,) = _last(_children(textbox)[0], "set_markup")
+                found[Pango.parse_markup(markup, -1, "\0")[-2]] = button
+        return found
+
+    def fix(self, title):
+        """Click the Fix button of a result"""
+        assert _state(self.page.widget("hostcheck-list"), "sensitive")
+        _emit(self.fixes()[title], "clicked")
+
+    def click(self, name):
+        """Click a button of the dialog that a user could click"""
+        button = self.dialog.widget("hostsetup-" + name)
+        assert (_visible(button), _state(button, "sensitive")) == (True, True), name
+        _emit(button, "clicked")
+
+
+@pytest.mark.parametrize(
+    ("result", "fix"),
+    [
+        (_offer(None), None),
+        (_offer("install-hooks"), ("install-hooks", [])),
+        (_offer("setup-iommu"), ("setup-iommu", [])),
+        # A complete answer, nothing to fix
+        (_offer("install-hooks", note=True), None),
+        # A command that the client knows but the GUI does not offer
+        (_offer("remove-hooks"), None),
+        # Not before the hardware test (H-9)
+        (_offer("setup-vfio", "gpu-binding:0000:01:00.0"), None),
+        (_offer("rollback", title="Change " + _TXID, advice="Run 'x %s'." % _TXID), [_TXID]),
+        (_offer("rollback", advice="Run 'x %s --abandon'." % _TXID), [_TXID]),
+        (_offer("rollback", title="Change " + _TXID, advice=None), [_TXID]),
+        # Which one is it?
+        (_offer("rollback", title=_TXID, advice=_TXID[:-1] + "2"), None),
+        (_offer("rollback"), None),
+        (_offer("rollback", advice="Run 'x %s1'." % _TXID), None),
+        (_offer("rollback", advice="Run 'x 1%s'." % _TXID), None),
+    ],
+)
+def test_bluevm_ui_fix_for(result, fix):
+    """The Fix that a result of bluevm-host gets: only for what GUI_ACTIONS allows"""
+    if isinstance(fix, list):
+        fix = ("rollback", fix)
+    assert uihostcheck.fix_for(result) == fix
+
+
+def test_bluevm_ui_fix_commands(monkeypatch):
+    """
+    Each command that GUI_ACTIONS knows, also one that it does not allow
+    yet, has a text that says what it does, and the client accepts its
+    arguments
+    """
+    results = [
+        _offer("install-hooks"),
+        _offer("rollback", advice=_TXID),
+        _offer("setup-iommu"),
+        _offer("setup-vfio", "gpu-binding:0000:0a:00.1"),
+    ]
+    assert {result.action for result in results} == set(hostclient.GUI_ACTIONS)
+    described = {}
+    for result in results:
+        monkeypatch.setitem(hostclient.GUI_ACTIONS, result.action, True)
+        fix = uihostcheck.fix_for(result)
+        words = [fix.command] + fix.args
+        argv = hostclient.build_argv(fix.command, fix.args, False, helper="bluevm-host")
+        assert argv == ["bluevm-host"] + words + ["--dry-run", "--json"]
+        described[" ".join(words)] = uihostsetup.describe(fix)
+        # Nobody but root can read the record of a change
+        assert uihostsetup.needs_root(fix) == (fix.command == "rollback")
+
+    assert {command: title for command, (title, _text) in described.items()} == {
+        "install-hooks": "Install the hook of blueVM",
+        "rollback " + _TXID: "Undo an unfinished change",
+        "setup-iommu": "Turn on the IOMMU",
+        "setup-vfio --gpu 0000:0a:00.1": "Keep a graphics card for VMs",
+    }
+    texts = [text for _title, text in described.values()]
+    # A VM that starts meanwhile fails, or runs without the hook
+    assert texts[0].endswith("Do not start a VM until the installation has finished.")
+    assert "The change %s did not finish." % _TXID in texts[1]
+    assert "after the next restart" in texts[2]
+    assert "holds the graphics card 0000:0a:00.1: " in texts[3]
+
+
+def test_bluevm_ui_fix_button(monkeypatch):
+    """The Fix button is the last thing in the row of its result, and says which one it is"""
+    monkeypatch.setattr(uihostcheck, "Gtk", _FakeGtk())
+    result = _offer("install-hooks", title="A & B")
+    button = uihostcheck._build_fix_button(result)
+    row = uihostcheck._build_row(result, button)
+    assert _rec(button).cls is Gtk.Button
+    assert _rec(button).args == ("Fix...",)
+    # A screen reader reads it without the row
+    assert _last(_rec(button).accessible, "set_name") == ("Fix: A & B",)
+    # As high as its text, not as the row
+    assert _last(button, "set_valign") == (Gtk.Align.CENTER,)
+    (box,) = _children(row)
+    assert _children(box)[2:] == [button]
+    assert _hidden(row) == []
+
+
+def test_bluevm_ui_setup_checks(monkeypatch):
+    """
+    With a local connection the results of bluevm-host follow those of the
+    page, and the status line counts them together. What the GUI may fix
+    has a button.
+    """
+    ui = _LocalPage(monkeypatch)
+    results = [
+        # The page has this one itself
+        CheckResult("kvm", ERROR, "Other KVM", "Another answer."),
+        _offer("install-hooks", "hook", "Hook"),
+        _offer("setup-vfio", "gpu-binding:0000:01:00.0", "GPU"),
+        CheckResult("selinux-hooks", INFO, "SELinux", "This is all right.", note=True),
+        CheckResult("hugepages", INFO, "Huge pages", "Needs root to check: pages."),
+    ]
+    ui.spawn.answers += [_checked(results, complete=False), _checked(results[3:4])]
+    ui.page.run_checks()
+    # Nothing waits for a program in the main loop
+    assert ui.commands() == []
+    ui.settle()
+    assert ui.commands() == ["$ check --setup-only --json"]
+    assert _rows(ui.page) == [
+        "OK: KVM",
+        "Warning: Hook",
+        "Warning: GPU",
+        "Information: SELinux",
+        "Information: Huge pages",
+    ]
+    assert list(ui.fixes()) == ["Hook"]
+    text = "2 checks have warnings. 1 check could not be completed: Huge pages."
+    assert _status(ui.page) == (False, "dialog-warning", text, True)
+    # Only root can answer the last one
+    assert _hidden(ui.page.top_box) == [ui.page.widget("hostcheck-spinner")]
+
+    # A note is no open question, and there is nothing left for root
+    ui.check()
+    assert _rows(ui.page) == ["OK: KVM", "Information: SELinux"]
+    assert _status(ui.page) == (False, "emblem-default", "No problems found.", True)
+    assert _hidden(ui.page.top_box)[0] is ui.page.widget("hostcheck-root-box")
+
+
+@pytest.mark.parametrize(
+    ("remote", "test", "local"),
+    [(False, False, True), (True, False, False), (False, True, False), (True, True, False)],
+)
+def test_bluevm_ui_fix_local_only(monkeypatch, remote, test, local):
+    """
+    bluevm-host works on this computer: only for a connection to it, by the
+    rule of hostfs.local_hostfs(), does the page run it and offer a Fix
+    """
+    local_hostfs = hostfs.local_hostfs
+    ui = _LocalPage(monkeypatch, own=[_offer("install-hooks", "hook", "Hook")])
+    monkeypatch.setattr(hostfs, "local_hostfs", local_hostfs)
+    monkeypatch.setattr(hostfs, "HostFS", object)
+    _rec(ui.page.conn).backend = types.SimpleNamespace(
+        is_remote=lambda: remote, is_test=lambda: test, is_really_test=lambda: test
+    )
+    ui.spawn.answers.append(_checked([], complete=False))
+    ui.check()
+    assert _rows(ui.page) == ["Warning: Hook"]
+    assert ui.commands() == (["$ check --setup-only --json"] if local else [])
+    assert list(ui.fixes()) == (["Hook"] if local else [])
+    assert _visible(ui.page.widget("hostcheck-root-box")) == local
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem", "logged"),
+    [
+        (FileNotFoundError(2, "No such file"), "Could not start bluevm-host: [Errno 2]", False),
+        (
+            subprocess.TimeoutExpired("bluevm-host", 120),
+            "bluevm-host did not answer within 120 seconds.",
+            False,
+        ),
+        (
+            (1, "", "Traceback\nImportError: \x1b[1mno module\n"),
+            "(exit status 1). Details: ImportError: \\x1b[1mno module",
+            False,
+        ),
+        (_failed("Unexpected error: disk."), "computer: Unexpected error: disk.", False),
+        # Never seen: an answer without results
+        (_answer(0, complete_view=False), "computer: 'results'", True),
+        (RuntimeError(), "computer: RuntimeError", True),
+    ],
+)
+def test_bluevm_ui_setup_checks_missing(monkeypatch, caplog, answer, problem, logged):
+    """
+    Without an answer of bluevm-host the page still has its own results, and
+    a row says what is missing. It is an open question, and no offer to run
+    bluevm-host as root follows from it.
+    """
+    ui = _LocalPage(monkeypatch, answers=[answer], own=[_offer("install-hooks", "hook", "Hook")])
+    ui.check()
+    assert _rows(ui.page) == ["Warning: Hook", "Information: Setup checks"]
+    row = _children(ui.page.widget("hostcheck-list"))[1]
+    (text,) = _last(_rec(row).accessible, "set_description")
+    assert text.startswith("bluevm-host did not check what it can set up on this computer: ")
+    assert problem in text
+    assert _status(ui.page)[2] == (
+        "1 check has a warning. 1 check could not be completed: Setup checks."
+    )
+    assert not _visible(ui.page.widget("hostcheck-root-box"))
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [record.getMessage() for record in errors] == ["The setup checks failed"] * logged
+
+
+def test_bluevm_ui_setup_checks_printable(monkeypatch):
+    """
+    bluevm-host hands over texts of the host as they are: a control
+    character in one neither breaks the markup of its row nor plays a line
+    of its own
+    """
+    result = CheckResult(
+        "gpu",
+        ERROR,
+        "A <b>\x1b[31m & B",
+        "one\x00two\nthree\u2028four\x0bfive",
+        "Run\x07 'x' & \u202ey",
+        "setup-iommu",
+    )
+    ui = _LocalPage(monkeypatch, answers=[_checked([result])])
+    ui.check()
+    assert _rows(ui.page) == ["OK: KVM", "Error: A <b>\\x1b[31m & B"]
+    assert list(ui.fixes()) == ["A <b>\\x1b[31m & B"]
+    row = _children(ui.page.widget("hostcheck-list"))[1]
+    _icon, textbox, _button = _children(_children(row)[0])
+    (markup,) = _last(_children(textbox)[1], "set_markup")
+    assert Pango.parse_markup(markup, -1, "\0")[-2] == (
+        "one\\x00two\nthree\\u2028four\\x0bfive\nHow to fix: Run\\x07 'x' & \\u202ey"
+    )
+
+
+def test_bluevm_ui_root_check(monkeypatch):
+    """Check as Administrator...: one run as root answers what only root can read"""
+    user = [CheckResult("hook", INFO, "Hook", "Needs root to check: /etc/libvirt/hooks.")]
+    root = [CheckResult("kvm", OK, "KVM", "KVM works."), _offer("install-hooks", "hook", "Hook")]
+    ui = _LocalPage(monkeypatch, answers=[_checked(user, complete=False), _checked(root)])
+    ui.check()
+    assert _rows(ui.page) == ["OK: KVM", "Information: Hook"]
+    assert ui.fixes() == {}
+    assert ui.commands() == ["$ check --setup-only --json"]
+
+    ui.check_as_root()
+    # Only the status line changes while the password window is open, and
+    # nothing else can be clicked
+    assert _rows(ui.page) == ["OK: KVM", "Information: Hook"]
+    assert _status(ui.page) == (True, None, _ASK_CHECK, False)
+    for name in ("hostcheck-root-run", "hostcheck-list"):
+        assert not _state(ui.page.widget(name), "sensitive")
+    # Reading the host does not keep the app running
+    assert _rec(ui.engine).windows == 1
+    ui.settle()
+    assert ui.commands() == ["# check --json"]
+    assert _rows(ui.page) == ["OK: KVM", "Warning: Hook"]
+    assert _status(ui.page) == (False, "dialog-warning", "1 check has a warning.", True)
+    assert not _visible(ui.page.widget("hostcheck-root-box"))
+    assert list(ui.fixes()) == ["Hook"]
+    assert _state(ui.page.widget("hostcheck-list"), "sensitive")
+
+    # Run Again asks for no password
+    ui.spawn.answers.append(_checked(user, complete=False))
+    ui.check()
+    assert ui.commands() == ["$ check --setup-only --json"]
+    assert _rows(ui.page) == ["OK: KVM", "Information: Hook"]
+    assert _state(ui.page.widget("hostcheck-root-run"), "sensitive")
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        ("cancelled", "Authentication was cancelled."),
+        (
+            "wrong-password",
+            "Not authorized, or pkexec is missing. Details: Error executing command as another "
+            "user: Not authorized",
+        ),
+        (_failed("Unexpected error: disk."), "Unexpected error: disk."),
+        ((-9, "", ""), "bluevm-host gave no usable answer (exit status -9)."),
+        (RuntimeError("broken"), "The Host Check failed: broken"),
+        (None, _NO_PKEXEC),
+    ],
+)
+def test_bluevm_ui_root_check_fails(monkeypatch, answer, problem):
+    """Without an answer for root the results stay, with the reason and the offer"""
+    results = [_offer("install-hooks", "hook", "Hook")]
+    ui = _LocalPage(monkeypatch, answers=[_checked(results, complete=False), answer])
+    ui.check()
+    if answer is None:
+        # An installed blueVM needs no opt-in
+        monkeypatch.delenv("BLUEVM_DEV_PKEXEC")
+    ui.check_as_root()
+    ui.settle()
+    assert _rows(ui.page) == ["OK: KVM", "Warning: Hook"]
+    text = problem + "\n1 check has a warning."
+    assert _status(ui.page) == (False, "dialog-warning", text, True)
+    for name in ("hostcheck-root-run", "hostcheck-list"):
+        assert _state(ui.page.widget(name), "sensitive")
+    assert list(ui.fixes()) == ["Hook"]
+    # The user tries again
+    ui.commands()
+    monkeypatch.setenv("BLUEVM_DEV_PKEXEC", "1")
+    ui.spawn.answers[:] = [_checked([])]
+    ui.check_as_root()
+    ui.settle()
+    assert ui.commands() == ["# check --json"]
+    assert _status(ui.page) == (False, "emblem-default", "No problems found.", True)
+
+
+def test_bluevm_ui_root_check_interrupted(monkeypatch):
+    """What happens while the password window is open decides, not the answer that follows"""
+    user = _checked([CheckResult("hook", INFO, "Hook", "?")], complete=False)
+    root = _checked([_offer("install-hooks", "hook", "Hook")])
+    ui = _LocalPage(monkeypatch, answers=[user, root, user])
+    ui.check()
+
+    # The Host Check tab came to the front again: a new run, without root
+    ui.check_as_root()
+    ui.page.run_checks()
+    assert _rows(ui.page) == []
+    ui.settle()
+    assert ui.commands() == [
+        "$ check --setup-only --json",
+        "# check --json",
+        "$ check --setup-only --json",
+    ]
+    assert _rows(ui.page) == ["OK: KVM", "Information: Hook"]
+
+    # Disconnected
+    ui.check_as_root()
+    inactive = _change_state(ui.page, "disconnected")
+    assert inactive == (False, "dialog-information", _NOT_ACTIVE, False)
+    assert not _visible(ui.page.widget("hostcheck-root-box"))
+    ui.spawn.answers.append(root)
+    ui.settle()
+    assert _status(ui.page) == inactive
+    assert _rows(ui.page) == []
+
+    # Cleaned up: nothing is left to show it
+    ui.spawn.answers += [user, "cancelled"]
+    _change_state(ui.page, "active")
+    ui.settle()
+    ui.check_as_root()
+    status = ui.page.widget("hostcheck-status")
+    ui.page.cleanup()
+    calls = len(_rec(status).calls)
+    ui.settle()
+    assert not ui.spawn.answers
+    assert len(_rec(status).calls) == calls
+
+
+#################################
+# The dialog of the Fix buttons #
+#################################
+
+_SETUP_IOMMU = uihostcheck.Fix("setup-iommu", [])
+_ROLLBACK = uihostcheck.Fix("rollback", [_TXID])
+
+_READ_IT = "Nothing has changed yet. Read what Apply does to this computer:"
+_READ_AGAIN = (
+    "The plan has changed since you read it, so nothing was changed. Read the new plan before "
+    "you click Apply again."
+)
+_CANNOT = "bluevm-host cannot make this change now. Nothing was changed."
+_NOTHING_TO_DO = "There is nothing to do."
+_RESTORED = "The change failed. Everything is as it was before."
+_NOT_RESTORED = (
+    "The change failed, and not everything is as it was before. Run the commands below in a "
+    "terminal, in this order."
+)
+_NOT_KNOWN = "blueVM does not know whether the change was made."
+_HISTORY = (
+    "Before you do anything else, run this command in a terminal. It lists the changes and how "
+    "each one ended:\n  sudo bluevm-host history"
+)
+_TWICE = (
+    "Only root can read what has to be undone. blueVM asks for the administrator password twice: "
+    "now to show the changes, which changes nothing, and again after you click Apply."
+)
+_ASK_PLAN = (
+    "Enter the administrator password in the window that opens, or cancel that window. "
+    "bluevm-host only reads now."
+)
+_ASK_APPLY = (
+    "Enter the administrator password in the window that opens. Cancel that window to change "
+    "nothing. Once the change runs, it cannot be cancelled, and it goes on when blueVM is closed."
+)
+_NOT_AUTHORIZED = (
+    "Not authorized, or pkexec is missing. Details: Error executing command as another user: "
+    "Not authorized"
+)
+
+
+def _plan(text="Add it.", operation="setup-iommu", changes=1, **fields):
+    """The "plan" field of bluevm-host for ``changes`` changes that say ``text``"""
+    changes = [
+        txn.Change("%s:%d" % (text, number), "file", "ensure", "/a", summary=text)
+        for number in range(changes)
+    ]
+    return hostcli.plan_json(txn.Plan(operation, changes, **fields))
+
+
+def _result_field(state, *messages, steps=()):
+    """The "result" field of bluevm-host for a run that ended in ``state``"""
+    return hostcli.result_json(txn.TxResult(state, _TXID, None, messages, steps))
+
+
+# What bluevm-host answers in the dialog tests
+_PLAN = _plan()
+_NEW_PLAN = _plan("Add that.")
+_EMPTY_PLAN = _plan(changes=0, notes=["The IOMMU is on."])
+_REFUSED_PLAN = _plan(refusals=[txn.Refusal("grubby", "grubby is missing.", "Install it.")])
+_REFUSED_TEXT = "Refused (grubby): grubby is missing.\n  How to fix: Install it."
+_BUSY = "Another bluevm-host is still working; nothing was changed."
+_APPLIED = _answer(0, plan=_PLAN, result=_result_field("applied", "Applied as x.", "Undo: y"))
+
+_Shown = collections.namedtuple("_Shown", "icon message text buttons notes")
+
+
+def _shown(dialog):
+    """
+    What the dialog shows: the status icon name ("busy" for the spinner,
+    None for neither), the status text, the long text, {button: whether it
+    can be clicked}, and the notes below the long text
+    """
+
+    def widget(name):
+        return dialog.widget("hostsetup-" + name)
+
+    busy = _visible(widget("spinner"))
+    # The spinner turns while it is shown
+    assert _state(widget("spinner"), "active") == busy
+    icon = "busy" if busy else None
+    if _visible(widget("icon")):
+        assert not busy
+        icon, _size = _last(widget("icon"), "set_from_icon_name")
+    text = _last(widget("buffer"), "set_text")[0]
+    # No empty frame
+    assert _visible(widget("scroll")) == bool(text)
+    buttons = {}
+    for button in _children(widget("buttons")):
+        if _visible(button):
+            record = _rec(button)
+            (label,) = record.last.get("set_label", [record.ui_properties["label"]])
+            buttons[label.replace("_", "")] = _state(button, "sensitive")
+    notes = [name for name in ("apply-note", "restart") if _visible(widget(name))]
+    return _Shown(icon, _last(widget("status"), "set_text")[0], text, buttons, notes)
+
+
+def _focus(dialog):
+    """The id of the widget that gets the keys"""
+    return _rec(_rec(dialog.topwin).focus).ui_id
+
+
+def _reference_host(tmp_path):
+    """The HostEnv of root on the reference host before any setup"""
+    env = fakes.make_env(tmp_path, connect=fakes.reference_connect())
+    fakes.SysfsBuilder(env.root, env).reference_host(fresh=True)
+    return env
+
+
+def _intel_host(tmp_path):
+    """The same with an Intel processor, whose IOMMU needs a kernel parameter"""
+    env = _reference_host(tmp_path)
+    builder = fakes.SysfsBuilder(env.root, env)
+    builder.cpu("GenuineIntel")
+    builder.remove("/sys/firmware/acpi/tables/IVRS")
+    builder.acpi_table("DMAR")
+    for name in os.listdir(builder.local("/sys/kernel/iommu_groups")):
+        builder.remove("/sys/kernel/iommu_groups/" + name)
+    return env
+
+
+def test_bluevm_ui_plan_text():
+    """
+    A plan in full: the warnings, the changes with their details, and the
+    notes. Nothing in it that is not printable reaches the text.
+    """
+    changes = [
+        txn.Change("file:/a", "file", "ensure", "/a", {}, "Create /a", "+one\n+t\x1b[31mwo\n"),
+        txn.Change("file:/b", "file", "remove", "/b", {}, "Remove /b\x07", details=["1", "2"]),
+    ]
+    fields = {"warnings": ["Look \u202eout."], "notes": ["Restart.", "Needs root: /c\u2028."]}
+    plan = hostcli.plan_json(txn.Plan("install-hooks", changes, **fields))
+    assert uihostsetup.plan_text(plan) == (
+        "Warning: Look \\u202eout.\n\n"
+        "Create /a\n"
+        "    +one\n"
+        "    +t\\x1b[31mwo\n\n"
+        "Remove /b\\x07\n"
+        "    1\n"
+        "    2\n\n"
+        "Restart.\n\n"
+        "Needs root: /c\\u2028."
+    )
+    # What cannot be done says why, and nothing else
+    refusals = [
+        txn.Refusal("busy", "Another\x00one works.", "Wait \x1b for it."),
+        txn.Refusal("no-entry", "No entry."),
+    ]
+    plan = hostcli.plan_json(txn.Plan("install-hooks", changes, refusals=refusals, **fields))
+    assert uihostsetup.plan_text(plan) == (
+        "Refused (busy): Another\\x00one works.\n"
+        "  How to fix: Wait \\x1b for it.\n\n"
+        "Refused (no-entry): No entry."
+    )
+
+
+def test_bluevm_ui_plan_text_complete(tmp_path):
+    """
+    The dialog shows every line that "bluevm-host --dry-run" prints in a
+    terminal but the heading and the digest: for real plans of each command,
+    as a normal user and as root see them
+    """
+
+    def lines(text):
+        return [line.strip() for line in text.splitlines() if line.strip()]
+
+    env = _reference_host(tmp_path / "amd")
+    intel = _intel_host(tmp_path / "intel")
+    assert fakes.run_cli(intel, ["install-hooks", "--yes"])[0] == hostcli.EXIT_OK
+    [txid] = fakes.txid_dirs(intel.root)
+    seen = set()
+    for host, words in (
+        (env, ["install-hooks"]),
+        (env, ["setup-vfio", "--gpu", "0000:01:00.0"]),
+        # Refused: this one shows the desktop
+        (env, ["setup-vfio", "--gpu", "0000:0a:00.0"]),
+        (intel, ["setup-iommu", "--iommu-pt"]),
+        (intel, ["rollback", txid]),
+    ):
+        views = [host] if words[0] == "rollback" else [host, fakes.user_env(host)]
+        for view in views:
+            _code, text, _err = fakes.run_cli(view, words + ["--dry-run"])
+            _heading, *printed = lines(text)
+            _code, text, _err = fakes.run_cli(view, words + ["--dry-run", "--json"])
+            plan = json.loads(text)["plan"]
+            if not plan["refusals"]:
+                assert printed.pop() == "Plan: " + plan["digest"]
+            # The text may need scrolling: the warnings come first
+            warnings = [line for line in printed if line.startswith("Warning: ")]
+            printed = warnings + [line for line in printed if line not in warnings]
+            assert lines(uihostsetup.plan_text(plan)) == printed, (words, view.euid)
+            for part in [plan] + plan["changes"]:
+                seen.update(key for key, value in part.items() if value)
+    assert {"refusals", "warnings", "notes", "changes", "summary", "diff", "details"} <= seen
+
+
+def _fields(answer):
+    """An Answer of hostsetup.py as (status, message, text, plan, the names of its true flags)"""
+    flags = {name for name in ("restart", "again", "ran") if getattr(answer, name)}
+    return answer.status, answer.message, answer.text, answer.plan, flags
+
+
+_ROLLBACK_PLAN = _plan(operation="rollback", changes=0, notes=["Only the record is closed."])
+_CLOSED = _result_field("rolled-back", "Nothing to do: it is undone.")
+
+
+@pytest.mark.parametrize(
+    ("fix", "answer", "expected"),
+    [
+        (_SETUP_IOMMU, _answer(0, plan=_PLAN, result=None), (INFO, _READ_IT, "Add it.", _PLAN)),
+        (
+            _SETUP_IOMMU,
+            _answer(8, plan=_REFUSED_PLAN, result=None),
+            (ERROR, _CANNOT, _REFUSED_TEXT, None),
+        ),
+        (
+            _SETUP_IOMMU,
+            _answer(0, plan=_EMPTY_PLAN, result=None),
+            (OK, _NOTHING_TO_DO, "The IOMMU is on.", None),
+        ),
+        # A rollback has a record to close, also when nothing else is left
+        (
+            _ROLLBACK,
+            _answer(0, plan=_ROLLBACK_PLAN, result=None),
+            (INFO, _READ_IT, "Only the record is closed.", _ROLLBACK_PLAN),
+        ),
+        # ... unless that has happened meanwhile
+        (
+            _ROLLBACK,
+            _answer(0, plan=None, result=_CLOSED),
+            (OK, _NOTHING_TO_DO, "Nothing to do: it is undone.", None),
+        ),
+        (_SETUP_IOMMU, _failed("No\x1b."), (WARNING, "No\\x1b.\nNothing was changed.", "", None)),
+        (
+            _SETUP_IOMMU,
+            (0, "[]", ""),
+            (
+                WARNING,
+                "bluevm-host gave no usable answer (exit status 0).\nNothing was changed.",
+                "",
+                None,
+            ),
+        ),
+        (
+            _SETUP_IOMMU,
+            OSError("no\nway"),
+            (WARNING, "Could not start bluevm-host: no\\x0away\nNothing was changed.", "", None),
+        ),
+        (_SETUP_IOMMU, _answer(0), (WARNING, "'plan'\nNothing was changed.", "", None)),
+        (_SETUP_IOMMU, RuntimeError(), (WARNING, "RuntimeError\nNothing was changed.", "", None)),
+    ],
+)
+def test_bluevm_ui_read_plan(monkeypatch, fix, answer, expected):
+    """
+    read_plan(): what the dialog shows for each answer to the dry run. The
+    host is the same afterwards, and without a password the Fix button is
+    all that it takes to try again: no flag is set.
+    """
+    ui = _LocalPage(monkeypatch, answers=[answer])
+    found = uihostsetup.read_plan(fix)
+    assert _fields(found) == expected + (set(),)
+    prompt = "#" if fix is _ROLLBACK else "$"
+    assert ui.commands() == [" ".join([prompt, fix.command] + fix.args + ["--dry-run", "--json"])]
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem"),
+    [
+        ("cancelled", "Authentication was cancelled."),
+        ("wrong-password", _NOT_AUTHORIZED),
+        (_failed("Unexpected error: disk."), "Unexpected error: disk."),
+        (PermissionError(1, "Not permitted"), "[Errno 1] Not permitted"),
+        (None, _NO_PKEXEC),
+    ],
+)
+def test_bluevm_ui_read_plan_as_root(monkeypatch, answer, problem):
+    """The plan of a rollback needs root: the user can ask again after a cancelled password"""
+    _LocalPage(monkeypatch, answers=[answer])
+    if answer is None:
+        monkeypatch.delenv("BLUEVM_DEV_PKEXEC")
+    found = uihostsetup.read_plan(_ROLLBACK)
+    message = problem + "\nNothing was changed."
+    assert _fields(found) == (WARNING, message, "", None, {"again"})
+
+
+def test_bluevm_ui_read_plan_warning(monkeypatch):
+    """A plan with a warning has the warning icon"""
+    plan = _plan(warnings=["Look out."])
+    _LocalPage(monkeypatch, answers=[_answer(0, plan=plan, result=None)])
+    found = uihostsetup.read_plan(_SETUP_IOMMU)
+    assert _fields(found) == (WARNING, _READ_IT, "Warning: Look out.\n\nAdd it.", plan, set())
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "flags"),
+    [
+        # Exit status 0 alone is no success
+        (_APPLIED, (OK, "The change was made.", "Applied as x.\nUndo: y", None), "ran"),
+        (
+            _answer(0, plan=_plan(reboot_required=True), result=_result_field("applied", "Done.")),
+            (OK, "The change was made.", "Done.", None),
+            "ran restart",
+        ),
+        (
+            _answer(0, plan=_PLAN, result=_result_field("rolled-back", "It is\x1b undone.")),
+            (OK, "The change is undone.", "It is\\x1b undone.", None),
+            "ran",
+        ),
+        (
+            _answer(0, plan=_plan(reboot_required=True), result=_CLOSED),
+            (OK, "The change is undone.", "Nothing to do: it is undone.", None),
+            "ran restart",
+        ),
+        (
+            _answer(0, plan=_plan(changes=0, reboot_required=True, notes=["On."]), result=None),
+            (INFO, "There was nothing to do.", "On.", None),
+            "ran",
+        ),
+        (
+            _answer(0, plan=None, result=_result_field("interrupted", "Nothing to do: closed.")),
+            (INFO, "There was nothing to do.", "Nothing to do: closed.", None),
+            "ran",
+        ),
+        (_answer(0, plan=None, result=None), (ERROR, _NOT_KNOWN, _HISTORY, None), "ran"),
+        # Another plan: before the lock, under it, and one that cannot be made
+        (
+            _failed("The plan changed.", 10, plan=_NEW_PLAN, result=None),
+            (WARNING, _READ_AGAIN, "Add that.", _NEW_PLAN),
+            "ran",
+        ),
+        (
+            _answer(10, plan=_NEW_PLAN, result=_result_field(None, "The plan changed.")),
+            (WARNING, _READ_AGAIN, "Add that.", _NEW_PLAN),
+            "ran",
+        ),
+        (
+            _answer(10, plan=_REFUSED_PLAN, result=_result_field(None, "Refused.")),
+            (ERROR, _CANNOT, _REFUSED_TEXT, None),
+            "ran",
+        ),
+        (
+            _answer(10, plan=_EMPTY_PLAN, result=_result_field(None, "The plan changed.")),
+            (OK, _NOTHING_TO_DO, "The IOMMU is on.", None),
+            "ran",
+        ),
+        (
+            _answer(8, plan=_REFUSED_PLAN, result=None),
+            (ERROR, _CANNOT, _REFUSED_TEXT, None),
+            "ran",
+        ),
+        # Nothing has happened: the same plan can be tried again
+        (
+            _answer(11, plan=_PLAN, result=_result_field(None, _BUSY)),
+            (WARNING, _BUSY, "Add it.", _PLAN),
+            "again ran",
+        ),
+        (
+            "cancelled",
+            (WARNING, "Authentication was cancelled.\nNothing was changed.", "Add it.", _PLAN),
+            "again",
+        ),
+        (
+            "wrong-password",
+            (WARNING, _NOT_AUTHORIZED + "\nNothing was changed.", "Add it.", _PLAN),
+            "again",
+        ),
+        (
+            IsADirectoryError(21, "Is a directory"),
+            (
+                WARNING,
+                "Could not start bluevm-host: [Errno 21] Is a directory\nNothing was changed.",
+                "Add it.",
+                _PLAN,
+            ),
+            "again",
+        ),
+        # Undone, and not completely undone: what is left to do comes first
+        (
+            _answer(6, plan=_PLAN, result=_result_field("failed-restored", "It failed: x")),
+            (WARNING, _RESTORED, "It failed: x", None),
+            "ran",
+        ),
+        (
+            _answer(
+                7,
+                plan=_PLAN,
+                result=_result_field(
+                    "failed", "It failed:", "x", "Finish with:", steps=["sudo a\x1b", "sudo b"]
+                ),
+            ),
+            (
+                ERROR,
+                _NOT_RESTORED,
+                "Finish with:\n  sudo a\\x1b\n  sudo b\n\nIt failed:\nx",
+                None,
+            ),
+            "ran",
+        ),
+        # Nobody knows how these ended
+        (
+            _failed("Unexpected error: disk."),
+            (ERROR, _NOT_KNOWN, "Unexpected error: disk.\n\n" + _HISTORY, None),
+            "ran",
+        ),
+        (
+            _failed("Needs root.", 9, plan=_PLAN, result=None),
+            (ERROR, _NOT_KNOWN, "Needs root.\n\n" + _HISTORY, None),
+            "ran",
+        ),
+        (
+            (-9, "", "Killed\n"),
+            (
+                ERROR,
+                _NOT_KNOWN,
+                "bluevm-host gave no usable answer (exit status -9). Details: Killed\n\n"
+                + _HISTORY,
+                None,
+            ),
+            "ran",
+        ),
+        (
+            _answer(12, plan=_PLAN, result=_result_field("applied", "A new status.")),
+            (ERROR, _NOT_KNOWN, "A new status.\n\n" + _HISTORY, None),
+            "ran",
+        ),
+        (
+            PermissionError(1, "Operation not permitted"),
+            (ERROR, _NOT_KNOWN, "[Errno 1] Operation not permitted\n\n" + _HISTORY, None),
+            "ran",
+        ),
+        (
+            RuntimeError(),
+            (ERROR, _NOT_KNOWN, "RuntimeError\n\n" + _HISTORY, None),
+            "ran",
+        ),
+    ],
+)
+def test_bluevm_ui_make_change(monkeypatch, answer, expected, flags):
+    """
+    make_change(): what the dialog shows for each way in which Apply can
+    end. It confirms the plan that the user has seen, and no other.
+    """
+    ui = _LocalPage(monkeypatch, answers=[answer])
+    found = uihostsetup.make_change(_SETUP_IOMMU, _PLAN)
+    assert _fields(found) == expected + (set(flags.split()),)
+    assert ui.commands() == ["# setup-iommu --yes --json --expect-plan " + _PLAN["digest"]]
+
+
+def test_bluevm_ui_make_change_unavailable(monkeypatch):
+    """bluevm-host that may not run as root changes nothing"""
+    ui = _LocalPage(monkeypatch)
+    monkeypatch.delenv("BLUEVM_DEV_PKEXEC")
+    found = uihostsetup.make_change(_ROLLBACK, _PLAN)
+    message = _NO_PKEXEC + "\nNothing was changed."
+    assert _fields(found) == (WARNING, message, "Add it.", _PLAN, {"again"})
+    assert ui.commands() == []
+
+
+def test_bluevm_ui_setup_log(monkeypatch, caplog):
+    """
+    What should never happen is in the log with its traceback: the dialog
+    shows only the text. A program that cannot start is no such error.
+    """
+    missing = FileNotFoundError(2, "No such file")
+    ui = _LocalPage(
+        monkeypatch, answers=[missing, RuntimeError("one"), missing, PermissionError(1, "two")]
+    )
+    for _time in range(2):
+        uihostsetup.read_plan(_SETUP_IOMMU)
+    for _time in range(2):
+        uihostsetup.make_change(_SETUP_IOMMU, _PLAN)
+    assert not ui.spawn.answers
+    errors = [record for record in caplog.records if record.levelno >= logging.ERROR]
+    assert [str(record.exc_info[1]) for record in errors] == ["one", "[Errno 1] two"]
+
+
+def _open_dialog(monkeypatch, *answers, fix="IOMMU"):
+    """
+    A page with the Fix buttons "IOMMU" and "Unfinished", and the dialog
+    of ``fix``. The answers are those after the check.
+    """
+    results = [
+        _offer("setup-iommu", "iommu-params", "IOMMU"),
+        _offer("rollback", "setup-transactions", "Unfinished", "Run 'x %s'." % _TXID),
+    ]
+    ui = _LocalPage(monkeypatch, answers=[_checked(results), *answers])
+    ui.check()
+    ui.fix(fix)
+    ui.commands()
+    return ui
+
+
+def test_bluevm_ui_setup_dialog(monkeypatch):
+    """
+    From the Fix button to the result: the dialog reads the plan, shows it
+    in full, and changes the host only after Apply. The page checks the
+    host again, and the restart comes last.
+    """
+    plan = _plan(notes=["A note."], reboot_required=True)
+    results = [_offer("setup-iommu", "iommu-params", "IOMMU")]
+    ui = _LocalPage(
+        monkeypatch,
+        answers=[
+            _checked(results),
+            _answer(0, plan=plan, result=None),
+            _answer(0, plan=plan, result=_result_field("applied", "Applied as x.")),
+            _checked([CheckResult("iommu-params", OK, "IOMMU", "It is on.")]),
+        ],
+    )
+    ui.check()
+    assert ui.dialog is None
+    ui.commands()
+
+    ui.fix("IOMMU")
+    dialog = ui.dialog
+    assert dialog.is_visible()
+    # Above the blueVM window, which cannot be used meanwhile
+    assert _last(dialog.topwin, "set_transient_for") == (ui.page.topwin,)
+    assert _rec(dialog.topwin).ui_properties["modal"] == "True"
+    title, text = uihostsetup.describe(_SETUP_IOMMU)
+    assert _last(dialog.widget("hostsetup-title"), "set_text") == (title,)
+    assert _last(dialog.widget("hostsetup-summary"), "set_text") == (text,)
+    # The plan needs no password, and the dialog can be closed meanwhile
+    reading = ("busy", "Reading what has to be changed...", "", {"Cancel": True}, [])
+    assert _shown(dialog) == reading
+    assert _last(dialog.topwin, "set_deletable") == (True,)
+    assert _focus(dialog) == "hostsetup-cancel"
+    assert ui.commands() == []
+    ui.settle()
+    assert ui.commands() == ["$ setup-iommu --dry-run --json"]
+    ready = {"Cancel": True, "Apply": True}
+    text = "Add it.\n\nA note."
+    assert _shown(dialog) == ("dialog-information", _READ_IT, text, ready, ["apply-note"])
+    assert _last(_rec(dialog.widget("hostsetup-icon")).accessible, "set_name") == ("Information",)
+    # Enter does nothing in the text
+    assert _focus(dialog) == "hostsetup-text"
+
+    ui.click("apply")
+    waiting = {"Cancel": False, "Apply": False}
+    assert _shown(dialog) == ("busy", _ASK_APPLY, text, waiting, ["apply-note"])
+    assert ui.commands() == []
+    ui.settle()
+    assert ui.commands() == [
+        "# setup-iommu --yes --json --expect-plan " + _PLAN["digest"],
+        "$ check --setup-only --json",
+    ]
+    done = ("emblem-default", "The change was made.", "Applied as x.", {"Close": True})
+    assert _shown(dialog) == done + (["restart"],)
+    # What the page shows is new as well
+    assert _rows(ui.page) == ["OK: KVM", "OK: IOMMU"]
+    assert ui.fixes() == {}
+    # The restart comes after everything else, and nothing here does it
+    names = [_rec(widget).ui_id for widget in _children(dialog.widget("hostsetup-box"))]
+    assert names[-2:] == ["hostsetup-restart", "hostsetup-buttons"]
+
+    ui.click("cancel")
+    assert not dialog.is_visible()
+    # The next Fix uses the same dialog and starts from the beginning
+    ui.spawn.answers += [_checked(results), _answer(8, plan=_REFUSED_PLAN, result=None)]
+    ui.check()
+    ui.fix("IOMMU")
+    assert ui.dialog is dialog
+    assert _shown(dialog) == reading
+    ui.settle()
+    # Nothing to apply
+    assert _shown(dialog) == ("dialog-error", _CANNOT, _REFUSED_TEXT, {"Close": True}, [])
+
+
+def test_bluevm_ui_setup_not_cancellable(monkeypatch):
+    """
+    While bluevm-host works as root nothing closes the dialog, starts
+    another run or lets the app exit: a change that goes on behind a closed
+    window would look cancelled
+    """
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    ui.settle()
+    dialog = ui.dialog
+    windows = _rec(ui.engine).windows
+    ui.click("apply")
+    waiting = _shown(dialog)
+    assert waiting.buttons == {"Cancel": False, "Apply": False}
+    assert _last(dialog.topwin, "set_deletable") == (False,)
+    # The app stays, also when the last window closes
+    assert _rec(ui.engine).windows == windows + 1
+
+    # The delete-event: a true value keeps the window
+    assert dialog.close(dialog.topwin, None) == 1
+    escape = types.SimpleNamespace(keyval=Gdk.KEY_Escape)
+    _emit(dialog.topwin, "key-press-event", escape)
+    assert _emit(dialog.topwin, "delete-event", None) == 1
+    # Another Fix, if one could be clicked
+    presented = _count(dialog.topwin, "present")
+    dialog.show(ui.page.topwin, _ROLLBACK)
+    assert _count(dialog.topwin, "present") == presented + 1
+    assert dialog.is_visible()
+    assert _shown(dialog) == waiting
+    assert _last(dialog.widget("hostsetup-title"), "set_text") == ("Turn on the IOMMU",)
+    assert len(dialog._threads) == 1
+
+    ui.spawn.answers += [_APPLIED, _checked([])]
+    ui.settle()
+    assert ui.commands()[1].startswith("# setup-iommu --yes ")
+    assert _shown(dialog).message == "The change was made."
+    assert _last(dialog.topwin, "set_deletable") == (True,)
+    assert _rec(ui.engine).windows == windows
+    _emit(dialog.topwin, "key-press-event", escape)
+    assert not dialog.is_visible()
+    # Closed: still handled, and nothing more to do
+    assert dialog.close(dialog.topwin, None) == 1
+
+
+@pytest.mark.parametrize(
+    ("answer", "problem", "ran"),
+    [
+        ("cancelled", "Authentication was cancelled.\nNothing was changed.", False),
+        ("wrong-password", _NOT_AUTHORIZED + "\nNothing was changed.", False),
+        (_answer(11, plan=_PLAN, result=_result_field(None, _BUSY)), _BUSY, True),
+    ],
+)
+def test_bluevm_ui_setup_apply_again(monkeypatch, answer, problem, ran):
+    """
+    The user has no password, or another bluevm-host works: the plan stays,
+    and Apply can be clicked again. The page checks the host again only
+    when bluevm-host has run.
+    """
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    ui.settle()
+    ui.commands()
+    dialog = ui.dialog
+    placed = _count(dialog.widget("hostsetup-buffer"), "place_cursor")
+    ui.spawn.answers += [answer] + [_checked([])] * ran
+    ui.click("apply")
+    ui.settle()
+    assert ui.commands()[1:] == ["$ check --setup-only --json"] * ran
+    ready = {"Cancel": True, "Apply": True}
+    assert _shown(dialog) == ("dialog-warning", problem, "Add it.", ready, ["apply-note"])
+    # The text is the same, so it stays where the user has scrolled it
+    assert _count(dialog.widget("hostsetup-buffer"), "place_cursor") == placed
+
+    ui.spawn.answers += [_APPLIED, _checked([])]
+    ui.click("apply")
+    ui.settle()
+    assert ui.commands()[0] == "# setup-iommu --yes --json --expect-plan " + _PLAN["digest"]
+    assert _shown(dialog).message == "The change was made."
+    # A new text starts at its first line
+    buffer_calls = [name for name, _args in _rec(dialog.widget("hostsetup-buffer")).calls]
+    assert buffer_calls[-3:] == ["set_text", "get_start_iter", "place_cursor"]
+    assert _last(dialog.widget("hostsetup-vadjustment"), "set_value") == (0,)
+
+
+@pytest.mark.parametrize(
+    ("answer", "icon", "message"),
+    [
+        (
+            _answer(6, plan=_PLAN, result=_result_field("failed-restored", "It failed: x")),
+            "dialog-warning",
+            _RESTORED,
+        ),
+        (
+            _answer(7, plan=_PLAN, result=_result_field("failed", "x", "Finish:", steps=["y"])),
+            "dialog-error",
+            _NOT_RESTORED,
+        ),
+        ((-9, "", ""), "dialog-error", _NOT_KNOWN),
+    ],
+)
+def test_bluevm_ui_setup_apply_fails(monkeypatch, answer, icon, message):
+    """
+    A change that failed cannot simply be tried again: the dialog can only be
+    closed, and the page has checked what the host is like now
+    """
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None), answer, _checked([]))
+    ui.settle()
+    ui.commands()
+    ui.click("apply")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert (shown.icon, shown.message) == (icon, message)
+    assert (shown.buttons, shown.notes) == ({"Close": True}, [])
+    assert ui.commands()[1:] == ["$ check --setup-only --json"]
+    assert _rows(ui.page) == ["OK: KVM"]
+
+
+def test_bluevm_ui_setup_plan_changed(monkeypatch):
+    """
+    The plan is another one by the time of Apply: nothing changes, the
+    dialog shows the new plan and waits, and Apply confirms that one
+    """
+    changed = _failed("The plan changed.", 10, plan=_NEW_PLAN, result=None)
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    ui.settle()
+    ui.commands()
+    ui.spawn.answers += [changed, _checked([])]
+    ui.click("apply")
+    ui.settle()
+    ready = {"Cancel": True, "Apply": True}
+    shown = ("dialog-warning", _READ_AGAIN, "Add that.", ready, ["apply-note"])
+    assert _shown(ui.dialog) == shown
+    # Only the user goes on
+    ui.settle()
+    assert ui.commands() == [
+        "# setup-iommu --yes --json --expect-plan " + _PLAN["digest"],
+        "$ check --setup-only --json",
+    ]
+    ui.spawn.answers += [_APPLIED, _checked([])]
+    ui.click("apply")
+    ui.settle()
+    assert ui.commands()[0] == "# setup-iommu --yes --json --expect-plan " + _NEW_PLAN["digest"]
+
+
+def test_bluevm_ui_setup_rollback(monkeypatch):
+    """
+    Only root can read what a rollback does: the dialog says why it asks for
+    the password twice before the first window opens
+    """
+    ui = _open_dialog(monkeypatch, fix="Unfinished")
+    dialog = ui.dialog
+    windows = _rec(ui.engine).windows
+    ask = ("dialog-information", _TWICE, "", {"Cancel": True, "Show Changes": True}, [])
+    assert _shown(dialog) == ask
+    assert _focus(dialog) == "hostsetup-cancel"
+    assert dialog._threads == []
+
+    # The user has no password
+    ui.spawn.answers.append("cancelled")
+    ui.click("show")
+    waiting = {"Cancel": False, "Show Changes": False}
+    assert _shown(dialog) == ("busy", _ASK_PLAN, "", waiting, [])
+    assert _last(dialog.topwin, "set_deletable") == (False,)
+    assert _rec(ui.engine).windows == windows + 1
+    dialog.close()
+    assert dialog.is_visible()
+    ui.settle()
+    assert ui.commands() == ["# rollback %s --dry-run --json" % _TXID]
+    message = "Authentication was cancelled.\nNothing was changed."
+    assert _shown(dialog) == ("dialog-warning", message, "") + ask[3:]
+    assert _rec(ui.engine).windows == windows
+
+    # ... and then finds it
+    plan = _plan("Remove it.", operation="rollback")
+    undone = _answer(0, plan=plan, result=_result_field("rolled-back", "It is undone."))
+    ui.spawn.answers += [_answer(0, plan=plan, result=None), undone, _checked([])]
+    ui.click("show")
+    ui.settle()
+    ready = {"Cancel": True, "Apply": True}
+    assert _shown(dialog) == (
+        "dialog-information",
+        _READ_IT,
+        "Remove it.",
+        ready,
+        ["apply-note"],
+    )
+    ui.click("apply")
+    assert _shown(dialog).message == _ASK_APPLY
+    ui.settle()
+    assert ui.commands() == [
+        "# rollback %s --dry-run --json" % _TXID,
+        "# rollback %s --yes --json --expect-plan %s" % (_TXID, plan["digest"]),
+        "$ check --setup-only --json",
+    ]
+    done = ("emblem-default", "The change is undone.", "It is undone.", {"Close": True}, [])
+    assert _shown(dialog) == done
+
+
+def test_bluevm_ui_setup_closed_while_reading(monkeypatch):
+    """A plan that comes after the user has closed the dialog, or opened another one, is dropped"""
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    dialog = ui.dialog
+    windows = _rec(ui.engine).windows
+    ui.click("cancel")
+    assert not dialog.is_visible()
+    ui.fix("Unfinished")
+    shown = _shown(dialog)
+    assert shown.message == _TWICE
+    ui.settle()
+    assert ui.commands() == ["$ setup-iommu --dry-run --json"]
+    assert _shown(dialog) == shown
+    # The dialog belongs to the other Fix now
+    ui.spawn.answers.append("cancelled")
+    ui.click("show")
+    ui.settle()
+    assert ui.commands() == ["# rollback %s --dry-run --json" % _TXID]
+
+    # Two workers: the plan of the older one does not replace the newer one
+    ui.click("cancel")
+    ui.spawn.answers += [
+        _answer(0, plan=_PLAN, result=None),
+        _answer(0, plan=_NEW_PLAN, result=None),
+    ]
+    ui.fix("IOMMU")
+    ui.click("cancel")
+    ui.fix("IOMMU")
+    assert len(dialog._threads) == 2
+    _run_thread(dialog)
+    _run_idle(dialog)
+    assert _shown(dialog).icon == "busy"
+    _run_thread(dialog)
+    _run_idle(dialog)
+    assert _shown(dialog).text == "Add that."
+    # A reader keeps no window
+    assert _rec(ui.engine).windows == windows
+
+
+@pytest.mark.parametrize("answer", [_APPLIED, "cancelled"])
+def test_bluevm_ui_setup_cleanup(monkeypatch, answer):
+    """
+    The connection goes away while bluevm-host works as root: the change
+    goes on, nobody shows its result, and the app may exit after it
+    """
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    ui.settle()
+    ui.commands()
+    dialog = ui.dialog
+    windows = _rec(ui.engine).windows
+    ui.spawn.answers.append(answer)
+    ui.click("apply")
+    status = dialog.widget("hostsetup-status")
+    ui.page.cleanup()
+    assert ui.dialog is None
+    assert dialog.topwin is None
+    assert _rec(ui.engine).windows == windows + 1
+    calls = len(_rec(status).calls)
+    _run_thread(dialog)
+    _run_idle(dialog)
+    assert not dialog._idles
+    assert ui.commands() == ["# setup-iommu --yes --json --expect-plan " + _PLAN["digest"]]
+    assert _rec(ui.engine).windows == windows
+    assert len(_rec(status).calls) == calls
+    assert not ui.page._threads
+
+
+def test_bluevm_ui_setup_disconnected(monkeypatch):
+    """The page of a connection that has closed meanwhile starts no check after Apply"""
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None), _APPLIED)
+    ui.settle()
+    ui.commands()
+    ui.click("apply")
+    inactive = _change_state(ui.page, "disconnected")
+    ui.settle()
+    assert _shown(ui.dialog).message == "The change was made."
+    assert ui.commands() == ["# setup-iommu --yes --json --expect-plan " + _PLAN["digest"]]
+    assert _status(ui.page) == inactive
+
+
+###########################################
+# The page and the dialog on a whole host #
+###########################################
+
+
+def _history(env):
+    """(command, state) of each change of the fake host, as a normal user reads it"""
+    return [
+        (entry["operation"], entry["state"])
+        for entry in hostclient.read_history(fakes.user_env(env).hostfs)
+    ]
+
+
+def _setup_result(ui, title):
+    """The description of the row ``title`` of the page: its detail and advice"""
+    for row in _children(ui.page.widget("hostcheck-list")):
+        accessible = _rec(row).accessible
+        if _last(accessible, "set_name")[0].partition(": ")[2] == title:
+            return _last(accessible, "set_description")[0]
+    raise LookupError(title)
+
+
+def test_bluevm_ui_flow_hooks(monkeypatch, tmp_path):
+    """
+    The hook of a new computer, from the check as root to the hook in its
+    place: bluevm-host runs on a fake host
+    """
+    env = _reference_host(tmp_path)
+    before = fakes.host_tree(env.root)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    title = "libvirt hook of blueVM"
+    assert "Information: " + title in _rows(ui.page)
+    assert _setup_result(ui, title) == "Needs root to check: /etc/libvirt/hooks."
+    assert ui.fixes() == {}
+
+    ui.check_as_root()
+    ui.settle()
+    assert "Warning: " + title in _rows(ui.page)
+    # The graphics card has none before the hardware test (H-9), and its row
+    # still names the command
+    assert list(ui.fixes()) == [title]
+    gpu = "Passthrough GPU binding at 0000:01:00.0"
+    assert 'Run "sudo bluevm-host setup-vfio" and restart.' in _setup_result(ui, gpu)
+    # Root checks the rest of the host too, but no row shows it twice
+    names = [_last(row, "set_name")[0] for row in _children(ui.page.widget("hostcheck-list"))]
+    assert {"kvm", "firmware", "hook"} < set(names)
+    assert len(names) == len(set(names))
+    ui.commands()
+
+    ui.fix(title)
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert shown.message == _READ_IT
+    assert shown.text.startswith("Create the directory /etc/libvirt/hooks (0755 root:root) ")
+    assert "\n\nInstall the hook /etc/libvirt/hooks/qemu.d/bluevm (0755 root:root)\n" in shown.text
+    assert "\n\nDo not start a VM until this command has finished: " in shown.text
+    assert ui.commands() == ["$ install-hooks --dry-run --json"]
+    assert _history(env) == []
+    assert fakes.host_tree(env.root) == before
+
+    ui.click("apply")
+    ui.settle()
+    [txid] = fakes.txid_dirs(env.root)
+    shown = _shown(ui.dialog)
+    assert shown.message == "The change was made."
+    assert shown.text.split("\n")[-2:] == [
+        "Applied as %s." % txid,
+        "Undo: sudo bluevm-host rollback " + txid,
+    ]
+    assert shown.notes == []
+    assert _history(env) == [("install-hooks", "applied")]
+    assert os.access(os.path.join(env.root, "etc/libvirt/hooks/qemu.d/bluevm"), os.X_OK)
+    apply, check = ui.commands()
+    assert re.fullmatch("# install-hooks --yes --json --expect-plan sha256:[0-9a-f]{64}", apply)
+    assert check == "$ check --setup-only --json"
+    # Only root can see it
+    assert "Information: " + title in _rows(ui.page)
+    ui.check_as_root()
+    ui.settle()
+    assert "OK: " + title in _rows(ui.page)
+    assert ui.fixes() == {}
+
+
+def test_bluevm_ui_flow_iommu(monkeypatch, tmp_path):
+    """The kernel parameter that turns the IOMMU on: it takes effect after a restart"""
+    env = _intel_host(tmp_path)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    title = "IOMMU kernel parameters"
+    assert list(ui.fixes()) == [title]
+    ui.fix(title)
+    ui.settle()
+    assert _shown(ui.dialog).text.startswith("Change the kernel parameters: add intel_iommu=on\n")
+
+    # The user closes the password window first
+    ui.spawn.answers.append("cancelled")
+    ui.click("apply")
+    ui.settle()
+    assert _history(env) == []
+    ui.click("apply")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert shown.message == "The change was made."
+    assert shown.text.startswith("If the computer does not start after the restart:\n1. ")
+    assert shown.notes == ["restart"]
+    assert _history(env) == [("setup-iommu", "applied")]
+    # The page asks for the restart too, and has nothing more to fix
+    assert "Warning: Restart to apply setup-iommu" in _rows(ui.page)
+    assert ui.fixes() == {}
+
+
+def test_bluevm_ui_flow_rollback(monkeypatch, tmp_path):
+    """
+    The computer went off while bluevm-host changed the kernel parameters,
+    and the first attempt to undo it does not get to the end: the dialog
+    has the commands, and the page offers the rollback until it is done
+    """
+
+    def arguments():
+        return {
+            entry["id"]: sorted(entry["options"].split())
+            for entry in fakes.FakeGrubby(env).entries()
+        }
+
+    env = _intel_host(tmp_path)
+    before = arguments()
+    env.faults.at("runner:after", path="*--update-kernel*", crash=True)
+    fakes.run_cli(env, ["setup-iommu", "--yes"], expect_crash=True)
+    env = fakes.recover(env.faults.frozen)
+    assert arguments() != before
+    [txid] = fakes.txid_dirs(env.root)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    title = "Unfinished change %s (setup-iommu, applying)" % txid
+    assert title in ui.fixes()
+    ui.fix(title)
+    ui.click("show")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert shown.text.startswith("Change the kernel parameters: remove intel_iommu=on\n")
+
+    grubby = fakes.FakeGrubby(env)
+    grubby.script(unwritable=[grubby.ENTRIES + "/*"])
+    ui.click("apply")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert (shown.icon, shown.message) == ("dialog-error", _NOT_RESTORED)
+    steps, story = shown.text.split("\n\n")
+    assert steps.split("\n") == [
+        "Finish with these commands:",
+        '  sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on"',
+        "  sudo restorecon /etc/default/grub /etc/kernel/cmdline",
+        "  sudo bluevm-host rollback " + txid,
+    ]
+    assert story.startswith("The previous state was not restored completely:\n")
+    assert _history(env) == [("setup-iommu", "rollback-failed")]
+    ui.click("cancel")
+
+    # The cause is gone: the same way again
+    grubby.script(unwritable=[])
+    ui.commands()
+    ui.fix("Unfinished change %s (setup-iommu, rollback-failed)" % txid)
+    ui.click("show")
+    ui.settle()
+    ui.click("apply")
+    ui.settle()
+    assert [line.split(" --expect-plan ")[0] for line in ui.commands()] == [
+        "# rollback %s --dry-run --json" % txid,
+        "# rollback %s --yes --json" % txid,
+        "$ check --setup-only --json",
+    ]
+    assert _shown(ui.dialog).message == "The change is undone."
+    assert _history(env) == [("setup-iommu", "rolled-back")]
+    assert arguments() == before
+    assert not any(title.startswith("Unfinished") for title in ui.fixes())
+
+
+def test_bluevm_ui_flow_vfio(monkeypatch, tmp_path):
+    """
+    After the hardware test (H-9) True in GUI_ACTIONS is all that the Fix of
+    the graphics card needs
+    """
+    env = _reference_host(tmp_path)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    assert ui.fixes() == {}
+    monkeypatch.setitem(hostclient.GUI_ACTIONS, "setup-vfio", True)
+    ui.check()
+    ui.commands()
+    title = "Passthrough GPU binding at 0000:01:00.0"
+    assert list(ui.fixes()) == [title]
+    ui.fix(title)
+    ui.settle()
+    ui.click("apply")
+    ui.settle()
+    assert ui.commands()[0] == "$ setup-vfio --gpu 0000:01:00.0 --dry-run --json"
+    shown = _shown(ui.dialog)
+    assert shown.message == "The change was made."
+    assert shown.notes == ["restart"]
+    assert _history(env) == [("setup-vfio", "applied")]
 
 
 ###################
@@ -4646,13 +6179,16 @@ def test_bluevm_ui_window_show(monkeypatch):
 
     win.show()
     assert win.is_visible()
-    # The .ui files show everything but the status icon while the checks
-    # run: the window, its menu and the items of the File menu, its
-    # notebook, the page and its buttons. The Setup tab hides what depends
-    # on a VM until it has read the VMs.
+    # The .ui files show everything but the offer to check as root and the
+    # status icon while the checks run: the window, its menu and the items
+    # of the File menu, its notebook, the page and its buttons. The Setup tab
+    # hides what depends on a VM until it has read the VMs.
     hidden = _hidden(win.topwin)
-    assert hidden[0] is page.widget("hostcheck-status-icon")
-    names = {_rec(widget).ui_id for widget in hidden[1:]}
+    assert hidden[:2] == [
+        page.widget("hostcheck-root-box"),
+        page.widget("hostcheck-status-icon"),
+    ]
+    names = {_rec(widget).ui_id for widget in hidden[2:]}
     assert {"setup-empty", "setup-scroll", "setup-start"} < names
     assert all(name.startswith("setup-") for name in names)
     # A shown blueVM window keeps virt-manager running when the manager
@@ -4931,16 +6467,117 @@ def test_bluevm_ui_window_menu():
 
 def test_bluevm_ui_signal_handlers(monkeypatch):
     """
-    The real __init__() of the window and of its pages connects every
-    handler that its .ui file names, and no other
+    The real __init__() of the window, of its pages and of the Fix dialog
+    connects every handler that its .ui file names, and no other
     """
     win = _new_window(monkeypatch, _FakeConn("active"))
-    for builder in (win.builder, win._hostcheck.builder, win._setup.builder):
+    dialog = _FakeHostSetup(print)
+    for builder in (win.builder, win._hostcheck.builder, win._setup.builder, dialog.builder):
         record = _rec(builder)
         handlers = _ui_handlers(record.filename)
         assert handlers
         assert set(record.handlers) == handlers, record.filename
         assert all(callable(handler) for handler in record.handlers.values())
+
+
+def test_bluevm_ui_setup_widgets():
+    """
+    The layout of the Fix dialog: no more buttons than the texts of the
+    dialog explain, a plan that can be selected and copied in full, and
+    nothing that Enter would click
+    """
+    objects = {}
+    root = ET.parse(os.path.join(_UIDIR, "bluevm-hostsetup.ui")).getroot()
+    for obj in root.iter("object"):
+        specs = _property_specs(_ui_class(obj.get("class")))
+        properties = {}
+        for prop in obj.findall("property"):
+            name = prop.get("name").rsplit("::", 1)[-1]
+            properties[name] = prop.text
+            assert not specs[name].flags & GObject.ParamFlags.DEPRECATED, name
+            if name in ("label", "title"):
+                assert prop.get("translatable") == "yes", prop.text
+        objects[obj.get("id")] = (obj.get("class"), properties)
+
+    window = objects["vmm-bluevm-hostsetup"][1]
+    # Nothing else in the app can be used meanwhile: no VM starts from it
+    assert window["modal"] == "True"
+    assert "visible" not in window
+    text = objects["hostsetup-text"][1]
+    assert (text["editable"], text["monospace"], text["can-focus"]) == ("False", "True", "True")
+    # Tab goes on to the buttons
+    assert text["accepts-tab"] == "False"
+    # The text wraps, so nothing scrolls sideways. With the policy "never" it
+    # would ask for the width that it has, and the window could only grow.
+    assert text["wrap-mode"] == "word-char"
+    assert "hscrollbar-policy" not in objects["hostsetup-scroll"][1]
+
+    # The buttons stay at the bottom, also while no text fills the window
+    (packing,) = root.findall(".//object[@id='hostsetup-buttons']/../packing")
+    assert packing.find("property[@name='pack-type']").text == "end"
+    buttons = [name for name, (cls, _properties) in objects.items() if cls == "GtkButton"]
+    labels = [_ui_label("bluevm-hostsetup.ui", name) for name in buttons]
+    assert labels == ["_Cancel", "_Show Changes", "_Apply"]
+    assert not any("can-default" in properties for _cls, properties in objects.values())
+
+    # What a text tells the user to click has that name
+    with open(uihostsetup.__file__, encoding="utf-8") as f:
+        texts = [
+            call.args[0].value
+            for call in ast.walk(ast.parse(f.read()))
+            if isinstance(call, ast.Call) and getattr(call.func, "id", None) == "_"
+        ]
+    assert "_Close" in texts
+    clicked = set(re.findall(r"[Cc]lick ([A-Z]\w+(?: [A-Z]\w+)*)", "\n".join(texts)))
+    assert clicked == {"Apply"}
+    assert clicked <= {label.replace("_", "") for label in labels}
+
+
+@pytest.mark.parametrize(
+    ("filename", "wide", "status"),
+    [
+        ("bluevm-hostcheck.ui", "hostcheck-intro", "hostcheck-status"),
+        ("bluevm-hostsetup.ui", "hostsetup-summary", "hostsetup-status"),
+    ],
+)
+def test_bluevm_ui_long_messages(filename, wide, status):
+    """
+    A long message of bluevm-host pushes no button off the screen. GTK makes
+    a window as high as its labels are at its smallest width, so a label
+    that is always shown keeps that width up; and a long word is broken.
+    """
+    labels = {
+        obj.get("id"): {prop.get("name"): prop.text for prop in obj.findall("property")}
+        for obj in _ui_objects(filename, "GtkLabel")
+    }
+    assert (labels[wide]["visible"], labels[wide]["width-chars"]) == ("True", "60")
+    assert (labels[status]["wrap"], labels[status]["wrap-mode"]) == ("True", "word-char")
+    assert all(properties["wrap"] == "True" for properties in labels.values())
+
+
+def test_bluevm_ui_setup_accessible_names():
+    """
+    Each widget of the Fix dialog that takes input, and the button of the
+    run as root, has its id as its accessible name, which is not translated
+    """
+    objects = [
+        obj
+        for cls in ("GtkButton", "GtkTextView")
+        for obj in _ui_objects("bluevm-hostsetup.ui", cls)
+    ]
+    assert len(objects) == 4
+    objects += [
+        obj
+        for obj in _ui_objects("bluevm-hostcheck.ui", "GtkButton")
+        if obj.get("id") == "hostcheck-root-run"
+    ]
+    assert len(objects) == 5
+    for obj in objects:
+        prop = obj.find(
+            "child[@internal-child='accessible']/object"
+            "/property[@name='AtkObject::accessible-name']"
+        )
+        assert (prop.text, prop.get("translatable")) == (obj.get("id"), None)
 
 
 def test_bluevm_ui_files_registered():
@@ -4950,6 +6587,7 @@ def test_bluevm_ui_files_registered():
     """
     names = [os.path.basename(path) for path in glob.glob(os.path.join(_UIDIR, "bluevm*.ui"))]
     assert {"bluevm-window.ui", "bluevm-hostcheck.ui", "bluevm-setup.ui"} <= set(names)
+    assert "bluevm-hostsetup.ui" in names
 
     with open(os.path.join(_UIDIR, "meson.build"), encoding="utf-8") as f:
         meson = f.read()

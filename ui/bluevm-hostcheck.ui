@@ -14,6 +14,7 @@
         <property name="can-focus">False</property>
         <property name="label" translatable="yes">blueVM checks whether this host can pass an NVIDIA GPU to a Windows 11 virtual machine while the host keeps running on its own GPU.</property>
         <property name="wrap">True</property>
+        <property name="width-chars">60</property>
         <property name="xalign">0</property>
       </object>
       <packing>
@@ -57,6 +58,53 @@
       </packing>
     </child>
     <child>
+      <object class="GtkBox" id="hostcheck-root-box">
+        <property name="can-focus">False</property>
+        <property name="spacing">12</property>
+        <child>
+          <object class="GtkLabel" id="hostcheck-root-text">
+            <property name="visible">True</property>
+            <property name="can-focus">False</property>
+            <property name="hexpand">True</property>
+            <property name="label" translatable="yes">Some checks need root, for example whether the libvirt hook of blueVM is installed. Checking as administrator asks for the password. It only reads: nothing on this computer changes.</property>
+            <property name="wrap">True</property>
+            <property name="xalign">0</property>
+          </object>
+          <packing>
+            <property name="expand">True</property>
+            <property name="fill">True</property>
+            <property name="position">0</property>
+          </packing>
+        </child>
+        <child>
+          <object class="GtkButton" id="hostcheck-root-run">
+            <property name="label" translatable="yes">Check as _Administrator...</property>
+            <property name="visible">True</property>
+            <property name="can-focus">True</property>
+            <property name="receives-default">True</property>
+            <property name="valign">center</property>
+            <property name="use-underline">True</property>
+            <signal name="clicked" handler="on_hostcheck_root_run_clicked" swapped="no"/>
+            <child internal-child="accessible">
+              <object class="AtkObject" id="hostcheck-root-run-atkobject">
+                <property name="AtkObject::accessible-name">hostcheck-root-run</property>
+              </object>
+            </child>
+          </object>
+          <packing>
+            <property name="expand">False</property>
+            <property name="fill">True</property>
+            <property name="position">1</property>
+          </packing>
+        </child>
+      </object>
+      <packing>
+        <property name="expand">False</property>
+        <property name="fill">True</property>
+        <property name="position">2</property>
+      </packing>
+    </child>
+    <child>
       <object class="GtkBox" id="hostcheck-status-box">
         <property name="visible">True</property>
         <property name="can-focus">False</property>
@@ -87,6 +135,7 @@
             <property name="can-focus">False</property>
             <property name="hexpand">True</property>
             <property name="wrap">True</property>
+            <property name="wrap-mode">word-char</property>
             <property name="xalign">0</property>
           </object>
           <packing>
@@ -114,7 +163,7 @@
       <packing>
         <property name="expand">False</property>
         <property name="fill">True</property>
-        <property name="position">2</property>
+        <property name="position">3</property>
       </packing>
     </child>
   </object>

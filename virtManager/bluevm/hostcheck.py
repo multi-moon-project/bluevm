@@ -11,11 +11,19 @@ thread and lists the results. run_host_checks() follows the local-host
 policy: it reads host files only for a local connection that is not a test
 driver.
 
+For such a connection "bluevm-host check" adds the setup checks. A normal
+user cannot read all that they need, so the page offers one run as root. A
+result that names a command of bluevm-host gets a "Fix..." button, which
+opens the dialog of hostsetup.py.
+
 The status names and the summary line come from virtinst.bluevm.hostcheck
 (status_text(), summarize()). The module-level functions here that do not
 use Gtk build the other texts of the page and need no display;
 tests/test_bluevm_ui.py tests them.
 """
+
+import collections
+import re
 
 from gi.repository import Gtk
 from gi.repository import Pango
@@ -23,7 +31,12 @@ from gi.repository import Pango
 from virtinst import log
 from virtinst import xmlutil
 from virtinst.bluevm import hostcheck
+from virtinst.bluevm import hostclient
+from virtinst.bluevm import hostcli
+from virtinst.bluevm import hostfs
+from virtinst.bluevm import txn
 from virtinst.bluevm.hostcheck import status_text, summarize
+from virtinst.bluevm.hostrun import printable
 
 from ..baseclass import vmmGObjectUI
 
@@ -36,6 +49,13 @@ _STATUS_ICONS = {
     hostcheck.STATUS_ERROR: ("dialog-error", "dialog-error-symbolic"),
     hostcheck.STATUS_INFO: ("dialog-information", "dialog-information-symbolic"),
 }
+
+# A command of bluevm-host that a result offers, and its arguments
+Fix = collections.namedtuple("Fix", "command args")
+
+# What a run found: the CheckResult list, whether the connection is the local
+# host, and whether root would see more
+_Found = collections.namedtuple("_Found", "results local needs_root")
 
 
 def choose_icon_name(status, has_icon):
@@ -83,6 +103,26 @@ def accessible_description(result):
     return "\n".join(text for text in (result.detail, _advice_text(result)) if text)
 
 
+def fix_for(result):
+    """
+    The Fix that the page offers for a hostcheck.CheckResult, or None:
+    hostclient.GUI_ACTIONS has the commands that the GUI may run
+    """
+    # A note is a complete answer, no problem
+    if result.note or not hostclient.GUI_ACTIONS.get(result.action):
+        return None
+    if result.action == "rollback":
+        # Only the texts name the transaction. Without exactly one there is no
+        # button: a guess could undo another change.
+        words = re.findall(r"[0-9A-Za-z-]+", "%s %s" % (result.title, result.advice))
+        txids = {word for word in words if txn.is_txid(word)}
+        return Fix("rollback", list(txids)) if len(txids) == 1 else None
+    if result.action == "setup-vfio":
+        # gpu-binding:<PCI address>
+        return Fix("setup-vfio", ["--gpu", result.check_id.partition(":")[2]])
+    return Fix(result.action, [])
+
+
 def inactive_text(connecting):
     """Status line text while the connection is not active."""
     if connecting:
@@ -96,8 +136,17 @@ def _wrap_label(label):
     label.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
 
 
-def _build_row(result):
-    """A GtkListBoxRow that shows one hostcheck.CheckResult."""
+def _build_fix_button(result):
+    """The button for the Fix of a result"""
+    button = Gtk.Button.new_with_label(_("Fix..."))
+    button.set_valign(Gtk.Align.CENTER)
+    # Several rows can have one
+    button.get_accessible().set_name(_("Fix: %(title)s") % {"title": result.title})
+    return button
+
+
+def _build_row(result, button=None):
+    """A GtkListBoxRow that shows one hostcheck.CheckResult, with ``button`` at its end."""
     status_name = status_text(result.status)
     icon = Gtk.Image.new_from_icon_name(status_icon_name(result.status), Gtk.IconSize.LARGE_TOOLBAR)
     icon.set_valign(Gtk.Align.START)
@@ -122,6 +171,8 @@ def _build_row(result):
     box.set_border_width(6)
     box.pack_start(icon, False, False, 0)
     box.pack_start(textbox, True, True, 0)
+    if button is not None:
+        box.pack_start(button, False, False, 0)
 
     row = Gtk.ListBoxRow()
     row.set_name(result.check_id)
@@ -147,11 +198,83 @@ def _list_header_cb(row, before, *ignore):
         row.set_header(separator)
 
 
+##############
+# The checks #
+##############
+
+
+def _printable_result(result):
+    """
+    ``result`` with everything escaped that is not printable: bluevm-host
+    hands over texts as they are, and a control character breaks the markup
+    of a row
+    """
+    title, detail, advice = (
+        "\n".join(printable(line) for line in hostcli.text_lines(text))
+        for text in (result.title, result.detail, result.advice)
+    )
+    return hostcheck.CheckResult(
+        result.check_id, result.status, title, detail, advice, result.action, result.note
+    )
+
+
+def _setup_checks(as_root):
+    """
+    (results, complete) of "bluevm-host check": the setup checks alone, or
+    with ``as_root`` every check, also those that need libvirt. ``complete``
+    is False when it could not read what only root can read.
+    HelperUnavailable, with the reason, when there are no results.
+    """
+    args = [] if as_root else ["--setup-only"]
+    result = hostclient.preview("check", args, privileged=as_root)
+    if result.message:
+        raise hostclient.HelperUnavailable(result.message)
+    results = [_printable_result(each) for each in hostclient.check_results(result.data)]
+    return results, result.data["complete_view"]
+
+
+def _no_setup_checks(error):
+    """The result in place of the setup checks that ``error`` prevented"""
+    return hostcheck.CheckResult(
+        "setup-checks",
+        hostcheck.STATUS_INFO,
+        _("Setup checks"),
+        _("bluevm-host did not check what it can set up on this computer: %s")
+        % printable(str(error) or type(error).__name__),
+    )
+
+
+def _check_host(backend, as_root):
+    """
+    Check the host of ``backend``: the _Found. bluevm-host goes first, so
+    that a password window opens at once. Without its results only a run
+    ``as_root`` fails, because it was started for them.
+    """
+    local = hostfs.local_hostfs(backend) is not None
+    setup, complete = [], True
+    if local:
+        try:
+            setup, complete = _setup_checks(as_root)
+        except Exception as e:
+            if as_root:
+                raise
+            if not isinstance(e, hostclient.HelperUnavailable):
+                log.exception("The setup checks failed")
+            setup = [_no_setup_checks(e)]
+    results = hostcheck.run_host_checks(backend)
+    if local:
+        # Root made the same host checks once more
+        own = {result.check_id for result in results}
+        results = results + [result for result in setup if result.check_id not in own]
+    return _Found(results, local, not complete)
+
+
 class vmmBlueVMHostCheck(vmmGObjectUI):
     """
     Host Check page, embedded in the blueVM window ``topwin``: lists the
     results of virtinst.bluevm.hostcheck.run_host_checks() for ``conn`` (a
-    vmmConnection). The owner packs ``top_box`` and calls run_checks().
+    vmmConnection), and for the local host those of bluevm-host. The owner
+    packs ``top_box`` and calls run_checks().
     """
 
     def __init__(self, conn, topwin):
@@ -167,8 +290,15 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
         # run_checks() was called while a worker was still running
         self._run_pending = False
         self._conn_was_active = self.conn.is_active()
+        # The dialog of the Fix buttons, made when first used
+        self._hostsetup = None
 
-        self.builder.connect_signals({"on_hostcheck_run_clicked": self._run_clicked_cb})
+        self.builder.connect_signals(
+            {
+                "on_hostcheck_run_clicked": self._run_clicked_cb,
+                "on_hostcheck_root_run_clicked": self._root_run_clicked_cb,
+            }
+        )
         self.widget("hostcheck-list").set_header_func(_list_header_cb, None)
         self.conn.connect("state-changed", self._conn_state_changed_cb)
 
@@ -176,6 +306,9 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
             self._show_inactive()
 
     def _cleanup(self):
+        if self._hostsetup is not None:
+            self._hostsetup.cleanup()
+            self._hostsetup = None
         self.conn.disconnect_by_obj(self)
         self.conn = None
         self.top_box = None
@@ -201,15 +334,7 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
             # Run again when the running worker returns
             self._run_pending = True
             return
-
-        self._generation += 1
-        self._worker_running = True
-        log.debug("Starting blueVM Host Check for %s", self.conn.get_uri())
-        self._start_thread(
-            target=self._checks_thread,
-            name="blueVM Host Check",
-            args=[self.conn.get_backend(), self._generation],
-        )
+        self._start_worker(as_root=False)
 
     ###########
     # Helpers #
@@ -223,6 +348,10 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
         else:
             spinner.stop()
         self.widget("hostcheck-run").set_sensitive(not busy and self.conn.is_active())
+        # No second password window, and no Fix for results that are being
+        # replaced
+        self.widget("hostcheck-root-run").set_sensitive(not busy)
+        self.widget("hostcheck-list").set_sensitive(not busy)
 
     def _set_status(self, status, text):
         """Status line below the list: an icon for ``status`` (None: no icon) and text."""
@@ -236,13 +365,20 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
         self._results = None
         for row in self.widget("hostcheck-list").get_children():
             row.destroy()
+        self.widget("hostcheck-root-box").set_visible(False)
 
-    def _show_results(self, results):
+    def _show_results(self, results, local=False, needs_root=False):
         self._clear_results()
         self._results = results
         resultlist = self.widget("hostcheck-list")
         for result in results:
-            resultlist.add(_build_row(result))
+            fix = fix_for(result) if local else None
+            button = None
+            if fix is not None:
+                button = _build_fix_button(result)
+                button.connect("clicked", self._fix_clicked_cb, fix)
+            resultlist.add(_build_row(result, button))
+        self.widget("hostcheck-root-box").set_visible(needs_root)
         self._set_status(*summarize(results))
 
     def _show_inactive(self):
@@ -257,17 +393,30 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
     # Worker #
     ##########
 
-    def _checks_thread(self, backend, generation):
-        results = None
-        error = None
+    def _start_worker(self, as_root):
+        self._generation += 1
+        self._worker_running = True
+        log.debug("Starting blueVM Host Check for %s, as root: %s", self.conn.get_uri(), as_root)
+        self._start_thread(
+            target=self._checks_thread,
+            name="blueVM Host Check",
+            args=[self.conn.get_backend(), self._generation, as_root],
+        )
+
+    def _checks_thread(self, backend, generation, as_root):
+        found = None
+        problem = None
         try:
-            results = hostcheck.run_host_checks(backend)
+            found = _check_host(backend, as_root)
+        except hostclient.HelperUnavailable as e:
+            # Such as a password window that the user cancelled
+            problem = printable(e)
         except Exception as e:
             log.exception("blueVM Host Check failed")
-            error = e
-        self.idle_add(self._checks_done_cb, generation, results, error)
+            problem = _("The Host Check failed: %s") % e
+        self.idle_add(self._checks_done_cb, generation, found, problem)
 
-    def _checks_done_cb(self, generation, results, error):
+    def _checks_done_cb(self, generation, found, problem):
         self._worker_running = False
         if self.conn is None:
             # The page was cleaned up while the worker ran
@@ -280,11 +429,15 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
             return False
 
         self._set_busy(False)
-        if error is not None:
-            self._set_status(hostcheck.STATUS_ERROR, _("The Host Check failed: %s") % error)
-            return False
-        log.debug("blueVM Host Check results: %s", results)
-        self._show_results(results)
+        if found is not None:
+            log.debug("blueVM Host Check results: %s", found.results)
+            self._show_results(found.results, found.local, found.needs_root)
+        elif self._results is None:
+            self._set_status(hostcheck.STATUS_ERROR, problem)
+        else:
+            # A run as root keeps the results of the one before until it has its own
+            status, summary = summarize(self._results)
+            self._set_status(status, "%s\n%s" % (problem, summary))
         return False
 
     ################
@@ -296,6 +449,25 @@ class vmmBlueVMHostCheck(vmmGObjectUI):
         # host may have changed since the connection was opened
         self.conn.invalidate_caps()
         self.run_checks()
+
+    def _root_run_clicked_cb(self, src_ignore):
+        # The results stay: they are still right when the user cancels
+        self._set_status(
+            None,
+            _(
+                "Enter the administrator password in the window that opens, or cancel that "
+                "window. The check only reads."
+            ),
+        )
+        self._set_busy(True)
+        self._start_worker(as_root=True)
+
+    def _fix_clicked_cb(self, src_ignore, fix):
+        from .hostsetup import vmmBlueVMHostSetup
+
+        if self._hostsetup is None:
+            self._hostsetup = vmmBlueVMHostSetup(self.run_checks)
+        self._hostsetup.show(self.topwin, fix)
 
     def _conn_state_changed_cb(self, conn_ignore):
         active = self.conn.is_active()

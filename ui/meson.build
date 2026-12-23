@@ -40,6 +40,7 @@ install_data(
 # blueVM: blueVM windows
 bluevm_ui_files = files(
   'bluevm-hostcheck.ui',
+  'bluevm-hostsetup.ui',
   'bluevm-setup.ui',
   'bluevm-window.ui',
   'bluevm-wizard.ui',
