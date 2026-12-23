@@ -2154,22 +2154,22 @@ def test_bluevm_qemuhook_pending_states(big):
 
 def test_bluevm_qemuhook_waiting(big):
     # Those that a release leaves pages to: only a "prepare" that is over
-    big.prepare(8, OTHER)
-    big.env.boottime.set(big.env.boottime() + 5)
-    big.prepare(16)
-    first, second = big.ledger.load(UUID), big.ledger.load(OTHER)
-    # By name, whoever came first
-    assert big.ledger.waiting(SIZE) == [first, second]
-    assert big.ledger.waiting(SIZE, exclude=UUID) == [second]
+    for gib, uuid in ((16, OTHER), (8, UUID), (4, THIRD)):
+        big.prepare(gib, uuid)
+        big.env.boottime.set(big.env.boottime() + 5)
+    first, second, third = [big.ledger.load(uuid) for uuid in (UUID, OTHER, THIRD)]
+    # By name, whoever came first or last
+    assert big.ledger.waiting(SIZE) == [first, second, third]
+    assert big.ledger.waiting(SIZE, exclude=UUID) == [second, third]
     assert big.ledger.waiting(GIB_PAGE) == []
     for state in ("allocating", "running", "releasing"):
         big.ledger.save(dict(first, state=state, pool_at_release=1))
-        assert big.ledger.waiting(SIZE) == [second]
+        assert big.ledger.waiting(SIZE) == [second, third]
     big.alloc(5)
     big.env.boottime.set(second["created"] + 899)
-    assert big.ledger.waiting(SIZE) == [second]
+    assert big.ledger.waiting(SIZE) == [second, third]
     big.env.boottime.set(second["created"] + 900)
-    assert big.ledger.waiting(SIZE) == []
+    assert big.ledger.waiting(SIZE) == [third]
 
 
 @pytest.mark.parametrize("case", ["running", "stale", "other-size"])
@@ -2804,14 +2804,20 @@ def test_bluevm_qemuhook_handover(big, foreign, gib):
 @pytest.mark.parametrize("stops", [UUID, OTHER, THIRD])
 def test_bluevm_qemuhook_handover_two(big, stops):
     # Two VMs start meanwhile. With 1000 pages of nobody there are fewer than
-    # both of them lack: the first one by name gets all of its pages, whoever
-    # started first.
+    # both of them lack: the first one by name gets all of its pages, although
+    # it started last.
     big.set_pool(1000)
     _ran(big, 8, stops)
     first, second = sorted({UUID, OTHER, THIRD} - {stops})
     assert big.prepare(4, second)["added"] == 0
+    big.env.boottime.set(big.env.boottime() + 5)
     assert big.prepare(8, first)["added"] == 2048
+    big.log.lines.clear()
     assert big.release(stops)["freed"] == 0
+    assert big.log.lines[:2] == [
+        ("info", "left 2048 huge pages to %s, which is starting" % first),
+        ("info", "left 1048 huge pages to %s, which is starting" % second),
+    ]
     assert big.ledger.load(first)["added"] == 4096
     assert big.ledger.load(second)["added"] == 3096 - 2048
     assert big.pool() == (6144, 6144, 0)
@@ -2886,6 +2892,18 @@ def test_bluevm_qemuhook_handover_in_use(big, reserved):
     big.io.set_in_use(SIZE, 0)
     big.release(OTHER)
     assert big.pool() == (0, 0, 0)
+
+
+def test_bluevm_qemuhook_handover_surplus(big):
+    # Surplus pages are in use or reserved, but a host with two memory nodes
+    # can have some beside free pages. If they counted as free, the release
+    # would take pages from the VM that starts.
+    _ran(big, 12)
+    big.set_pool(6144 + 2048, free=4096, surplus=2048)
+    assert big.prepare(8, OTHER)["added"] == 0
+    assert big.release()["freed"] == 0
+    assert big.ledger.load(OTHER)["added"] == 6144
+    assert big.pool() == (6144, 4096, 2048)
 
 
 def test_bluevm_qemuhook_handover_not_started_yet(big):

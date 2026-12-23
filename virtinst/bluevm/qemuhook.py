@@ -2259,8 +2259,9 @@ def _release_locked(key, io, ledger, lines):
 def release_pages(key, io, ledger, log):
     """
     Give back the pages that prepare_pages() added for the VM with the UUID
-    ``key``. Without a ledger there are none, as after a failed prepare.
-    Returns ``freed`` and, with a ledger, ``page_kib``.
+    ``key`` and those that the release of another VM handed over to it.
+    Without a ledger there are none, as after a failed prepare. Returns
+    ``freed`` and, with a ledger, ``page_kib``.
     """
     lines = _Lines()
     try:

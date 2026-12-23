@@ -403,6 +403,11 @@ def test_bluevm_hugepagecmd_hook_texts(monkeypatch):
         assert "The free memory is too fragmented: close applications" in texts[code]
     for code in ("alloc-no-memory", "manual-alloc-no-memory"):
         assert "The memory ran out: close applications" in texts[code]
+    # For a VM that lacks memory both say the same, but for the word "boot"
+    for code in ("low-memory", "alloc-failed", "alloc-no-memory"):
+        text = qemuhook.MESSAGES[code].format(**{name: "%%(%s)s" % name for name in wanted[code]})
+        text = text.replace("right after boot", "right after a restart")
+        assert texts[code] == text[0].upper() + text[1:]
     error = HookError("vm-starting", size=2048)
     assert hugepagecmd.hook_error_text(error) == (
         "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages; try "
