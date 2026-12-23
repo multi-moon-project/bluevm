@@ -224,7 +224,7 @@ Pemeriksaan yang sama ada di Virtual Machine Manager: klik baris **QEMU/KVM**, l
 
 ## Memori untuk VM
 
-VM memakai memori dalam potongan besar (**huge pages**) supaya cepat. Penjaga VM menyisihkannya saat VM menyala, jadi biasanya Anda tidak perlu melakukan apa pun. Selama penjaga VM terpasang, abaikan juga tulisan **The start fails unless the pages are reserved first** (VM gagal menyala kalau memorinya belum disisihkan).
+VM memakai memori dalam potongan besar (**huge pages**) supaya cepat. Penjaga VM menyisihkannya saat VM menyala, jadi biasanya Anda tidak perlu melakukan apa pun.
 
 Kalau VM ditolak karena memori kurang, tutup dulu aplikasi yang berat, misalnya browser. Kalau masih ditolak, restart PC, lalu sisihkan memori untuk VM sebelum membuka aplikasi lain. Angkanya `16` kalau Anda memilih **Balanced** seperti di langkah 8, atau `24` kalau **Default**.
 

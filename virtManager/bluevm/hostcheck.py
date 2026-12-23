@@ -127,7 +127,10 @@ def inactive_text(connecting):
     """Status line text while the connection is not active."""
     if connecting:
         return _("Connecting... The Host Check runs when the connection is active.")
-    return _("The connection is not active. Connect it in the main window to run the Host Check.")
+    return _(
+        "The connection is not active. Connect it in the main window to run the Host Check, and "
+        "enter the password within 30 seconds when a window asks for it."
+    )
 
 
 def _wrap_label(label):

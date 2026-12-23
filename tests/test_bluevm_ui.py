@@ -172,7 +172,10 @@ WARNING = hostcheck.STATUS_WARNING
 ERROR = hostcheck.STATUS_ERROR
 INFO = hostcheck.STATUS_INFO
 
-_NOT_ACTIVE = "The connection is not active. Connect it in the main window to run the Host Check."
+_NOT_ACTIVE = (
+    "The connection is not active. Connect it in the main window to run the Host Check, and enter "
+    "the password within 30 seconds when a window asks for it."
+)
 _CONNECTING = "Connecting... The Host Check runs when the connection is active."
 _CHECKING = "Checking the host..."
 

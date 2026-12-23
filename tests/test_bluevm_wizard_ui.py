@@ -1135,9 +1135,8 @@ def test_bluevm_wizard_ui_host_blocking_check(make, check_id):
     assert not ui.can_use("wizard-forward")
     assert not ui.sees("host-ready")
     assert ui.focus() == "host-recheck"
-    assert ui.text("host-problems-label") == (
-        "blueVM cannot continue. Fix this first, then click Check Again:"
-    )
+    # Not every problem can be fixed: it can be the graphics card itself
+    assert ui.text("host-problems-label") == "blueVM cannot continue because of this:"
     assert ui.rows("host-problems") == [("Error: Title of %s: It is missing" % check_id, "")]
     # Without a detail the row is one plain text
     (row,) = _children(ui.widget("host-problems"))
@@ -1426,8 +1425,9 @@ def test_bluevm_wizard_ui_worker_error_of_choices(make):
             (
                 False,
                 "dialog-error",
-                "The connection is not active. Connect it in the main window, then blueVM checks "
-                "the host again.",
+                "The connection is not active. Connect it in the main window, and enter the "
+                "password within 30 seconds when a window asks for it. Then blueVM checks the "
+                "host again.",
             ),
         ),
         (

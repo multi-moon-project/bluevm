@@ -552,8 +552,9 @@ class vmmBlueVMWizard(vmmGObjectUI):
         else:
             self._show_line(
                 _(
-                    "The connection is not active. Connect it in the main window, then blueVM "
-                    "checks the host again."
+                    "The connection is not active. Connect it in the main window, and enter the "
+                    "password within 30 seconds when a window asks for it. Then blueVM checks the "
+                    "host again."
                 ),
                 hostcheck.STATUS_ERROR,
             )
