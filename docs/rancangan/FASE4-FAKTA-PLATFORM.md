@@ -1460,8 +1460,13 @@ F9.49). All this says nothing about the RTX, the monitor or GNOME.
 - grubby neither syncs nor freezes: `iommu=pt` was still there for one start after its rollback (J7).
 - dracut knows it. On a booted system it runs `sync` for the new image and then `fsfreeze` twice, unless the image is on
   the root file system: "use fsfreeze only if we're not writing to /".
+- Repeated on 23 December with blueVM's own freeze and thaw: a reset right after setup-vfio, its rollback, remove-vfio
+  and the rollback of setup-iommu (one kernel), a reset right after the rollback with two kernels, and a power cut between
+  the two images of a rollback. The default entry started each time, with the drivers and the kernel command line that
+  belong to the last command. No freeze failed, and SELinux denied nothing.
 - Evidence: `drills.20261222-214814.txt`, lines 3483 (J1), 3706 (J1b), 4868 (J3), 5264 (J4), 5552 (J5), 10576 (J6) and 16310
-  (J7); `drills.20261223-033553.txt` from line 63; `confirm-b.20261223-050514.txt`; /usr/bin/dracut:3566-3610.
+  (J7); `drills.20261223-033553.txt` from line 63; `confirm-b.20261223-050514.txt`; /usr/bin/dracut:3566-3610; the
+  repetition in `boot-one-a.20261223-074019.txt` and `boot-two-a.20261223-080029.txt`.
 - Design: freeze and thaw /boot after each image and after each grubby call, before anything else is written there.
 
 **F9.45 What a change that is cut off leaves behind.** (high; VM, 63 trials with `setup-vfio`, `remove-vfio` and `rollback`)
@@ -1515,7 +1520,10 @@ F9.49). All this says nothing about the RTX, the monitor or GNOME.
   with kernel 7.2.11.
 - dracut turns every "-" of the list into "_" and takes each word as a regular expression for the whole name of a module.
   A word that force_drivers, add_drivers or drivers names too is not left out.
-- Evidence: `confirm.20261223-042655.txt`; `drills.20261222-214814.txt` line 19074 (E3c); /usr/bin/dracut:2090-2102.
+- With the check of all these modules, setup-vfio ended with exit 6, everything was restored, and the message named the
+  file and the word; without the file it worked.
+- Evidence: `confirm.20261223-042655.txt`; `drills.20261222-214814.txt` line 19074 (E3c); /usr/bin/dracut:2090-2102;
+  `boot-omit-a.20261223-081010.txt`.
 - Design: look for all of these modules in the image, and name the file with the word.
 
 **F9.49 A full or read-only /boot.** (high; VM; the last point only from the kernel's source)
@@ -1525,7 +1533,10 @@ F9.49). All this says nothing about the RTX, the monitor or GNOME.
   commands that it printed could not work either (D4).
 - Since Linux 6.12 ext4 does not turn read-only after an error in a way that statvfs() shows; since 6.15 the mount options
   have the word `emergency_ro` then.
-- Evidence: `drills.20261222-214814.txt`, lines 7417 (D3), 15318 (D3c) and 11954 (D4); fs/ext4/super.c of Linux.
+- With the look before the first change, a rollback and remove-vfio on a read-only /boot, and a rollback with 60 MiB left,
+  were refused with exit 8, and both configuration files stayed.
+- Evidence: `drills.20261222-214814.txt`, lines 7417 (D3), 15318 (D3c) and 11954 (D4); fs/ext4/super.c of Linux;
+  `boot-one-a.20261223-074019.txt`.
 - Design: look before the first change, count what root can use, and read the mount options.
 
 ### What stays open
