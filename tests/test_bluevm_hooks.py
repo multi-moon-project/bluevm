@@ -2739,6 +2739,8 @@ def _guard_result(env, conn, name="win11"):
     result = _one(hooks.check_domain_guard(env, conn), "domain-guard:" + name)
     assert (result.action, result.note) == (None, False)
     assert result.title == "Devices of the VM " + name
+    # That is what the user runs already (gui-16)
+    assert "bluevm-host check" not in result.detail + (result.advice or "")
     return result.status, result.detail.splitlines(), (result.advice or "").splitlines()
 
 
@@ -2949,14 +2951,45 @@ def test_bluevm_hooks_check_guard_missing(hosts):
         assert _check_guard(hosts, None, device) == (ERROR, [text], [])
 
 
+CARD_IN_USE = (
+    "The graphics card is in use by the host: PCI device %s is driven by the host driver %s (%s)."
+)
+
+
 def test_bluevm_hooks_check_guard_in_use(hosts):
-    # The card is still with nouveau: the hook refuses it and says what to
-    # do; the audio function is the matter of libvirt
-    status, lines, advice = _check_guard(hosts, _on_host, _pci(RTX), _pci(RTX_AUDIO))
-    assert status == ERROR
-    assert "PCI device %s is driven by the host driver nouveau (card1)" % RTX in lines[0]
-    assert "Run 'bluevm-host check'" in lines[0]
-    assert (lines[1:], advice) == ([REFUSES % (RTX_AUDIO, "snd_hda_intel")], [SLOT_ADVICE])
+    # The card is still with nouveau: the hook refuses it, and the audio
+    # function is the matter of libvirt. Both need the same.
+    found = _check_guard(hosts, _on_host, _pci(RTX), _pci(RTX_AUDIO))
+    lines = [CARD_IN_USE % (RTX, "nouveau", "card1"), REFUSES % (RTX_AUDIO, "snd_hda_intel")]
+    assert found == (ERROR, lines, [SLOT_ADVICE])
+
+
+@pytest.mark.parametrize(
+    ("vendor", "driver", "advice"),
+    [(0x10DE, "nouveau", PORT_ADVICE), (0x1002, "amdgpu", MAKER_ADVICE)],
+    ids=["nvidia", "other"],
+)
+def test_bluevm_hooks_check_guard_in_use_for_good(hosts, vendor, driver, advice):
+    # setup-vfio refuses the card because of its USB-C port or its maker, so
+    # nobody is told to wait for a restart
+    prepare = _card(vendor, driver, "snd_hda_intel", "xhci_hcd")
+    lines = [CARD_IN_USE % (CARD[0], driver, "no DRM nodes")]
+    found = _check_guard(hosts, prepare, _pci(CARD[0]))
+    assert found == (ERROR, lines, [advice])
+    found = _check_guard(hosts, prepare, _pci(CARD[0], "yes"))
+    assert found == (ERROR, lines + [_managed_text(CARD[0])], [advice])
+
+
+def test_bluevm_hooks_check_guard_share(hosts):
+    # A share needs another way out than a disk
+    share = "<filesystem type='mount'><source dir='/boot'/><target dir='boot'/>%s</filesystem>"
+    found = _check_guard(hosts, None, share % "")
+    assert found == (
+        ERROR,
+        ["The writable share /boot lets the VM change what the host boots from."],
+        ["Share it read-only, or take the share out of the VM: 'sudo virsh edit win11'"],
+    )
+    assert _check_guard(hosts, None, share % "<readonly/>") == (OK, [PASSES], [])
 
 
 @pytest.mark.parametrize("managed", ["yes", "no"])
@@ -2997,7 +3030,7 @@ def test_bluevm_hooks_check_guard_managed(hosts):
     assert found == (WARNING, [_managed_text(RTX_AUDIO)], [MANAGED_ADVICE])
     # The worst status counts, and nothing is left out
     status, lines, advice = _check_guard(hosts, _on_host, _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes"))
-    assert (status, len(lines), advice) == (ERROR, 2, [MANAGED_ADVICE])
+    assert (status, len(lines), advice) == (ERROR, 2, [SLOT_ADVICE, MANAGED_ADVICE])
     assert lines[1] == _managed_text(RTX, RTX_AUDIO)
 
 
@@ -3149,8 +3182,8 @@ def test_bluevm_hooks_check_guard_unreadable(hosts):
         "<maxMemory slots='16' unit='GiB'>32</maxMemory><memoryBacking><hugepages/></memoryBacking>"
         "<cpu><numa><cell id='0' cpus='0' memory='8' unit='GiB'/></numa></cpu>"
     )
-    status, lines, _advice = _check_guard(hosts, None, extra=extra)
-    assert status == ERROR
+    status, lines, advice = _check_guard(hosts, None, extra=extra)
+    assert (status, len(lines), advice) == (ERROR, 1, [])
     assert "which blueVM does not support" in lines[0]
 
 
@@ -3384,6 +3417,7 @@ def test_bluevm_hooks_check_command(hosts):
         env = hosts.reference(prepare, fresh=False, connect=lambda: conn)
         code, out, err = fakes.assert_read_only(env, ["check", "--json"])
         assert wanted in (None, code), out + err
+        assert "bluevm-host check" not in out
         results = {result["id"]: result["status"] for result in json.loads(out)["results"]}
         assert [name for name in results if name in ids] == ids
         assert [results[name] for name in ids] == [INFO, status, OK, OK]

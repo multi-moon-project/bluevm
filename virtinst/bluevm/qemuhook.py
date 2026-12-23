@@ -70,6 +70,8 @@ RUN_DIR = "/run/bluevm"
 LEDGER_DIR = RUN_DIR + "/hugepages"
 LOCK_PATH = RUN_DIR + "/hugepages.lock"
 GPU_DRIVERS = frozenset(["nouveau", "nvidia", "nova_core", "amdgpu", "radeon", "i915", "xe"])
+# setup-vfio binds only cards of this maker, see detect.py
+VENDOR_NVIDIA = 0x10DE
 # The (operation, sub-operation) pairs that do anything
 HANDLED = frozenset([("prepare", "begin"), ("started", "begin"), ("release", "end")])
 # Set by the test suite and by pytest while a test runs: nothing here may
@@ -96,98 +98,112 @@ _ESP_MOUNTS = ("/boot/efi", "/efi")
 _PAGE_SIZE_OPTIONS = {2048: "2M", 1048576: "1G"}
 _MAX_REASONS = 5
 
-# str.format() templates with named fields only. hugepagecmd.HOOK_CODE_TEXT
-# has the translated texts, with the same keys and fields.
+# The advice of the texts for a VM that lacks memory
+_MEMORY_ADVICE = (
+    "Close applications, or reserve the memory right after the computer started: run '{command}'."
+)
+_GPU_IN_USE = (
+    "The graphics card is in use by the host: PCI device {bdf} is driven by the host driver "
+    "{driver} ({nodes})."
+)
+# {code: (what is wrong, what to do next or "")}: str.format() templates with
+# named fields only. virt-manager cuts what its error dialog shows and leaves
+# 250 characters for both, so further numbers belong in the log.
+# hugepagecmd.HOOK_CODE_TEXT has the same texts for translation.
 MESSAGES = {
-    "bad-xml": "the domain XML from libvirt cannot be checked: {error}",
+    "bad-xml": ("The domain XML from libvirt cannot be checked: {error}", ""),
     "unsupported-memory": (
         "VM '{name}' uses {feature}, which blueVM does not support: a blueVM VM has a fixed "
-        "memory size and one huge page size for all of it."
+        "memory size and one huge page size for all of it.",
+        "",
     ),
     "no-huge-pages": (
-        "VM '{name}' needs huge pages, but the kernel that runs now does not support them."
+        "VM '{name}' needs huge pages, but the kernel that runs now does not support them.",
+        "Start a kernel with huge page support (CONFIG_HUGETLBFS), such as one of Fedora.",
     ),
     "page-size-unsupported": (
-        "this host has no huge pages of {size} KiB; it has the sizes {sizes} (KiB)."
+        "This host has no huge pages of {size} KiB; it has the sizes {sizes} (KiB).",
+        "",
     ),
     "no-hugetlbfs-mount": (
-        "no hugetlbfs file system for huge pages of {size} KiB is mounted; use the default page "
-        "size, or mount one with the option pagesize={size}K."
+        "No hugetlbfs for huge pages of {size} KiB is mounted.",
+        "Use the default page size, or mount one with the option pagesize={size}K and then, when "
+        "no VM is starting, restart virtqemud or the computer.",
     ),
     "host-too-small": (
-        "VM '{name}' needs {need} of huge pages plus about {overhead} for QEMU; the host has "
-        "{total} of memory and must keep {floor}. Choose a profile with less memory."
+        "VM '{name}' is too big for this computer: it needs {need} of memory and about {overhead} "
+        "for QEMU, and the host must keep {floor} of its {total}.",
+        "Lower the memory of the VM in its details (both values).",
     ),
     "low-memory": (
-        "starting VM '{name}' needs {need} of free memory for {pages} huge pages plus about "
-        "{overhead} for QEMU; the host has {available} available and must keep {floor}. Close "
-        "applications, choose a profile with less memory, or reserve the pages right after boot "
-        "with '{command}'."
+        "VM '{name}' needs {need} of free memory to start; {available} are free.",
+        _MEMORY_ADVICE,
     ),
     "lock-timeout": (
-        "another huge page operation of blueVM did not finish within {seconds} s; try again."
+        "Another huge page operation of blueVM did not finish within {seconds} s.",
+        "Try again.",
     ),
-    "alloc-failed": (
-        "could not reserve {wanted} huge pages of {size} KiB for VM '{name}' (got {got} after "
-        "compaction and one retry); the VM was not started. The free memory is too fragmented: "
-        "close applications or restart the host, or reserve the pages right after boot with "
-        "'{command}'."
-    ),
-    "alloc-no-memory": (
-        "could not reserve {wanted} huge pages of {size} KiB for VM '{name}' (got {got} after "
-        "compaction and one retry); the VM was not started. The memory ran out: close "
-        "applications, choose a profile with less memory, or reserve the pages right after boot "
-        "with '{command}'."
-    ),
+    "alloc-failed": ("The free memory is too fragmented to start VM '{name}'.", _MEMORY_ADVICE),
+    "alloc-no-memory": ("The memory ran out while VM '{name}' was starting.", _MEMORY_ADVICE),
     "manual-alloc-failed": (
-        "could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
-        "retry; they were given back. The free memory is too fragmented: close applications, or "
-        "try again right after a restart."
+        "Could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
+        "retry; they were given back. The free memory is too fragmented.",
+        "Close applications, or try again right after the computer started.",
     ),
     "manual-alloc-no-memory": (
-        "could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
-        "retry; they were given back. The memory ran out: close applications, or reserve fewer "
-        "pages."
+        "Could only reserve {got} of {wanted} huge pages of {size} KiB after compaction and one "
+        "retry; they were given back. The memory ran out.",
+        "Close applications, or reserve fewer pages.",
     ),
     "manual-exists": (
-        "{pages} huge pages of {size} KiB are already reserved by 'bluevm-host hugepages alloc'; "
-        "give them back with 'sudo bluevm-host hugepages free' first."
+        "{pages} huge pages of {size} KiB are already reserved by 'sudo bluevm-host hugepages "
+        "alloc'.",
+        "Give them back with 'sudo bluevm-host hugepages free' first.",
     ),
     "vm-starting": (
-        "a VM that uses huge pages of {size} KiB is starting and may need the reserved pages; "
-        "try again when it runs."
+        "A VM that uses huge pages of {size} KiB is starting and may need the reserved pages.",
+        "Try again when it runs.",
     ),
     "pool-write-failed": (
-        "cannot change the number of huge pages of {size} KiB: {error}. If SELinux denied it, "
-        "'sudo ausearch -m avc -ts recent' shows the denial."
+        "Cannot change the number of huge pages of {size} KiB: {error}.",
+        "If SELinux denied it, 'sudo ausearch -m avc -ts recent' shows the denial.",
     ),
     "restore-incomplete": (
         "{left} huge pages of {size} KiB could not be given back after a failed reservation "
-        "({error}); 'sudo bluevm-host hugepages status' shows them, and a restart of the host "
-        "frees them."
+        "({error}).",
+        "A restart of the computer frees them.",
     ),
     "boot-vga": (
-        "PCI device {bdf} is the boot display of the host and must stay with the host; give the "
-        "VM the other graphics card."
+        "PCI device {bdf} is the boot display of the host and must stay with the host.",
+        "Give the VM the other graphics card.",
     ),
     "gpu-in-use-by-host": (
-        "PCI device {bdf} is driven by the host driver {driver} ({nodes}); a blueVM VM gets it "
-        "only after it is bound to vfio-pci at boot. Run 'bluevm-host check' to see what this "
-        "boot needs, for example 'bluevm-host setup-vfio' and a restart, or a restart into the "
-        "default boot entry."
+        _GPU_IN_USE,
+        "Run 'sudo bluevm-host check' to see what is missing, such as 'sudo bluevm-host "
+        "setup-vfio' or a restart.",
+    ),
+    "gpu-in-use-other-maker": (
+        _GPU_IN_USE,
+        "Take it out of the VM: blueVM can prepare only NVIDIA cards, and the VM starts only with "
+        "a card on vfio-pci.",
     ),
     "host-storage": (
-        "{source} holds host storage ({what}) and must stay with the host; use a disk image or a "
-        "separate disk."
+        "{source} holds host storage ({what}) and must stay with the host.",
+        "Use a disk image or a separate disk.",
+    ),
+    "host-boot-share": (
+        "The writable share {source} lets the VM change what the host boots from.",
+        "Share it read-only, or share another directory.",
     ),
     "host-input": (
-        "{source} carries a keyboard of the host ({what}) and must stay with the host; use a "
-        "device or controller without a keyboard."
+        "{source} carries a keyboard of the host ({what}) and must stay with the host.",
+        "Use a device or controller without a keyboard.",
     ),
     "guard-unverified": (
-        "cannot rule out that {source} takes storage or input from the host: {reason}."
+        "Cannot rule out that {source} takes storage or input from the host: {reason}.",
+        "Take it out of the VM.",
     ),
-    "internal": "internal error: {error}",
+    "internal": ("Internal error: {error}", ""),
 }
 
 
@@ -201,9 +217,9 @@ class HookTripwire(RuntimeError):
 class HookError(Exception):
     """
     A refusal or failure. ``code`` is a key of MESSAGES and ``fields`` are
-    the values of its text; strings among them are escaped, so message() is
+    the values of its texts; strings among them are escaped, so message() is
     one line whatever a VM name or path holds. ``fields`` may have more
-    values than the text names, for callers that show the numbers.
+    values than the texts name, for callers that show the numbers.
     ``results`` is what release_stale() did before it failed.
     """
 
@@ -217,8 +233,13 @@ class HookError(Exception):
             for name, value in fields.items()
         }
 
+    def reason(self):
+        """What is wrong, for a caller with an advice of its own"""
+        return MESSAGES[self.code][0].format(**self.fields)
+
     def message(self):
-        return MESSAGES[self.code].format(**self.fields)
+        """What is wrong and what to do next, in one line"""
+        return " ".join(text.format(**self.fields) for text in MESSAGES[self.code] if text)
 
     def __str__(self):
         return self.message()
@@ -242,11 +263,12 @@ def printable(text):
     return "".join(out)
 
 
-def _size_text(kib):
-    """A memory size for people"""
-    if kib >= 1048576:
-        return "%.1f GiB" % (kib / 1048576)
-    return "%d MiB" % (kib // 1024)
+def _size_text(kib, up=False):
+    """A memory size for people, rounded down, or ``up`` for one that is needed"""
+    if kib < 1048576:
+        return "%d MiB" % (kib // 1024)
+    tenths = -(-kib * 10 // 1048576) if up else kib * 10 // 1048576
+    return "%d.%d GiB" % divmod(tenths, 10)
 
 
 def _tripwire_armed():
@@ -546,7 +568,8 @@ class PoolIO:
         """
         The state of a PCI function for guard_domain(): ``exists``,
         ``driver`` (None without one), ``boot_vga`` (1, 0 or None),
-        ``has_drm``, ``drm_nodes`` and ``pci_class`` (a number or None)
+        ``has_drm``, ``drm_nodes``, and ``pci_class`` and ``vendor``
+        (numbers or None)
         """
         state = {
             "exists": False,
@@ -555,6 +578,7 @@ class PoolIO:
             "has_drm": False,
             "drm_nodes": [],
             "pci_class": None,
+            "vendor": None,
         }
         try:
             device = self.resolve("%s/%s" % (_PCI_DEVICES, bdf))
@@ -571,6 +595,7 @@ class PoolIO:
         state["drm_nodes"] = self.listdir(device + "/drm")
         state["has_drm"] = bool(state["drm_nodes"])
         state["pci_class"] = _parse_int(self.read_text(device + "/class"), 16)
+        state["vendor"] = _parse_int(self.read_text(device + "/vendor"), 16)
         return state
 
 
@@ -1479,7 +1504,10 @@ def _guard_pci(bdf, inventory, function):
     elif function.get("drm_nodes") or function.get("driver") in GPU_DRIVERS:
         nodes = ", ".join(function.get("drm_nodes") or ()) or "no DRM nodes"
         driver = function.get("driver") or "unknown"
-        errors.append(HookError("gpu-in-use-by-host", bdf=bdf, driver=driver, nodes=nodes))
+        if function.get("vendor") == VENDOR_NVIDIA:
+            errors.append(HookError("gpu-in-use-by-host", bdf=bdf, driver=driver, nodes=nodes))
+        else:
+            errors.append(HookError("gpu-in-use-other-maker", bdf=bdf, driver=driver, nodes=nodes))
     source = "PCI device %s" % bdf
     pci_class = function.get("pci_class")
     if bdf in inventory.storage_pci:
@@ -1541,11 +1569,7 @@ def guard_domain(domain, inventory, functions, sources):
     errors += [_guard_block(text, inventory, sources.get(key)) for text, key in checked]
     for path, readonly in domain.dir_sources:
         if not readonly and _is_boot_path(path):
-            what = (
-                "a writable share lets the VM change what the host boots from; share it "
-                "read-only, or share another directory"
-            )
-            errors.append(HookError("host-storage", source=path, what=what))
+            errors.append(HookError("host-boot-share", source=path))
     for hostdev in domain.usb_hostdevs:
         source = _usb_text(*hostdev)
         for code, devices in (
@@ -2137,7 +2161,9 @@ def _capacity_error(domain, code, numbers, needed, size, mem, command):
     if code == "host-too-small":
         fields.update(need=_size_text(needed * size), total=_size_text(mem["MemTotal"]))
         return HookError(code, floor=_size_text(HOST_MIN_KIB), **fields)
-    fields.update(pages=numbers["shortfall"], need=_size_text(numbers["shortfall"] * size))
+    # All that has to be available: the pages, QEMU and what stays with the host
+    need = mem["MemAvailable"] - numbers["available_after_kib"] + MIN_AVAILABLE_AFTER_KIB
+    fields.update(pages=numbers["shortfall"], need=_size_text(need, up=True))
     fields.update(available=_size_text(mem["MemAvailable"]), command=command)
     return HookError(code, floor=_size_text(MIN_AVAILABLE_AFTER_KIB), **fields)
 
@@ -2161,17 +2187,30 @@ def prepare_pages(domain, io, ledger, log):
     needed = pages_needed(domain.memory_kib, size)
     overhead = overhead_kib(domain)
     command = _reserve_command(domain.memory_kib, size, default)
+    lines = _Lines()
 
     def check(pool, pending):
         # MemAvailable is read again under the lock: others, and the release
         # of an earlier run of this VM, change it
         mem = io.meminfo()
         numbers = capacity(mem, pool, needed, size, overhead, pending)
+        if numbers["refusal"] == "low-memory":
+            # The message has only the sum of these
+            lines.info(
+                "needs %d more huge pages of %d KiB, %s for QEMU and %s for the host"
+                % (
+                    numbers["shortfall"],
+                    size,
+                    _size_text(overhead),
+                    _size_text(MIN_AVAILABLE_AFTER_KIB),
+                )
+            )
         if numbers["refusal"]:
             raise _capacity_error(domain, numbers["refusal"], numbers, needed, size, mem, command)
         return numbers["shortfall"]
 
     def failure(got, ran_out):
+        lines.info("got only %d of %d huge pages of %d KiB" % (got, shortfall, size))
         if ran_out:
             return HookError(
                 "alloc-no-memory",
@@ -2192,7 +2231,6 @@ def prepare_pages(domain, io, ledger, log):
 
     # A host that is too small needs no lock to be told so
     check(Pool(needed, needed, 0, 0, 0), 0)
-    lines = _Lines()
     try:
         with ledger.lock(LOCK_TIMEOUT_SECONDS):
             _finish_interrupted(io, ledger, lines, own=domain.uuid)

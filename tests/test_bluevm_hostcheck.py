@@ -4,6 +4,7 @@
 # See the COPYING file in the top-level directory.
 
 import builtins
+import logging
 import os
 import re
 import shutil
@@ -18,6 +19,7 @@ from virtinst.bluevm import hostcheck
 from virtinst.bluevm import hostfs as hostfsmod
 from virtinst.bluevm.detect import PCIAddress
 from virtinst.bluevm.hostfs import HostFS
+from virtinst.domcapabilities import DomainCapabilities
 
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
@@ -1143,6 +1145,43 @@ def test_firmware_tpm_no_domcaps():
         assert "QEMU for x86_64 guests is installed" in results[check_id].advice
         assert "KVM check" in results[check_id].advice
     assert results["kvm"].status == OK
+
+
+def test_domcaps_log(tmp_path, monkeypatch, caplog):
+    # A host check asks again each time. virt-manager.log has room for 6 MB,
+    # so the same 80 kB for each check would push everything else out.
+    monkeypatch.setattr(DomainCapabilities, "_logged", {})
+    caplog.set_level(logging.DEBUG, logger="virtinst")
+    start = "Fetched domain capabilities for (None,x86_64,%s,kvm): "
+
+    def logged(machine="q35"):
+        """The end of the only line about the capabilities of a VM with ``machine``"""
+        lines = [record.getMessage() for record in caplog.records]
+        caplog.clear()
+        [line] = [line for line in lines if line.startswith(start % machine)]
+        return line.removeprefix(start % machine)
+
+    def checked(conn):
+        conn.invalidate_caps()
+        assert _run(conn)["kvm"].status == OK
+        return logged()
+
+    conn = _kvm_conn()
+    again = "the same XML as before"
+    assert checked(conn).startswith("<domainCapabilities>")
+    assert checked(conn) == again
+    # Another answer is there in full, for example after an update of QEMU
+    no_efi = _fixture_variant(
+        tmp_path, "kvm-x86_64-domcaps-latest.xml", [("<value>efi</value>", "")]
+    )
+    changed = _kvm_conn(domcaps=no_efi)
+    assert checked(changed).startswith("<domainCapabilities>")
+    assert checked(changed) == again
+    # So is the first one for another kind of VM
+    for wanted in (False, True):
+        DomainCapabilities.build_from_params(changed, None, "x86_64", "pc", "kvm")
+        assert (logged("pc") == again) is wanted
+    assert checked(changed) == again
 
 
 def test_tpm_versions(tmp_path):

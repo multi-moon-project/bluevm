@@ -243,6 +243,9 @@ class DomainCapabilities(XMLBuilder):
     machine = XMLProperty("./machine")
     path = XMLProperty("./path")
 
+    # blueVM: {(emulator, arch, machine, hvtype): the XML that was logged last}
+    _logged = {}
+
     ################
     # Init helpers #
     ################
@@ -253,13 +256,18 @@ class DomainCapabilities(XMLBuilder):
         if conn.support.conn_domain_capabilities():
             try:
                 xml = conn.getDomainCapabilities(emulator, arch, machine, hvtype)
+                # blueVM: every host check asks again, and the same 80 kB each
+                # time would push the older lines out of the log file
+                params = (emulator, arch, machine, hvtype)
+                known = DomainCapabilities._logged.get(params) == xml
+                DomainCapabilities._logged[params] = xml
                 log.debug(
                     "Fetched domain capabilities for (%s,%s,%s,%s): %s",
                     emulator,
                     arch,
                     machine,
                     hvtype,
-                    xml,
+                    "the same XML as before" if known else xml,
                 )
             except Exception:  # pragma: no cover
                 log.debug("Error fetching domcapabilities XML", exc_info=True)

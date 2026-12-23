@@ -62,9 +62,9 @@ _STALE_COMMAND = _FREE_COMMAND + " --stale"
 # Texts #
 #########
 
-# The text of each code in qemuhook.MESSAGES, with the same fields; functions,
-# because it is translated when it is shown. For _SHORTAGES the command does
-# not use it: _shortage_lines() says more.
+# The text of each code in qemuhook.MESSAGES, what is wrong and what to do in
+# one; functions, because it is translated when it is shown. For _SHORTAGES the
+# command does not use it: _shortage_lines() says more.
 HOOK_CODE_TEXT = {
     "bad-xml": lambda: _("The domain XML from libvirt cannot be checked: %(error)s"),
     "unsupported-memory": lambda: _(
@@ -72,7 +72,8 @@ HOOK_CODE_TEXT = {
         "memory size and one huge page size for all of it."
     ),
     "no-huge-pages": lambda: _(
-        "VM '%(name)s' needs huge pages, but the kernel that runs now does not support them."
+        "VM '%(name)s' needs huge pages, but the kernel that runs now does not support them. Start "
+        "a kernel with huge page support (CONFIG_HUGETLBFS), such as one of Fedora."
     ),
     "page-size-unsupported": lambda: _(
         "This host has no huge pages of %(size)s KiB; it has the sizes %(sizes)s (KiB)."
@@ -83,47 +84,42 @@ HOOK_CODE_TEXT = {
         "virtqemud or the computer."
     ),
     "host-too-small": lambda: _(
-        "VM '%(name)s' needs %(need)s of huge pages plus about %(overhead)s for QEMU; the host has "
-        "%(total)s of memory and must keep %(floor)s. Choose a profile with less memory."
+        "VM '%(name)s' is too big for this computer: it needs %(need)s of memory and about "
+        "%(overhead)s for QEMU, and the host must keep %(floor)s of its %(total)s. Lower the "
+        "memory of the VM in its details (both values)."
     ),
     "low-memory": lambda: _(
-        "Starting VM '%(name)s' needs %(need)s of free memory for %(pages)s huge pages plus about "
-        "%(overhead)s for QEMU; the host has %(available)s available and must keep %(floor)s. "
-        "Close applications, choose a profile with less memory, or reserve the pages right after "
-        "a restart with '%(command)s'."
+        "VM '%(name)s' needs %(need)s of free memory to start; %(available)s are free. Close "
+        "applications, or reserve the memory right after the computer started: run '%(command)s'."
     ),
     "lock-timeout": lambda: _(
-        "Another huge page operation of blueVM did not finish within %(seconds)s s; try again."
+        "Another huge page operation of blueVM did not finish within %(seconds)s s. Try again."
     ),
     "alloc-failed": lambda: _(
-        "Could not reserve %(wanted)s huge pages of %(size)s KiB for VM '%(name)s' (got %(got)s "
-        "after compaction and one retry); the VM was not started. The free memory is too "
-        "fragmented: close applications or restart the host, or reserve the pages right after a "
-        "restart with '%(command)s'."
+        "The free memory is too fragmented to start VM '%(name)s'. Close applications, or reserve "
+        "the memory right after the computer started: run '%(command)s'."
     ),
     "alloc-no-memory": lambda: _(
-        "Could not reserve %(wanted)s huge pages of %(size)s KiB for VM '%(name)s' (got %(got)s "
-        "after compaction and one retry); the VM was not started. The memory ran out: close "
-        "applications, choose a profile with less memory, or reserve the pages right after a "
-        "restart with '%(command)s'."
+        "The memory ran out while VM '%(name)s' was starting. Close applications, or reserve the "
+        "memory right after the computer started: run '%(command)s'."
     ),
     "manual-alloc-failed": lambda: _(
         "Could only reserve %(got)s of %(wanted)s huge pages of %(size)s KiB after compaction and "
-        "one retry; they were given back. The free memory is too fragmented: close applications, "
-        "or try again right after a restart."
+        "one retry; they were given back. The free memory is too fragmented. Close applications, "
+        "or try again right after the computer started."
     ),
     "manual-alloc-no-memory": lambda: _(
         "Could only reserve %(got)s of %(wanted)s huge pages of %(size)s KiB after compaction and "
-        "one retry; they were given back. The memory ran out: close applications, or reserve "
-        "fewer pages."
+        "one retry; they were given back. The memory ran out. Close applications, or reserve fewer "
+        "pages."
     ),
     "manual-exists": lambda: _(
-        "%(pages)s huge pages of %(size)s KiB are already reserved by 'bluevm-host hugepages "
-        "alloc'; give them back with 'sudo bluevm-host hugepages free' first."
+        "%(pages)s huge pages of %(size)s KiB are already reserved by 'sudo bluevm-host hugepages "
+        "alloc'. Give them back with 'sudo bluevm-host hugepages free' first."
     ),
     "vm-starting": lambda: _(
-        "A VM that uses huge pages of %(size)s KiB is starting and may need the reserved pages; "
-        "try again when it runs."
+        "A VM that uses huge pages of %(size)s KiB is starting and may need the reserved pages. "
+        "Try again when it runs."
     ),
     "pool-write-failed": lambda: _(
         "Cannot change the number of huge pages of %(size)s KiB: %(error)s. If SELinux denied it, "
@@ -131,29 +127,37 @@ HOOK_CODE_TEXT = {
     ),
     "restore-incomplete": lambda: _(
         "%(left)s huge pages of %(size)s KiB could not be given back after a failed reservation "
-        "(%(error)s); 'sudo bluevm-host hugepages status' shows them, and a restart of the host "
-        "frees them."
+        "(%(error)s). A restart of the computer frees them."
     ),
     "boot-vga": lambda: _(
-        "PCI device %(bdf)s is the boot display of the host and must stay with the host; give the "
+        "PCI device %(bdf)s is the boot display of the host and must stay with the host. Give the "
         "VM the other graphics card."
     ),
     "gpu-in-use-by-host": lambda: _(
-        "PCI device %(bdf)s is driven by the host driver %(driver)s (%(nodes)s); a blueVM VM gets "
-        "it only after it is bound to vfio-pci at boot. Run 'bluevm-host check' to see what this "
-        "boot needs, for example 'bluevm-host setup-vfio' and a restart, or a restart into the "
-        "default boot entry."
+        "The graphics card is in use by the host: PCI device %(bdf)s is driven by the host driver "
+        "%(driver)s (%(nodes)s). Run 'sudo bluevm-host check' to see what is missing, such as "
+        "'sudo bluevm-host setup-vfio' or a restart."
+    ),
+    "gpu-in-use-other-maker": lambda: _(
+        "The graphics card is in use by the host: PCI device %(bdf)s is driven by the host driver "
+        "%(driver)s (%(nodes)s). Take it out of the VM: blueVM can prepare only NVIDIA cards, and "
+        "the VM starts only with a card on vfio-pci."
     ),
     "host-storage": lambda: _(
-        "%(source)s holds host storage (%(what)s) and must stay with the host; use a disk image "
+        "%(source)s holds host storage (%(what)s) and must stay with the host. Use a disk image "
         "or a separate disk."
     ),
+    "host-boot-share": lambda: _(
+        "The writable share %(source)s lets the VM change what the host boots from. Share it "
+        "read-only, or share another directory."
+    ),
     "host-input": lambda: _(
-        "%(source)s carries a keyboard of the host (%(what)s) and must stay with the host; use a "
+        "%(source)s carries a keyboard of the host (%(what)s) and must stay with the host. Use a "
         "device or controller without a keyboard."
     ),
     "guard-unverified": lambda: _(
-        "Cannot rule out that %(source)s takes storage or input from the host: %(reason)s."
+        "Cannot rule out that %(source)s takes storage or input from the host: %(reason)s. Take it "
+        "out of the VM."
     ),
     "internal": lambda: _("Internal error: %(error)s"),
 }
@@ -1238,11 +1242,16 @@ class _CapacityReport:
         needed = qemuhook.pages_needed(memory_kib, page_kib)
         pending = ledger.pending_need(page_kib, exclude=uuid) if self.env.privileged else 0
         fit = _Fit(self.meminfo, pool, needed, page_kib, overhead_kib, pending)
-        less = _("Choose a profile with less memory.")
+        if profile is not None:
+            close = _("Close applications or other VMs, or choose a profile with less memory.")
+            less = _("Choose a profile with less memory.")
+        else:
+            # Nobody chooses a profile again for a VM that is there
+            close = _("Close applications or other VMs.")
+            less = _("Lower the memory of the VM in its details (both values).")
         if fit.refusal == "low-memory":
-            advice = _("Close applications or other VMs, or choose a profile with less memory.")
             reserve = self._reserve_advice(memory_kib, page_kib, profile)
-            self._warn_refused(what, fit.refusal, fit.refusal_text(), advice, reserve)
+            self._warn_refused(what, fit.refusal, fit.refusal_text(), close, reserve)
             if pool.nr > pool.free:
                 used = _pages_text(pool.nr - pool.free, page_kib)
                 self.lines.append(_("In use now, for example by a running VM: %s.") % used)

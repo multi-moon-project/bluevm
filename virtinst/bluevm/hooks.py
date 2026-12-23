@@ -76,6 +76,8 @@ _ACTION_INSTALL = "install-hooks"
 _VFIO_DRIVER = "vfio-pci"
 # The drivers of a PCI function that the host does not use
 _UNUSED = (None, "pci-stub")
+# The codes of guard_domain() for a graphics card that a host driver has
+_GPU_IN_USE = ("gpu-in-use-by-host", "gpu-in-use-other-maker")
 _PCI_DEVICES = "/sys/bus/pci/devices"
 # Two base classes of PCI functions, and a base class with its subclass
 _CLASS_DISPLAY = 0x03
@@ -1299,8 +1301,7 @@ class _DomainGuard:
     def _never_bound(self, domain, card):
         """The answer of _cards() for the display function ``card``"""
         slot = _slot(card)
-        vendor = self.env.hostfs.read_text("%s/%s/vendor" % (_PCI_DEVICES, card))
-        if vendor == "0x%04x" % VENDOR_NVIDIA:
+        if self.function(card)["vendor"] == VENDOR_NVIDIA:
             # Like setup-vfio, which refuses the card then: the whole slot
             # counts, also what the VM leaves out
             controllers = self._usb_controllers(slot)
@@ -1347,12 +1348,12 @@ class _DomainGuard:
         try:
             domain = qemuhook.parse_domain(xml)
         except qemuhook.HookError as e:
-            found.add(STATUS_ERROR, e.message())
+            found.add(STATUS_ERROR, e.reason())
         else:
             self._volumes(found, names, domain)
             self._root_only(found, domain)
-            refused = self._guard(found, names, domain)
             cards = self._cards(domain)
+            refused = self._guard(found, names, domain, cards)
             self._start(found, names, domain, refused, cards)
             self._split(found, names, domain, cards)
             self._managed(found, names, domain, cards)
@@ -1408,19 +1409,28 @@ class _DomainGuard:
                     # The guard knows what that means
                     pass
 
-    def _guard(self, found, names, domain):
-        """Add what the hook would refuse; the PCI functions among it"""
+    def _guard(self, found, names, domain, cards):
+        """
+        Add what the hook would refuse, with an advice for this place: that
+        of the hook can be to run this check. Returns the PCI functions
+        among it.
+        """
         functions = {bdf: self.function(bdf) for bdf, _origin, _managed in domain.pci_hostdevs}
         sources = qemuhook.classify_sources(domain, self.env.hostfs)
         refused = set()
         for error in qemuhook.guard_domain(domain, self.inventory, functions, sources):
-            advice = None
-            if error.code != "gpu-in-use-by-host":
-                advice = _take_out(names)
-            found.add(STATUS_ERROR, error.message(), advice)
             # A graphics card has "bdf", any other function "PCI device 0000:01:00.0"
             source = error.fields.get("source", "")
-            refused.add(error.fields.get("bdf") or source.removeprefix("PCI device "))
+            bdf = error.fields.get("bdf") or source.removeprefix("PCI device ")
+            if error.code in _GPU_IN_USE:
+                advice = self._bind_advice(names, bdf, cards)
+            elif error.code == "host-boot-share":
+                advice = _("Share it read-only, or take the share out of the VM: '%(edit)s'")
+                advice %= names
+            else:
+                advice = _take_out(names)
+            found.add(STATUS_ERROR, error.reason(), advice)
+            refused.add(bdf)
         return refused
 
     def _start(self, found, names, domain, refused, cards):

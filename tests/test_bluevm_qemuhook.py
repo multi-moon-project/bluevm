@@ -39,7 +39,7 @@ from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import SimulatedCrash
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostfs, hostrun, plan, profile, qemuhook
+from virtinst.bluevm import detect, hostfs, hostrun, plan, profile, qemuhook
 from virtinst.bluevm.qemuhook import HookError, HookTripwire, Pool
 
 HOOK_FILE = os.path.join(utils.TOPDIR, "virtinst", "bluevm", "qemuhook.py")
@@ -320,6 +320,7 @@ def test_bluevm_qemuhook_constants():
     assert qemuhook.BLUEVM_XMLNS == profile.BLUEVM_XMLNS
     assert qemuhook.HOST_MIN_KIB == plan.HOST_MIN_GIB * GIB
     assert qemuhook.HOST_RECOMMENDED_KIB == plan.HOST_RECOMMENDED_GIB * GIB
+    assert qemuhook.VENDOR_NVIDIA == detect.VENDOR_NVIDIA
     # The limits of section 7.1
     assert (qemuhook.HOOK_FORMAT, qemuhook.LEDGER_FORMAT) == (1, 1)
     assert qemuhook.MIN_AVAILABLE_AFTER_KIB == 2 * GIB
@@ -407,7 +408,9 @@ def test_bluevm_qemuhook_messages():
         "restore-incomplete",
         "boot-vga",
         "gpu-in-use-by-host",
+        "gpu-in-use-other-maker",
         "host-storage",
+        "host-boot-share",
         "host-input",
         "guard-unverified",
         "internal",
@@ -422,22 +425,119 @@ def test_bluevm_qemuhook_messages():
     with open(HOOK_FILE, encoding="utf-8") as f:
         tree = ast.parse(f.read())
     strings = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)]
-    for code, template in qemuhook.MESSAGES.items():
+    for code, (reason, advice) in qemuhook.MESSAGES.items():
         # The table is one place, the code that raises it another
         assert strings.count(code) >= 2, code
-        assert "\n" not in template
-        assert template == template.strip()
         fields = []
-        for _text, field, spec, conversion in string.Formatter().parse(template):
-            if field is not None:
-                assert re.match(r"^[a-z]+$", field), (code, field)
-                assert (spec, conversion) == ("", None)
-                fields.append(field)
+        for template in (reason, advice):
+            assert "\n" not in template
+            assert template == template.strip()
+            # A dialog of the Setup tab shows them without "blueVM hook: "
+            assert not template[:1].islower(), code
+            for _text, field, spec, conversion in string.Formatter().parse(template):
+                if field is not None:
+                    assert re.match(r"^[a-z]+$", field), (code, field)
+                    assert (spec, conversion) == ("", None)
+                    fields.append(field)
+            for word in ("setsebool", "permissive", "amd_iommu", "nodedev-detach"):
+                assert word not in template
+            # A VM that exists got its profile long ago (gui-15)
+            assert "profile" not in template
+            # Each command needs root (gui-3)
+            for program in ("bluevm-host", "ausearch"):
+                assert template.count(program) == template.count("'sudo %s " % program), code
         values = {field: "<%s>" % field for field in fields}
-        message = HookError(code, **values).message()
-        assert all(value in message for value in values.values())
-        for word in ("setsebool", "permissive", "amd_iommu", "nodedev-detach"):
-            assert word not in template
+        error = HookError(code, **values)
+        assert all(value in error.message() for value in values.values())
+        # What is wrong comes first, and "check" shows only that (gui-16)
+        assert error.reason() == reason.format(**values)
+        rest = error.message().removeprefix(error.reason())
+        assert rest == (" " + advice.format(**values) if advice else "")
+        assert reason.endswith(".") or not advice, code
+
+
+# Long values that a real computer can have, for each text: a VM with a name
+# of 40 characters, and "hugepages alloc" with all its options
+LONG_NAME = "windows-11-workstation-nvidia-rtx-3070ti"
+LONG_COMMAND = "sudo bluevm-host hugepages alloc --gib 24 --page-size 1G"
+LONG_DISK = "/dev/disk/by-id/nvme-VENDOR_MODEL_NUMBER_1TB_S0123456789ABCDE-part4"
+LONG_UUID = "ledger /run/bluevm/hugepages/%s.json" % UUID
+DENIED = "[Errno 13] Permission denied: '/sys/kernel/mm/hugepages/hugepages-%dkB/nr_hugepages'"
+LOST_DISK = "cannot find the disk of /home (btrfs /dev/mapper/luks-%s 0:45)" % UUID
+LONG_VALUES = {
+    "bad-xml": {"error": "mismatched tag: line 1234, column 56"},
+    "unsupported-memory": {
+        "name": LONG_NAME,
+        "feature": "different huge pages for parts of its memory",
+    },
+    "no-huge-pages": {"name": LONG_NAME},
+    "page-size-unsupported": {"size": GIB_PAGE, "sizes": "64, 2048, 32768"},
+    "no-hugetlbfs-mount": {"size": GIB_PAGE},
+    "host-too-small": {
+        "name": LONG_NAME,
+        "need": "24.0 GiB",
+        "overhead": "544 MiB",
+        "floor": "4.0 GiB",
+        "total": "27.3 GiB",
+    },
+    "low-memory": {
+        "name": LONG_NAME,
+        "need": "26.6 GiB",
+        "available": "21.3 GiB",
+        "command": LONG_COMMAND,
+    },
+    "lock-timeout": {"seconds": 20},
+    "alloc-failed": {"name": LONG_NAME, "command": LONG_COMMAND},
+    "alloc-no-memory": {"name": LONG_NAME, "command": LONG_COMMAND},
+    "manual-alloc-failed": {"got": 11000, "wanted": DEFAULT_PAGES, "size": SIZE},
+    "manual-alloc-no-memory": {"got": 11000, "wanted": DEFAULT_PAGES, "size": SIZE},
+    "manual-exists": {"pages": DEFAULT_PAGES, "size": SIZE},
+    "vm-starting": {"size": GIB_PAGE},
+    "pool-write-failed": {"size": GIB_PAGE, "error": DENIED % GIB_PAGE},
+    "restore-incomplete": {"left": 11000, "size": SIZE, "error": DENIED % SIZE},
+    "boot-vga": {"bdf": IGPU},
+    "gpu-in-use-by-host": {
+        "bdf": RTX,
+        "driver": "nova_core",
+        "nodes": "card1, controlD65, renderD128",
+    },
+    "gpu-in-use-other-maker": {
+        "bdf": RTX,
+        "driver": "amdgpu",
+        "nodes": "card1, controlD65, renderD128",
+    },
+    "host-storage": {
+        "source": LONG_DISK,
+        "what": "a partition of nvme0n1, which holds /, /home, /boot, /boot/efi, btrfs",
+    },
+    "host-boot-share": {"source": "/boot/loader/entries"},
+    "host-input": {
+        "source": "PCI device " + USB,
+        "what": "keyboard on USB device fffe:1001, Bluetooth keyboard on USB device fffe:3001",
+    },
+    "guard-unverified": {
+        "source": "PCI device " + NVME,
+        "reason": "the disks of the host are not all known (%s)" % LOST_DISK,
+    },
+    "internal": {
+        "error": "the %s is corrupt (bad value of persistent_before) and is not replaced; remove "
+        "it by hand" % LONG_UUID
+    },
+}
+
+
+@pytest.mark.parametrize("code", sorted(qemuhook.MESSAGES))
+def test_bluevm_qemuhook_message_length(code):
+    # gui-3: the Run button of virt-manager shows 512 characters, and the
+    # advice comes last. Before the message are its own words and libvirt's.
+    before = (
+        "Error starting domain: Hook script execution failed: internal error: Child process "
+        "(LC_ALL=C PATH=/usr/local/bin:/usr/bin USER=root /etc/libvirt/hooks/qemu.d/bluevm %s "
+        "prepare begin -) unexpected exit status 1: blueVM hook: "
+    )
+    assert len(LONG_NAME) == 40
+    assert 512 - len(before % LONG_NAME) == 250
+    assert len(HookError(code, **LONG_VALUES[code]).message()) < 250
 
 
 def test_bluevm_qemuhook_message_fields():
@@ -453,7 +553,8 @@ def test_bluevm_qemuhook_message_fields():
             code = node.args[0].value
             raised.add(code)
             given = {word.arg for word in node.keywords}
-            named = {item[1] for item in string.Formatter().parse(qemuhook.MESSAGES[code])}
+            both = "".join(qemuhook.MESSAGES[code])
+            named = {item[1] for item in string.Formatter().parse(both)}
             assert named - {None} <= given, (code, node.lineno)
     # Between these two capacity() chooses
     assert set(qemuhook.MESSAGES) - raised == {"host-too-small", "low-memory"}
@@ -966,7 +1067,7 @@ def test_bluevm_qemuhook_bad_xml(host, capsys, name):
     # A blueVM VM that cannot be checked does not start
     assert host.run("prepare", xml) == 1
     err = capsys.readouterr().err
-    assert err.startswith("blueVM hook: the domain XML from libvirt cannot be checked: ")
+    assert err.startswith("blueVM hook: The domain XML from libvirt cannot be checked: ")
     assert err.count("\n") == 1
     assert not host.writes()
 
@@ -1118,7 +1219,7 @@ def test_bluevm_qemuhook_marker_stops_early():
 def test_bluevm_qemuhook_error_after_marker(host, capsys, name):
     xml = MARKERS[name][0]
     assert host.run("prepare", xml) == 1
-    assert capsys.readouterr().err.startswith("blueVM hook: the domain XML from libvirt cannot")
+    assert capsys.readouterr().err.startswith("blueVM hook: The domain XML from libvirt cannot")
     assert host.errors()[-1].endswith("(bad-xml)")
     # libvirt goes on whatever these say, and a failed one would only log
     for operation in ("started", "release"):
@@ -1322,7 +1423,7 @@ def test_bluevm_qemuhook_logs_refusal(host, capsys):
     assert levels == ["info", "error", "error"]
     texts = [text for _level, text in host.log.lines]
     assert texts[0] == "prepare a\\x1bb: not checked: volume v\\u202e of pool p (disk volume)"
-    assert texts[1].endswith("give the VM the other graphics card. (boot-vga)")
+    assert texts[1].endswith("Give the VM the other graphics card. (boot-vga)")
     assert texts[2].endswith("(host-storage)")
     # The client gets the first reason, in one line
     err = capsys.readouterr().err
@@ -1354,7 +1455,7 @@ def test_bluevm_qemuhook_internal_error(host, capsys, monkeypatch):
     monkeypatch.setattr(qemuhook, "guard_domain", broken)
     monkeypatch.setattr(host.ledger, "read", broken)
     assert host.run("prepare") == 1
-    assert capsys.readouterr().err == "blueVM hook: internal error: KeyError: 'some\\nbug'\n"
+    assert capsys.readouterr().err == "blueVM hook: Internal error: KeyError: 'some\\nbug'\n"
     # A VM that already runs, or that is gone, is not hurt
     assert host.run("started") == 0
     assert host.run("release") == 0
@@ -1380,7 +1481,7 @@ def test_bluevm_qemuhook_tripwire_recorded(host, capsys, operation):
             assert qemuhook.run_hook(argv, stdin, **seams) == status
         assert not host.writes()
     err = capsys.readouterr().err
-    assert err.count("blueVM hook: internal error: HookTripwire: ") == 3 * status
+    assert err.count("blueVM hook: Internal error: HookTripwire: ") == 3 * status
 
 
 def test_bluevm_qemuhook_main(monkeypatch, capsys):
@@ -1713,7 +1814,8 @@ def test_bluevm_qemuhook_compaction(host):
 
 @pytest.mark.parametrize("foreign", [0, 1000])
 def test_bluevm_qemuhook_fragmented(host, capsys, foreign):
-    # Still too few after the retry: everything is as before, with numbers
+    # Still too few after the retry: everything is as before. The log has the
+    # numbers, which would make the message too long.
     host.set_pool(foreign)
     before = host.available()
     host.io.contiguous_pages = 10000
@@ -1730,9 +1832,12 @@ def test_bluevm_qemuhook_fragmented(host, capsys, foreign):
     assert host.available() == before
     assert not host.ledgers()
     err = capsys.readouterr().err
-    assert "could not reserve %d huge pages of 2048 KiB for VM 'win11-nvidia'" % wanted in err
-    assert "(got 11000 after compaction and one retry)" in err
-    assert "The free memory is too fragmented" in err
+    assert err.startswith(
+        "blueVM hook: The free memory is too fragmented to start VM 'win11-nvidia'. Close "
+        "applications, or "
+    )
+    text = "prepare win11: got only 11000 of %d huge pages of 2048 KiB"
+    assert host.log.lines[-2] == ("info", text % wanted)
     # libvirt runs "release" after a failed "prepare": it frees nothing
     assert host.run("release") == 0
     assert len(host.io.writes) == 4
@@ -1748,12 +1853,12 @@ def test_bluevm_qemuhook_memory_runs_out(host, monkeypatch, capsys, less, ran_ou
     host.io.after_compact_pages = 1000
     assert host.run("prepare") == 1
     got = min(11000, (DEFAULT_PAGES * SIZE - less) // SIZE)
-    err = capsys.readouterr().err
-    assert "could not reserve 12288 huge pages of 2048 KiB" in err
-    assert "for VM 'win11-nvidia' (got %d after" % got in err
-    advice = "The memory ran out: close applications, choose a profile with less memory, or"
-    assert (advice in err) is ran_out
-    assert ("The free memory is too fragmented" in err) is not ran_out
+    text = "The free memory is too fragmented to start VM 'win11-nvidia'. "
+    if ran_out:
+        text = "The memory ran out while VM 'win11-nvidia' was starting. "
+    assert capsys.readouterr().err.startswith("blueVM hook: " + text)
+    text = "prepare win11: got only %d of 12288 huge pages of 2048 KiB" % got
+    assert host.log.lines[-2] == ("info", text)
     assert host.errors()[-1].endswith("(alloc-no-memory)" if ran_out else "(alloc-failed)")
     assert host.pool() == (0, 0, 0)
     assert not host.ledgers()
@@ -1848,7 +1953,7 @@ def test_bluevm_qemuhook_pool_write_refused(host, capsys, number):
     assert host.pool() == (7, 7, 0)
     assert not host.ledgers()
     err = capsys.readouterr().err
-    assert "cannot change the number of huge pages of 2048 KiB: [Errno %d]" % number in err
+    assert "Cannot change the number of huge pages of 2048 KiB: [Errno %d]" % number in err
     assert "ausearch -m avc -ts recent" in err
     assert host.errors()[-1].endswith("(pool-write-failed)")
     assert host.run("release") == 0
@@ -1944,14 +2049,35 @@ def test_bluevm_qemuhook_low_memory(host, capsys):
     host.builder.meminfo(32 * GIB, floor - 1)
     assert host.run("prepare") == 1
     err = capsys.readouterr().err
-    assert "starting VM 'win11-nvidia' needs 24.0 GiB of free memory for 12288 huge pages" in err
-    assert "about 544 MiB for QEMU; the host has 26.5 GiB available and must keep 2.0 GiB" in err
-    assert "must keep 2.0 GiB. Close applications, choose a profile with less memory, or" in err
+    # The sum, so nobody has to add: what is missing is the difference
+    assert err.startswith(
+        "blueVM hook: VM 'win11-nvidia' needs 26.6 GiB of free memory to start; 26.5 GiB are free. "
+        "Close applications, or "
+    )
+    assert host.log.lines[-2] == (
+        "info",
+        "prepare win11: needs 12288 more huge pages of 2048 KiB, 544 MiB for QEMU and 2.0 GiB for "
+        "the host",
+    )
     assert host.errors()[-1].endswith("(low-memory)")
     assert not host.io.writes
     assert not host.ledgers()
     host.builder.meminfo(32 * GIB, floor)
     assert host.run("prepare") == 0
+
+
+@pytest.mark.parametrize("mib", [24576, 24578, 25036, 25088])
+def test_bluevm_qemuhook_low_memory_sizes(host, mib):
+    # One KiB too little: the text never says that what is there is enough
+    need = (mib + 2560) * 1024
+    host.builder.meminfo(64 * GIB, need - 1)
+    with pytest.raises(HookError) as excinfo:
+        host.prepare(mib / 1024)
+    match = re.search("needs ([0-9.]+) GiB .*; ([0-9.]+) GiB are free", str(excinfo.value))
+    needed, available = (float(size) * GIB for size in match.groups())
+    assert need - 1 - GIB / 10 < available < need <= needed < need + GIB / 10
+    host.builder.meminfo(64 * GIB, need)
+    assert host.prepare(mib / 1024)
 
 
 @pytest.mark.parametrize("code", ["low-memory", "alloc-failed", "alloc-no-memory"])
@@ -1984,7 +2110,11 @@ def test_bluevm_qemuhook_reserve(host, monkeypatch, capsys, code, gib, page_kib,
         backing = "<hugepages><page size='%d' unit='KiB'/></hugepages>" % page_kib
     assert host.run("prepare", _domain(memory_gib=gib, backing=backing)) == 1
     assert host.errors()[-1].endswith("(%s)" % code)
-    advice = "or reserve the pages right after boot with 'sudo bluevm-host hugepages alloc %s'.\n"
+    # First what helps at once (gui-15)
+    advice = (
+        " Close applications, or reserve the memory right after the computer started: run 'sudo "
+        "bluevm-host hugepages alloc %s'.\n"
+    )
     assert capsys.readouterr().err.endswith(advice % options)
 
 
@@ -1992,9 +2122,11 @@ def test_bluevm_qemuhook_host_too_small(host, capsys):
     floor = 28 * GIB + 544 * 1024
     host.builder.meminfo(floor - 1, 28 * GIB)
     assert host.run("prepare") == 1
-    err = capsys.readouterr().err
-    assert "VM 'win11-nvidia' needs 24.0 GiB of huge pages plus about 544 MiB for QEMU" in err
-    assert "the host has 28.5 GiB of memory and must keep 4.0 GiB" in err
+    assert capsys.readouterr().err == (
+        "blueVM hook: VM 'win11-nvidia' is too big for this computer: it needs 24.0 GiB of memory "
+        "and about 544 MiB for QEMU, and the host must keep 4.0 GiB of its 28.5 GiB. Lower the "
+        "memory of the VM in its details (both values).\n"
+    )
     assert host.errors()[-1].endswith("(host-too-small)")
     # Not even the lock was needed for that
     assert not host.writes()
@@ -2003,7 +2135,7 @@ def test_bluevm_qemuhook_host_too_small(host, capsys):
 
 
 def test_bluevm_qemuhook_error_numbers(host):
-    # The callers in bluevm-host show the same numbers in the user's language
+    # The fields have more than the message
     host.builder.meminfo(32 * GIB, 20 * GIB)
     host.set_pool(288)
     with pytest.raises(HookError) as excinfo:
@@ -2011,8 +2143,9 @@ def test_bluevm_qemuhook_error_numbers(host):
     fields = excinfo.value.fields
     assert (fields["pages"], fields["shortfall"]) == (12000, 12000)
     assert fields["available_after_kib"] == 20 * GIB - 12000 * SIZE - 512 * 1024
+    # 23.4 GiB of pages, 512 MiB for QEMU and the floor
     assert (fields["need"], fields["available"], fields["floor"]) == (
-        "23.4 GiB",
+        "26.0 GiB",
         "20.0 GiB",
         "2.0 GiB",
     )
@@ -2022,11 +2155,11 @@ def test_bluevm_qemuhook_page_sizes(host, capsys):
     one_gib = "<hugepages><page size='1' unit='GiB'/></hugepages>"
     assert host.run("prepare", _domain(backing=one_gib)) == 1
     err = capsys.readouterr().err
-    assert "this host has no huge pages of 1048576 KiB; it has the sizes 2048 (KiB)" in err
+    assert "This host has no huge pages of 1048576 KiB; it has the sizes 2048 (KiB)" in err
     host.builder.hugepage_pool(GIB_PAGE)
     assert host.run("prepare", _domain(backing=one_gib)) == 1
     err = capsys.readouterr().err
-    assert "no hugetlbfs file system for huge pages of 1048576 KiB is mounted" in err
+    assert "No hugetlbfs for huge pages of 1048576 KiB is mounted." in err
     assert "pagesize=1048576K" in err
     assert not host.writes()
     host.builder.mounts([("none", "/dev/hugepages1G", "hugetlbfs", "rw,pagesize=1024M")])
@@ -2701,7 +2834,7 @@ def test_bluevm_qemuhook_finish_refused(big, name):
     big.io.raise_on_set = lambda _page_kib, _count: next(answers, None)
     assert call(big) == result
     assert len(big.errors()) == 1
-    text = "cannot finish an interrupted operation of %s: cannot change the number of huge pages"
+    text = "cannot finish an interrupted operation of %s: Cannot change the number of huge pages"
     assert big.errors()[0].startswith(text % UUID)
     entry = big.ledger.load(UUID)
     assert (entry["state"], entry["added"]) == ("running", pages)
@@ -3205,7 +3338,7 @@ class _Lives:
         number. ``before`` it, the pool had so many pages.
         """
         lines, self.host.log.lines = self.host.log.lines, []
-        assert all(level == "info" or "cannot change the number" in text for level, text in lines)
+        assert all(level == "info" or "Cannot change the number" in text for level, text in lines)
         self.left += any(text.startswith("left ") for _level, text in lines)
         entries = {item.key: item.entry for item in self.host.ledger.files()}
         states = {key: entry["state"] for key, entry in entries.items()}
@@ -3516,7 +3649,7 @@ def test_bluevm_qemuhook_alloc_fails(big):
     with pytest.raises(HookError) as excinfo:
         big.alloc(1000)
     assert excinfo.value.code == "manual-alloc-failed"
-    assert excinfo.value.message().startswith("could only reserve 600 of 1000 huge pages")
+    assert excinfo.value.message().startswith("Could only reserve 600 of 1000 huge pages")
     assert "The free memory is too fragmented" in excinfo.value.message()
     assert big.pool() == (100, 100, 0)
     assert not big.ledgers()
@@ -3526,7 +3659,7 @@ def test_bluevm_qemuhook_alloc_fails(big):
     with pytest.raises(HookError) as excinfo:
         big.alloc(1000)
     assert excinfo.value.code == "manual-alloc-no-memory"
-    assert excinfo.value.message().startswith("could only reserve 999 of 1000 huge pages")
+    assert excinfo.value.message().startswith("Could only reserve 999 of 1000 huge pages")
     assert "The memory ran out" in excinfo.value.message()
     assert big.pool() == (100, 100, 0)
     assert big.available() == 1000 * SIZE - 1
@@ -3725,15 +3858,15 @@ def test_bluevm_qemuhook_lock_timeout(host, capsys):
     # on the hook (30 s)
     assert host.run("prepare") == 1
     err = capsys.readouterr().err
-    assert "another huge page operation of blueVM did not finish within 20 s" in err
+    assert "Another huge page operation of blueVM did not finish within 20 s" in err
     assert set(slept) == {0.1}
     assert 20 <= sum(slept) < 20.2
     # libvirt holds the lock of the VM during "started": only a little then
     slept.clear()
     assert host.run("started") == 0
     assert 5 <= sum(slept) < 5.2
-    assert host.errors()[-1].startswith("started win11: another huge page operation of blueVM did")
-    assert host.errors()[-1].endswith("within 5 s; try again. (lock-timeout)")
+    assert host.errors()[-1].startswith("started win11: Another huge page operation of blueVM did")
+    assert host.errors()[-1].endswith("within 5 s. Try again. (lock-timeout)")
     # "release" keeps the ledger for "hugepages free --stale"
     slept.clear()
     assert host.run("release") == 0
@@ -4261,7 +4394,7 @@ def test_bluevm_qemuhook_save_fails_before_pool(host, monkeypatch, capsys):
 
     monkeypatch.setattr(host.ledger, "save", save)
     assert host.run("prepare") == 1
-    assert "internal error: OSError: [Errno 28]" in capsys.readouterr().err
+    assert "Internal error: OSError: [Errno 28]" in capsys.readouterr().err
     assert not host.io.writes
 
 
@@ -4712,8 +4845,8 @@ def test_bluevm_qemuhook_guard_gpu_nodes(host, capsys):
     capsys.readouterr()
     assert host.run("prepare", _domain(_pci(RTX))) == 1
     err = capsys.readouterr().err
-    assert "%s is driven by the host driver nouveau (card1, renderD129);" % RTX in err
-    assert "bluevm-host setup-vfio" in err
+    assert "%s is driven by the host driver nouveau (card1, renderD129)." % RTX in err
+    assert "such as 'sudo bluevm-host setup-vfio' or a restart" in err
     for driver in ("other", None):
         if driver:
             host.builder.bind(RTX, driver)
@@ -4722,6 +4855,28 @@ def test_bluevm_qemuhook_guard_gpu_nodes(host, capsys):
         assert host.guard(_pci(RTX)) == [("gpu-in-use-by-host", RTX, driver or "unknown")]
     host.builder.remove(path + "/drm")
     assert host.guard(_pci(RTX)) == []
+
+
+@pytest.mark.parametrize(
+    ("vendor", "driver"), [(0x1002, "amdgpu"), (0x8086, "xe"), (None, "nouveau")]
+)
+def test_bluevm_qemuhook_guard_gpu_other_maker(host, capsys, vendor, driver):
+    # setup-vfio binds only cards of NVIDIA, so nobody is sent there with
+    # another one, nor with a card of an unknown maker
+    bdf = "0000:0c:00.0"
+    path = host.builder.pci(bdf, vendor or 0, 0x0010, 0x030000, driver=driver, drm=("card2",))
+    if vendor is None:
+        host.builder.remove(path + "/vendor")
+    assert host.guard(_pci(bdf)) == [("gpu-in-use-other-maker", bdf, driver)]
+    assert capsys.readouterr().err == (
+        "blueVM hook: The graphics card is in use by the host: PCI device %s is driven by the host "
+        "driver %s (card2). Take it out of the VM: blueVM can prepare only NVIDIA cards, and the "
+        "VM starts only with a card on vfio-pci.\n" % (bdf, driver)
+    )
+    # Somebody else can bind it
+    host.builder.remove(path + "/drm")
+    host.builder.bind(bdf, "vfio-pci")
+    assert host.guard(_pci(bdf)) == []
 
 
 def test_bluevm_qemuhook_guard_nvme(host):
@@ -4900,11 +5055,8 @@ def test_bluevm_qemuhook_guard_scsi(host):
     ],
 )
 def test_bluevm_qemuhook_guard_share(host, path, refused):
-    what = (
-        "a writable share lets the VM change what the host boots from; share it read-only, or "
-        "share another directory"
-    )
-    assert host.guard(_share(path)) == ([("host-storage", path, what)] if refused else [])
+    # With an advice of its own: a disk image is no way out for a share
+    assert host.guard(_share(path)) == ([("host-boot-share", path, None)] if refused else [])
     # Reading it does no harm to the boot
     assert host.guard(_share(path, readonly=True)) == []
 
@@ -5259,6 +5411,7 @@ def test_bluevm_qemuhook_poolio_pci(host):
         "has_drm": False,
         "drm_nodes": [],
         "pci_class": None,
+        "vendor": None,
     }
     assert pool_io.pci_function("0000:77:00.0") == empty
     assert pool_io.pci_function(IGPU) == {
@@ -5268,14 +5421,18 @@ def test_bluevm_qemuhook_poolio_pci(host):
         "has_drm": True,
         "drm_nodes": ["card0", "renderD128"],
         "pci_class": 0x030000,
+        "vendor": 0x1002,
     }
     assert pool_io.pci_function(RTX) == dict(
-        empty, exists=True, driver="vfio-pci", boot_vga=0, pci_class=0x030000
+        empty, exists=True, driver="vfio-pci", boot_vga=0, pci_class=0x030000, vendor=0x10DE
     )
-    assert pool_io.pci_function(NVME) == dict(empty, exists=True, driver="nvme", pci_class=0x010802)
+    assert pool_io.pci_function(NVME) == dict(
+        empty, exists=True, driver="nvme", pci_class=0x010802, vendor=0xFFFE
+    )
     # Only the name of the driver counts, also where the link leads nowhere
     host.builder.symlink(host.builder.devpaths[NIC] + "/driver", "/sys/gone/r8169")
-    host.builder.write(host.builder.devpaths[NIC] + "/class", "?")
+    for name in ("class", "vendor"):
+        host.builder.write("%s/%s" % (host.builder.devpaths[NIC], name), "?")
     assert pool_io.pci_function(NIC) == dict(empty, exists=True, driver="r8169")
 
 
@@ -6034,7 +6191,7 @@ def test_bluevm_qemuhook_proof_main(tmp_path):
     # the tripwire of the log, which only stops a "prepare".
     hook = ["-IB", _hook_copy(tmp_path)]
     marked, unmarked = _domain(), _domain(marker="")
-    error = "blueVM hook: internal error: HookTripwire: the hook must not log to the real syslog "
+    error = "blueVM hook: Internal error: HookTripwire: the hook must not log to the real syslog "
     for operation, sub in OPERATIONS:
         status, stdout, err = _child([*hook, "vm", operation, sub, "-"], marked)
         assert stdout == ""

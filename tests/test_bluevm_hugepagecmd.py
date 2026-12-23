@@ -390,27 +390,24 @@ def _fields(text):
 
 
 def test_bluevm_hugepagecmd_hook_texts(monkeypatch):
-    wanted = {}
-    for code, template in qemuhook.MESSAGES.items():
-        names = {field for _text, field, _spec, _conv in string.Formatter().parse(template)}
-        wanted[code] = names - {None}
     texts = {code: text() for code, text in hugepagecmd.HOOK_CODE_TEXT.items()}
-    assert {code: _fields(text) for code, text in texts.items()} == wanted
-    # A sentence of its own here, and a line after "blueVM hook: " there
-    assert all(text[0].isupper() or text.startswith("%(") for text in texts.values())
-    # Memory that ran out and memory in small pieces need another advice
+    # Both say the same, here what is wrong and what to do are one text
+    wanted = {}
+    for code, parts in qemuhook.MESSAGES.items():
+        template = " ".join(part for part in parts if part)
+        names = {field for _text, field, _spec, _conv in string.Formatter().parse(template)}
+        names -= {None}
+        assert _fields(texts[code]) == names
+        wanted[code] = template.format(**{name: "%%(%s)s" % name for name in names})
+    assert texts == wanted
+    # Memory that ran out is not memory in small pieces
     for code in ("alloc-failed", "manual-alloc-failed"):
-        assert "The free memory is too fragmented: close applications" in texts[code]
+        assert "The free memory is too fragmented" in texts[code]
     for code in ("alloc-no-memory", "manual-alloc-no-memory"):
-        assert "The memory ran out: close applications" in texts[code]
-    # For a VM that lacks memory both say the same, but for the word "boot"
-    for code in ("low-memory", "alloc-failed", "alloc-no-memory"):
-        text = qemuhook.MESSAGES[code].format(**{name: "%%(%s)s" % name for name in wanted[code]})
-        text = text.replace("right after boot", "right after a restart")
-        assert texts[code] == text[0].upper() + text[1:]
+        assert "The memory ran out" in texts[code]
     error = HookError("vm-starting", size=2048)
     assert hugepagecmd.hook_error_text(error) == (
-        "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages; try "
+        "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages. Try "
         "again when it runs."
     )
     # Translated when it is shown, not when the module was imported
@@ -1166,8 +1163,8 @@ def test_bluevm_hugepagecmd_alloc_again(host, state):
     code, out, _err = host.run(*DEFAULT, "-y")
     assert code == hostcli.EXIT_REFUSED
     assert (
-        "  Refused (manual-exists): 100 huge pages of 2048 KiB are already reserved by "
-        "'bluevm-host hugepages alloc'; give them back with 'sudo bluevm-host hugepages free' "
+        "  Refused (manual-exists): 100 huge pages of 2048 KiB are already reserved by 'sudo "
+        "bluevm-host hugepages alloc'. Give them back with 'sudo bluevm-host hugepages free' "
         "first.\n"
     ) in out
     assert host.states() == {MANUAL: state}
@@ -1378,7 +1375,7 @@ def test_bluevm_hugepagecmd_lock_timeout(host, action):
         "state": None,
         "txid": None,
         "messages": [
-            "Another huge page operation of blueVM did not finish within %d s; try again."
+            "Another huge page operation of blueVM did not finish within %d s. Try again."
             % qemuhook.LOCK_TIMEOUT_SECONDS
         ],
         "manual_steps": [],
@@ -1825,7 +1822,7 @@ def test_bluevm_hugepagecmd_free_while_starting(host):
         {
             "code": "vm-starting",
             "message": "A VM that uses huge pages of 2048 KiB is starting and may need the "
-            "reserved pages; try again when it runs.",
+            "reserved pages. Try again when it runs.",
             "advice": None,
         }
     ]
@@ -1875,7 +1872,7 @@ def test_bluevm_hugepagecmd_free_start_after_the_first_size(host):
     assert code == hostcli.EXIT_RESTORE_INCOMPLETE
     assert out.endswith(
         "\nReturned 3 pages of 1 GiB.\n"
-        "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages; try "
+        "A VM that uses huge pages of 2048 KiB is starting and may need the reserved pages. Try "
         "again when it runs.\n"
         "Finish with these commands:\n"
         "  sudo bluevm-host hugepages free\n"
@@ -2793,20 +2790,24 @@ def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, comm
     host.libvirt.domains = [FakeDomain(UUID, "win11", xml=xml)]
     (result,) = _capacity(host, host.libvirt)
     assert result.detail.startswith("VM 'win11': a start would be refused now (low-memory). ")
+    # Nobody chooses a profile for a VM that is there (gui-15)
     assert result.advice == (
-        "Close applications or other VMs, or choose a profile with less memory. Or reserve the "
-        "pages right after a restart with 'sudo bluevm-host hugepages %s'." % command
+        "Close applications or other VMs. Or reserve the pages right after a restart with 'sudo "
+        "bluevm-host hugepages %s'." % command
     )
-    # So does the hook when it refuses that start
+    # The hook says the same when it refuses that start
     prepare = functools.partial(
         qemuhook.prepare_pages, qemuhook.parse_domain(xml), host.io, host.ledger, host.log
     )
     with pytest.raises(HookError) as excinfo:
         prepare()
     assert excinfo.value.code == "low-memory"
-    text = "or reserve the pages right after %s with 'sudo bluevm-host hugepages %s'."
-    assert excinfo.value.message().endswith(text % ("boot", command))
-    assert hugepagecmd.hook_error_text(excinfo.value).endswith(text % ("a restart", command))
+    text = (
+        "Close applications, or reserve the memory right after the computer started: run 'sudo "
+        "bluevm-host hugepages %s'." % command
+    )
+    assert excinfo.value.message().endswith(text)
+    assert hugepagecmd.hook_error_text(excinfo.value).endswith(text)
     # It works
     host.builder.meminfo(32201008, 28 * GIB)
     assert host.run(*command.split(), "-y")[0] == 0
@@ -2820,9 +2821,24 @@ def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, comm
     host.libvirt.domains = [FakeDomain(UUID, "win11", xml=xml)]
     (result,) = _capacity(host, host.libvirt)
     assert "(low-memory)" in result.detail
-    assert result.advice == (
-        "Close applications or other VMs, or choose a profile with less memory."
-    )
+    assert result.advice == "Close applications or other VMs."
+
+
+@pytest.mark.parametrize(
+    ("total", "text"),
+    [
+        (28 * GIB, "a start would be refused now (host-too-small). 24 GiB of huge pages plus "),
+        # It starts, and leaves the desktop little
+        (30 * GIB, "the host would keep only 5.5 GiB of its 30 GiB of memory; at least 6 GiB "),
+    ],
+)
+def test_bluevm_hugepagecmd_check_capacity_too_big(tmp_path, total, text):
+    host = Host(tmp_path, total, total - 2 * GIB)
+    host.libvirt.domains = [FakeDomain(UUID, "win11")]
+    (result,) = _capacity(host, host.libvirt)
+    assert result.status == "warning"
+    assert "VM 'win11': " + text in result.detail
+    assert result.advice == "Lower the memory of the VM in its details (both values)."
 
 
 def test_bluevm_hugepagecmd_check_capacity_reserved(host):
