@@ -3080,6 +3080,10 @@ def check_gpu_binding(env, _conn):
             results.append(slot.result(STATUS_INFO, title, lines, note=True))
             continue
         results.append(_binding_result(host, slot))
+        if host.unfinished is None and _has_host_usb(slot):
+            # setup-vfio refuses the card, so what else is wrong with this
+            # start needs no advice (U-1)
+            continue
         results += _boot_vga_results(host, slot)
         # Files and images may be half changed while a change is unfinished
         if host.covers(slot) and host.unfinished is None:
@@ -3088,6 +3092,11 @@ def check_gpu_binding(env, _conn):
             results += _setting_results(host, slot)
             results.append(_fallback_result(host, slot))
     return results
+
+
+def _has_host_usb(slot):
+    """A card whose USB controller stays with the host: setup-vfio refuses it"""
+    return any(detect.is_host_usb(state.pci_class, state.driver) for state in slot.states)
 
 
 def _host_card_text(host, slot, slots):
@@ -3169,8 +3178,8 @@ def _binding_result(host, slot):
     )
     if host.unfinished is not None:
         return _unfinished_result(host, slot, lines)
-    if any(detect.is_host_usb(state.pci_class, state.driver) for state in slot.states):
-        # setup-vfio refuses the card, and no other advice below helps it
+    if _has_host_usb(slot):
+        # No other advice below helps the card
         lines += [
             detect.usb_card_reason(),
             _(

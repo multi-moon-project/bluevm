@@ -2522,6 +2522,11 @@ def test_bluevm_provisioning_gate_usb_card(tmp_path):
     # Two functions that the VM leaves out count as well
     found = _slot_items(conn, tree, False, (GPU, GPU_AUDIO))
     assert [advice for _kind, _status, _detail, advice in found.values()] == [USB_ADVICE] * 2
+    # Also when the controller is the last function that a slot can have (U-2)
+    last = FakeHostTree(tmp_path / "last")
+    last.fixture_device(GPU, "nouveau")
+    last.pci_device(GPU[:-1] + "7", 0x0C0330, "xhci_hcd", None, 0x10DE)
+    assert _slot_items(conn, last, False, (GPU,))[GPU][3] == USB_ADVICE
 
     # A VM from before slice W0, or one edited by hand. Its audio function is
     # not what keeps it from starting.

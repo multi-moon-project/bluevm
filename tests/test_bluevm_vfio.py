@@ -5433,14 +5433,18 @@ def test_bluevm_vfio_binding_usb_card(hosts, driver):
     ]
 
     def check():
+        # U-1: nothing beside it, for each other result has an advice that
+        # cannot help this card
         for each in host.both():
-            item = each.binding()
+            [item] = each.checks()
             assert (item["status"], item["title"]) == ("error", BOUND)
             assert item["detail"].splitlines() == lines
             assert (item["advice"], item["action"]) == (OTHER_CARD, None)
 
     check()
-    assert [len(each.checks()) for each in host.both()] == [1, 1]
+    # The monitor is on the card
+    host.build.write(host.build.devpaths[RTX] + "/boot_vga", "1\n")
+    check()
     # Settings of somebody else, and a file in the place of blueVM's
     _foreign("vfio.conf")(host)
     _add_argument(host, "module_blacklist=vfio_pci")
@@ -5463,9 +5467,12 @@ def test_bluevm_vfio_binding_usb_card(hosts, driver):
     item = host.binding()
     assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
     assert USB_CARD not in item["detail"]
+    title = "0000:01:00.0 is the primary display of the firmware"
+    assert _titles(host)[1] == ("error", title)
+    # With the controller on vfio-pci it is a card like any other
     host.build.rebind(THIRD, "vfio-pci", "vfio_pci")
     for each in host.both():
-        assert _titles(each)[0] == ("ok", BOUND)
+        assert _titles(each)[:2] == [("ok", BOUND), ("error", title)]
 
 
 def test_bluevm_vfio_binding_usb_card_beside(hosts):
