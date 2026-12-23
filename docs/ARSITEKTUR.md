@@ -86,8 +86,8 @@ Host Linux  ── iGPU ──► monitor utama
 | Komponen | Asal | Hak akses | Tugas |
 |---|---|---|---|
 | blueVM GUI | Fork virt-manager (`virtManager/`, `virtinst/`, `ui/`) | User biasa | Host Check, wizard VM passthrough, profil, peluncur Looking Glass |
-| `bluevm-host` | Baru | Root, lewat pkexec/polkit | Cek dan atur IOMMU, parameter kernel, VFIO, modul KVMFR, dan hugepages |
-| Hook libvirt `qemu` | Baru | Root (dijalankan libvirt) | Mengalokasikan hugepages saat VM start dan melepasnya saat VM berhenti |
+| `bluevm-host` | Baru | Root, lewat `sudo` atau pkexec/polkit | Memeriksa kesiapan host, lalu mengatur parameter kernel IOMMU, pengikatan GPU ke `vfio-pci`, hook libvirt, dan hugepages, masing-masing dengan pembatalannya ([panduan](BLUEVM-HOST.md)) |
+| Hook libvirt `qemu` | Baru | Root (dijalankan libvirt) | Menolak VM blueVM yang mengambil perangkat milik host, mengalokasikan hugepages saat VM start, dan melepasnya saat VM berhenti. Dipasang `bluevm-host install-hooks` di `/etc/libvirt/hooks/qemu.d/bluevm` |
 | libvirt, QEMU, KVM | Paket distro | Sistem | Menjalankan VM. GPU passthrough memakai `managed='no'`: libvirt tidak melepas atau memasang driver GPU. Semua fungsi kartu sudah terikat ke `vfio-pci` sejak boot lewat `bluevm-host setup-vfio` ([keputusan D-01 rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md#8-gpu-ownership-before-vfio-d-01-analysis-and-decision)); kalau belum, libvirt menolak menyalakan VM |
 | Looking Glass (client, host, KVMFR) | Upstream Looking Glass | User dan guest | Menampilkan layar VM di monitor utama |
 | OVMF, swtpm | Paket distro | Sistem | UEFI + Secure Boot dan TPM 2.0 |
@@ -95,14 +95,14 @@ Host Linux  ── iGPU ──► monitor utama
 ## Alur saat VM dinyalakan
 
 1. Pengguna menekan **Start** di blueVM.
-2. blueVM memeriksa prasyarat: semua fungsi GPU NVIDIA sudah terikat ke `vfio-pci`, RAM cukup, dan Looking Glass siap.
+2. blueVM memeriksa prasyarat: semua fungsi GPU NVIDIA sudah terikat ke `vfio-pci` dan RAM cukup. Kesiapan Looking Glass menyusul di Fase 5.
 3. libvirt memanggil hook `prepare begin`. Hook memeriksa bahwa VM tidak mengambil perangkat yang dibutuhkan host, lalu mengalokasikan hugepages untuk RAM VM.
 4. libvirt menyerahkan fungsi GPU yang sudah terikat ke `vfio-pci` kepada QEMU, tanpa melepas atau memasang driver apa pun (`managed='no'`).
 5. QEMU + KVM menyalakan VM, lalu driver NVIDIA di guest mengambil alih GPU.
-6. blueVM membuka Looking Glass client di desktop host.
+6. blueVM membuka Looking Glass client di desktop host (menyusul di Fase 5).
 7. Saat VM berhenti, hook `release end` melepas hugepages. GPU tetap terikat ke `vfio-pci`, jadi siap untuk start berikutnya. Kartu baru kembali ke driver host setelah `bluevm-host remove-vfio` dan restart.
 
-Kalau ada fungsi GPU yang masih dipegang driver host, libvirt menolak start dengan pesan "Unmanaged PCI device ... must be manually detached from the host". Jangan ikuti pesan itu dengan `virsh nodedev-detach` saat desktop berjalan. Itulah pelepasan driver di tengah sesi yang bisa membuat desktop macet, dan justru itu yang dihindari blueVM. Jalankan `bluevm-host check` dan ikuti sarannya, biasanya `setup-vfio` lalu restart.
+Kalau ada fungsi GPU yang masih dipegang driver host, tab Setup tidak menyalakan VM. Start dari jalur lain ditolak hook dengan pesan "PCI device ... is driven by the host driver ...". Tanpa hook, atau kalau hanya fungsi selain gambar yang belum terikat, libvirt yang menolak dengan pesan "Unmanaged PCI device ... must be manually detached from the host". Jangan ikuti pesan libvirt itu dengan `virsh nodedev-detach` saat desktop berjalan. Itulah pelepasan driver di tengah sesi yang bisa membuat desktop macet, dan justru itu yang dihindari blueVM. Jalankan `bluevm-host check` dan ikuti sarannya, biasanya `setup-vfio` lalu restart.
 
 Hanya VM yang XML-nya dibuat pembuat profil sejak W0 memakai `managed='no'`, untuk semua fungsi kartu, juga kartu dengan lebih dari dua fungsi (misalnya kartu NVIDIA dengan port USB-C). VM yang dibuat sebelum W0 tidak diubah otomatis dan masih memakai `managed='yes'`.
 
@@ -332,7 +332,7 @@ Konsekuensinya untuk desain dan nilai default:
 
 ## Penyimpangan dari ROADMAP
 
-Hasil Fase 1–3 berbeda dari rencana di [ROADMAP.md](ROADMAP.md) pada hal-hal berikut. Sebagian besar berasal dari review adversarial 20 Desember 2026.
+Hasil Fase 1–3 berbeda dari rencana di [ROADMAP.md](ROADMAP.md) pada hal-hal berikut. Sebagian besar berasal dari review adversarial 20 Desember 2026. Penyimpangan Fase 4 ada di [bagian 15 rancangannya](rancangan/FASE4-BLUEVM-HOST.md#15-deviations-from-the-roadmap-text).
 
 - **Penilaian IOMMU group** mengikuti aturan kernel VFIO, bukan aturan "bermasalah bila ada perangkat lain". Rinciannya ada di [Catatan GPU NVIDIA](#catatan-gpu-nvidia) (HC-4).
 - **Host Check** punya pemeriksaan tambahan "SPICE for Looking Glass", karena Looking Glass memakai SPICE untuk keyboard, mouse, clipboard, dan audio. Pemeriksaan firmware juga mensyaratkan libvirt 7.2 atau lebih baru, karena profil blueVM memakai `<os><firmware><feature>` yang baru ada sejak versi itu. Host Check juga memeriksa nested virtualization, firmware UEFI dengan Secure Boot, dan TPM 2.0, yang tidak ada di daftar ROADMAP Fase 2.
@@ -343,17 +343,18 @@ Hasil Fase 1–3 berbeda dari rencana di [ROADMAP.md](ROADMAP.md) pada hal-hal b
 
 ## Kontrak helper host dan akses file host
 
-Bagian ini mencatat perilaku kode Fase 4 yang sudah ada: diimplementasikan dan lulus tes sintetis. `check` sudah dijalankan di host acuan pada 23 Desember 2026, sebagai pengguna biasa dan sebagai root; perintah lain belum. Rancangan lengkapnya ada di [rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md).
+Bagian ini mencatat perilaku kode Fase 4 yang sudah ada: diimplementasikan dan lulus tes sintetis. Panduan pemakaiannya ada di [BLUEVM-HOST.md](BLUEVM-HOST.md). `check` sudah dijalankan di host acuan pada 23 Desember 2026, sebagai pengguna biasa dan sebagai root; perintah lain belum. Rancangan lengkapnya ada di [rancangan Fase 4](rancangan/FASE4-BLUEVM-HOST.md).
 
 ### `bluevm-host`
 
 - `check` hanya membaca. Keluarannya teks, atau JSON dengan `--json` (`"format": 1`). Exit code: 0 semua OK, 4 ada peringatan, 5 ada error. Kode lain di `virtinst/bluevm/hostcli.py` (1–3 dan 6–11) dipakai perintah yang mengubah host.
-- `history` menampilkan catatan perubahan dan `rollback` membatalkannya (`txncmd.py`). `hugepages status|alloc|free` (`hugepagecmd.py`) mengatur huge page kernel sampai restart; catatannya adalah ledger yang sama dengan milik hook libvirt (`qemuhook.py`), bukan transaksi. Setiap perintah pengubah menampilkan rencananya lebih dulu dan butuh root.
-- Registri di `hostcli.py`: `SUBCOMMANDS` memetakan nama subperintah ke modul dan fungsinya. `CHECK_PROVIDERS` berisi fungsi `(env, conn)` yang mengembalikan daftar `CheckResult`. Isinya sekarang cek transaksi (S3), tujuh cek dari `setupcheck.py` (S2), dan dua cek huge page (S8); slice berikutnya menyisipkan ceknya sesuai urutan bagian 4.2 rancangan. Cek hanya membaca host lewat `hostinspect.py`, yang mengembalikan data tanpa saran, dan memberi alasan untuk setiap nilai yang tidak bisa dibaca.
+- `setup-iommu` (`bootargs.py`), `setup-vfio`/`remove-vfio` (`vfio.py`), dan `install-hooks`/`remove-hooks` (`hooks.py`) mengubah host lewat transaksi `txn.py`: cadangan dulu, lalu pemulihan otomatis kalau gagal. `history` menampilkan catatan perubahan dan `rollback` membatalkannya (`txncmd.py`). `hugepages status|alloc|free` (`hugepagecmd.py`) mengatur huge page kernel sampai restart; catatannya adalah ledger yang sama dengan milik hook libvirt (`qemuhook.py`), bukan transaksi. Setiap perintah pengubah menampilkan rencananya lebih dulu dan butuh root.
+- Registri di `hostcli.py`: `SUBCOMMANDS` memetakan nama subperintah ke modul dan fungsinya. `CHECK_PROVIDERS` berisi fungsi `(env, conn)` yang mengembalikan daftar `CheckResult`. Isinya 15 cek sesuai urutan bagian 4.2 rancangan: satu dari `txncmd.py`, tujuh dari `setupcheck.py`, satu dari `vfio.py`, empat dari `hooks.py`, dan dua dari `hugepagecmd.py`. Cek hanya membaca host lewat `hostinspect.py`, yang mengembalikan data tanpa saran, dan memberi alasan untuk setiap nilai yang tidak bisa dibaca.
 - Keluaran bersifat best effort. Stream `None` (fd tertutup saat exec) diabaikan. Setelah `EPIPE` atau `EIO`, fd stream diarahkan ke `/dev/null`, sehingga flush saat keluar tidak mengubah exit code menjadi 120. `runcli()` mem-flush stdout dan stderr dengan cara yang sama sebelum keluar.
 - Teks check dan plan dipecah hanya pada `\n`. Karakter kontrol lain di-escape oleh `printable()`, jadi tidak ada nilai yang bisa memalsukan baris sendiri. Peringatan SEC-17 (kode dijalankan dari folder yang bukan milik root) juga masuk log privileged pada level INFO.
 - Koneksi libvirt helper selalu `qemu:///system`. `HostEnv` dan `Runner` di `virtinst/bluevm/hostrun.py` menjalankan prolog root: variabel lingkungan hanya dari daftar izin, semua sinyal direset, dan path alat tetap (`FIXED_ENV`, `TOOL_DIRS`). Selama pengaman tes aktif, root `HostEnv` harus absolut.
-- Dari source tree, helper dijalankan dengan `./bluevm-host` di akar repo. Versi terpasang `/usr/bin/bluevm-host` dibuat meson dari `data/bluevm/bluevm-host.in` (shebang `@PYTHON@ -IB`), bersama kebijakan polkit `org.bluevm.host.policy` (9 aksi, `auth_admin`) dan entri tmpfiles `/usr/lib/tmpfiles.d/bluevm.conf`. Ketiganya tercantum di `%files` pada `virt-manager.spec.in`. Paket RPM blueVM bernama sama dengan paket virt-manager dari Fedora, jadi spec-nya memakai `Epoch: 1`; tanpa itu dnf menganggap paket Fedora lebih baru dan menggantikan blueVM. pkexec, polkit, dan systemd-tmpfiles belum diuji saat berjalan.
+- `hostclient.py` adalah klien helper untuk GUI, tanpa GTK. `preview()` membaca rencana sebagai pengguna biasa atau lewat pkexec; `apply()` mengubah host hanya lewat pkexec dan dengan `--expect-plan`, jadi yang dijalankan sama dengan yang dilihat pengguna. Belum ada jendela yang memakainya; tombol **Fix...** menyusul.
+- Dari source tree, helper dijalankan dengan `./bluevm-host` di akar repo. Versi terpasang `/usr/bin/bluevm-host` dibuat meson dari `data/bluevm/bluevm-host.in` (shebang `@PYTHON@ -IB`), bersama kebijakan polkit `org.bluevm.host.policy` (9 aksi, `auth_admin`) dan entri tmpfiles `/usr/lib/tmpfiles.d/bluevm.conf`. Ketiganya tercantum di `%files` pada `virt-manager.spec.in`. Paket RPM blueVM bernama sama dengan paket virt-manager dari Fedora, jadi spec-nya memakai `Epoch: 1`; tanpa itu dnf menganggap paket Fedora lebih baru dan menggantikan blueVM. pkexec, polkit, dan entri tmpfiles sudah dicoba di VM Fedora 45 sekali pakai, belum di host acuan.
 
 ### `HostFS`
 
@@ -394,10 +395,10 @@ Aturan ini menjaga agar merge dari upstream tetap mudah.
 
    | Lokasi | Isi |
    |---|---|
-   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, `diskusers.py` (pencarian pemakai file disk), `wizard.py` (model pembuatan VM), serta helper host `hostcli.py` (CLI `bluevm-host`), `hostrun.py` (`HostEnv`, `Runner`, prolog root), `hostinspect.py` (pembacaan host), `setupcheck.py` (cek kesiapan), `hostwrite.py` (penulisan file host), `txn.py` dan `txncmd.py` (transaksi, `history`, `rollback`), `qemuhook.py` (mesin hook libvirt), dan `hugepagecmd.py` (`hugepages`). Bisa dites dengan pytest |
-   | `virtManager/bluevm/` | UI GTK: Host Check, wizard passthrough, panel Looking Glass |
+   | `virtinst/bluevm/` | Logika inti tanpa GTK: deteksi GPU/IOMMU, perencanaan RAM/CPU, pembuat XML profil, inti provisioning, `diskusers.py` (pencarian pemakai file disk), `wizard.py` (model pembuatan VM), serta helper host `hostcli.py` (CLI `bluevm-host`), `hostrun.py` (`HostEnv`, `Runner`, prolog root), `hostinspect.py` (pembacaan host), `setupcheck.py` (cek kesiapan), `hostwrite.py` (penulisan file host), `txn.py` dan `txncmd.py` (transaksi, `history`, `rollback`), `bootargs.py` (`setup-iommu`), `vfio.py` (`setup-vfio`, `remove-vfio`), `hooks.py` (`install-hooks`, `remove-hooks`), `qemuhook.py` (hook libvirt itu sendiri), `hugepagecmd.py` (`hugepages`), dan `hostclient.py` (klien pkexec untuk GUI). Bisa dites dengan pytest |
+   | `virtManager/bluevm/` | UI GTK: Host Check, wizard passthrough, dan tab Setup; panel Looking Glass menyusul |
    | `ui/bluevm-*.ui` | File GtkBuilder baru |
-   | `data/bluevm/` | Templat `bluevm-host.in`, kebijakan polkit `org.bluevm.host.policy.in`, entri tmpfiles `bluevm.tmpfiles.conf`, dan `meson.build`; hook libvirt menyusul |
+   | `data/bluevm/` | Templat `bluevm-host.in`, kebijakan polkit `org.bluevm.host.policy.in`, entri tmpfiles `bluevm.tmpfiles.conf`, dan `meson.build`. Hook libvirt tidak di sini: `install-hooks` menyalinnya dari `qemuhook.py` |
    | `bluevm-host` (akar repo) | Skrip untuk menjalankan helper langsung dari source tree, seperti `./virt-manager` |
    | `tests/test_bluevm_*.py` | Tes unit blueVM |
    | `tests/bluevm_*.py` | Modul bantu tes, bukan file tes: widget GTK pengganti (`bluevm_gtkstub.py`), fixture provisioning (`bluevm_testutil.py`), host palsu Fase 4 (`bluevm_fakes.py`), dan plugin pytest gerbang (`bluevm_propcheck.py`); lihat [kontrak helper host](#kontrak-helper-host-dan-akses-file-host) |
