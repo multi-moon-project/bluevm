@@ -1562,6 +1562,8 @@ class InitramfsStep(txn.Step):
         about that.
         """
         causes = {room_error(error) for error in errors} - {None}
+        # A /boot that stays frozen stops every image with the same text
+        problems = list(dict.fromkeys(problems))
         if causes and not self._advised:
             self._advised = True
             ended = [text if text.endswith(".") else text + "." for text in problems]
@@ -3222,7 +3224,8 @@ def plan_remove_vfio(snapshot):
         notes=[note for note in notes if note],
         warnings=warnings,
         refusals=refusals,
-        reboot_required=not satisfied,
+        # Without a new image a restart gives nothing back; check reads this
+        reboot_required=not satisfied and bool(snapshot.kernels),
         complete_view=snapshot.privileged,
         backup_bytes=0 if satisfied else backup_bytes,
         satisfied=satisfied,
@@ -3301,11 +3304,11 @@ def _dark_screen_text():
 def rescue_commands():
     """
     How to make a new rescue entry from the running kernel. Its image gets
-    early binding too while that is set up.
+    early binding too while that is set up. There need not be one before.
     """
     return [
-        "sudo rm /boot/vmlinuz-0-rescue-* /boot/initramfs-0-rescue-*.img",
-        'sudo sh -c "rm /boot/loader/entries/*-0-rescue.conf"',
+        "sudo rm -f /boot/vmlinuz-0-rescue-* /boot/initramfs-0-rescue-*.img",
+        'sudo sh -c "rm -f /boot/loader/entries/*-0-rescue.conf"',
         'sudo kernel-install add "$(uname -r)" "/lib/modules/$(uname -r)/vmlinuz"',
     ]
 
@@ -3697,22 +3700,29 @@ def _bound_result(host, slot, title, lines):
     entry = txn.latest_change(host.entries, OPERATIONS)
     if host.binds_otherwise(slot) or not (entry or host.started_bound):
         return done
+    change = (entry["operation"], entry["state"]) if entry else None
     if entry and txn.restart_pending([entry], hostinspect.boot_time(host.env.hostfs)):
-        taken_back = (entry["operation"], entry["state"]) in (
-            (REMOVE, "applied"),
-            (SETUP, "rolled-back"),
-        )
-        # Only a record says so. Without /boot remove-vfio builds no image.
-        built = any(each.startswith(_CHANGE_ID) for each in entry.get("change_ids", [_CHANGE_ID]))
-        if taken_back and built:
+        if change in ((REMOVE, "applied"), (SETUP, "rolled-back")):
             lines.append(_("After the next restart its host driver should have the card again."))
         return slot.result(STATUS_OK, title, lines)
     title = _("The card is on vfio-pci, but blueVM's configuration is gone.")
-    lines.append(_("This start used an older boot image, which still had early binding."))
-    advice = _(
-        "Restart the computer. If the card is still on vfio-pci then, run 'sudo bluevm-host "
-        "remove-vfio'."
-    )
+    if change == (REMOVE, "applied") and not entry["reboot_required"]:
+        lines.append(
+            _(
+                "remove-vfio found no installed kernel, so it built no boot image without early "
+                "binding."
+            )
+        )
+        advice = _(
+            "If /boot is not mounted, run 'sudo mount /boot'. Then run 'sudo bluevm-host "
+            "remove-vfio' again and restart the computer."
+        )
+    else:
+        lines.append(_("This start used an older boot image, which still had early binding."))
+        advice = _(
+            "Restart the computer. If the card is still on vfio-pci then, run 'sudo bluevm-host "
+            "remove-vfio'."
+        )
     return slot.result(STATUS_WARNING, title, lines, advice)
 
 

@@ -1054,6 +1054,8 @@ def _no_images(build):
 
 DISK_LIMITS = {
     "boot": (lambda free: _space(boot=(free, 2 * GIB)), BOOT_NEED, None),
+    # setup-vfio keeps its margin: what only root can use does not count
+    "boot-reserved": (lambda free: _space(boot=(free, 2 * GIB, GIB)), BOOT_NEED, None),
     "boot-leftover": (
         lambda free: _space(boot=(free, 2 * GIB)),
         BOOT_NEED - 1000,
@@ -3607,6 +3609,22 @@ def test_bluevm_vfio_boot_settled_order(hosts):
     assert names[:5] == ["rename", "fsync-dir", "freeze", "thaw", "thawed"]
 
 
+def test_bluevm_vfio_boot_stays_frozen(hosts):
+    # Every image fails for this one reason, also the one that dracut would
+    # have to build, and the reader is told once what to do
+    host = hosts(kernels=(OLDEST, OLD, NEW))
+    txid = host.apply(*SETUP)
+    _update(host)
+    host.env.filesystems.errors["thaw"] = [errno.EIO]
+    host.env.runner.calls.clear()
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    text = "\n".join(result["messages"])
+    assert text.count("/boot stays frozen, so no program can write there: ") == 1
+    assert text.count("Run 'sudo fsfreeze -u /boot' before anything else.") == 1
+    assert result["manual_steps"][0] == "sudo fsfreeze -u /boot"
+    assert host.built() == []
+
+
 ######################
 # Failed and crashed #
 ######################
@@ -5154,6 +5172,34 @@ def test_bluevm_vfio_undo_space_reserved(hosts):
     _check_undo_limit(host, txid, 1000, reserved=400)
 
 
+def _full_ext4(monkeypatch, blocks):
+    """What the production env says of an ext4 where only root finds these ``blocks`` free"""
+    space = types.SimpleNamespace(
+        f_bavail=0, f_bfree=blocks, f_blocks=1 << 19, f_files=1 << 17, f_frsize=4096
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(hostrun, "tripwire_armed", lambda: False)
+        patch.setattr(os, "statvfs", lambda path: space)
+        return hostrun.statvfs_free("/fake", "/boot")
+
+
+@pytest.mark.parametrize("command", ["rollback", "remove-vfio"])
+def test_bluevm_vfio_space_of_ext4(hosts, monkeypatch, command):
+    # The last 16 MiB are for ext4 itself: root does not get them either, so
+    # both commands are refused before the configuration files are gone
+    host, txid, _built = _set_up_sized(hosts)
+    argv = (command, txid) if command == "rollback" else (command,)
+    before = host.tree()
+    host.env.disk_free = _space(boot=_full_ext4(monkeypatch, 4096))
+    assert _codes(host.plan(*argv, wanted=REFUSED)) == ["disk-space"]
+    host.run(*argv, "--yes", wanted=REFUSED)
+    assert host.tree() == before
+    # One block more, and there is room
+    host.env.disk_free = _space(boot=_full_ext4(monkeypatch, 4097))
+    host.run(*argv, "--yes")
+    assert host.read(MODPROBE_CONF) is None
+
+
 def test_bluevm_vfio_undo_space_unknown(hosts):
     # Nobody is kept from going back on a guess
     def disk_free(path):
@@ -5170,16 +5216,29 @@ def test_bluevm_vfio_undo_space_temp_files(hosts):
     host = _crash(host, ("rollback", txid, "--yes"), "rename", path=_image(NEW))
     _check_undo_limit(host, txid, 1000 - built)
 
-    host = hosts(prepare=lambda build: _put_image(build, OLD, b"x" * 1000))
-    host.dracut("killed")
-    host = _crash(host, SETUP, "runner:after", path=DRACUT)
-    [txid] = fakes.txid_dirs(host.env.root)
-    left = os.path.getsize(host.path(_image(OLD) + ".tmp"))
-    # That image is still the earlier one, so nothing has to fit
+    def killed(nth):
+        """dracut and the computer end while the image number ``nth`` is written: OLD, then NEW"""
+        host = hosts(prepare=lambda build: _put_image(build, OLD, b"x" * 1000))
+        host.dracut(*[None] * (nth - 1), "killed")
+        host = _crash(host, SETUP, "runner:after", nth, DRACUT)
+        [txid] = fakes.txid_dirs(host.env.root)
+        return host, txid
+
+    host, txid = killed(2)
+    left = os.path.getsize(host.path(_image(NEW) + ".tmp"))
     assert left
+    assert host.read(_image(NEW)) == _plain(NEW)
+    _check_undo_limit(host, txid, 1000 - left)
+    # While OLD has the earlier image nothing has to fit, but /boot must not
+    # be read-only: what is left has to go
+    host, txid = killed(1)
     assert host.read(_image(OLD)) == b"x" * 1000
     host.env.disk_free = _space(boot=(0, 2 * GIB))
+    _mounted(host, "ro")
+    assert _codes(host.plan("rollback", txid, wanted=REFUSED)) == ["boot-read-only"]
+    _mounted(host, "rw")
     host.run("rollback", txid, "--yes")
+    assert host.read(_image(OLD) + ".tmp") is None
 
 
 def test_bluevm_vfio_undo_space_build(hosts):
@@ -6148,8 +6207,8 @@ DIAGNOSE = (
 TEST_IMAGE = " Run 'sudo bluevm-host check' to test the running kernel's initramfs image."
 SSH = "Keep the monitor on the motherboard output and keep another way to log in, such as SSH."
 RESCUE_COMMANDS = (
-    "sudo rm /boot/vmlinuz-0-rescue-* /boot/initramfs-0-rescue-*.img\n"
-    'sudo sh -c "rm /boot/loader/entries/*-0-rescue.conf"\n'
+    "sudo rm -f /boot/vmlinuz-0-rescue-* /boot/initramfs-0-rescue-*.img\n"
+    'sudo sh -c "rm -f /boot/loader/entries/*-0-rescue.conf"\n'
     'sudo kernel-install add "$(uname -r)" "/lib/modules/$(uname -r)/vmlinuz"'
 )
 RESCUE_NEEDS = (
@@ -6911,22 +6970,37 @@ def test_bluevm_vfio_binding_old_image(hosts, command):
 
 
 def test_bluevm_vfio_binding_removed_without_boot(hosts):
-    # drills-06: remove-vfio took the files away and found no image
+    # drills-06: remove-vfio took the files away and found no image. No
+    # restart gives the card back then, so nobody is told to restart first.
+    def says_so():
+        for each in host.both():
+            [item] = each.checks()
+            assert (item["status"], item["title"]) == ("warning", CONFIG_GONE)
+            assert item["detail"].splitlines()[-1] == (
+                "remove-vfio found no installed kernel, so it built no boot image without early "
+                "binding."
+            )
+            assert item["advice"] == (
+                "If /boot is not mounted, run 'sudo mount /boot'. Then run 'sudo bluevm-host "
+                "remove-vfio' again and restart the computer."
+            )
+            assert [each["status"] for each in each.checks("setup-transactions")] == ["ok"]
+
     host = _set_up(hosts)
     os.rename(host.path("/boot"), host.path("/elsewhere"))
     host.build.mkdir("/boot")
-    host.run(*REMOVE)
+    assert "Restart required." not in host.run(*REMOVE)
+    says_so()
     os.rmdir(host.path("/boot"))
     os.rename(host.path("/elsewhere"), host.path("/boot"))
-    # Its record says that the next restart changes nothing
-    assert GIVEN_BACK not in host.binding()["detail"]
+    says_so()
     host.reboot()
+    assert _drivers(host, RTX, AUDIO) == [VFIO, VFIO]
+    says_so()
+    # The advice helps
+    assert "Restart required." in host.run(*REMOVE)
     for each in host.both():
-        assert _titles(each) == [("warning", CONFIG_GONE)]
-        assert each.binding()["advice"] == RESTART_THEN
-    host.reboot()
-    assert _titles(host) == [("warning", CONFIG_GONE)]
-    host.run(*REMOVE)
+        assert each.binding()["detail"].splitlines()[-1] == GIVEN_BACK
     host.reboot()
     assert _drivers(host, RTX, AUDIO) == ["nouveau", "snd_hda_intel"]
 

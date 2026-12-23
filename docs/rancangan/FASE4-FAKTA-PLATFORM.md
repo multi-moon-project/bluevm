@@ -1529,6 +1529,10 @@ F9.49). All this says nothing about the RTX, the monitor or GNOME.
 **F9.49 A full or read-only /boot.** (high; VM; the last point only from the kernel's source)
 - Root can use the blocks that ext4 reserves. A rollback worked with 61 MiB "available" in `df` (drill D3) and failed only
   with 60 MiB left for root as well (D3c).
+- Not all of them: ext4 also keeps 2 % of its clusters, at most 4096 (16 MiB), which no normal write gets, not even one of
+  root. `f_bfree - f_bavail` counts these too. (From the kernel's source; the numbers of the owner's `/boot` fit: 30310
+  blocks, of which 26214 are the 5 % for root, and `reserved_clusters` is 4096.) On btrfs, which reports no number of files,
+  root cannot use the difference either.
 - With /boot remounted read-only a rollback had removed both configuration files before it failed at the image, and the
   commands that it printed could not work either (D4).
 - Since Linux 6.12 ext4 does not turn read-only after an error in a way that statvfs() shows; since 6.15 the mount options

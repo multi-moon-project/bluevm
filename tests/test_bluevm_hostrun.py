@@ -1479,19 +1479,28 @@ def test_bluevm_hostrun_statvfs_free(tmp_path, monkeypatch):
     assert space.total > 0
     assert space.reserved >= 0
 
-    # Of 30 free blocks root alone can use 5, as on an ext4
     def statvfs(path):
         asked.append(path)
         return types.SimpleNamespace(
-            f_bavail=25, f_bfree=free, f_blocks=100, f_bsize=1, f_frsize=4096
+            f_bavail=25, f_bfree=free, f_blocks=9000, f_files=files, f_bsize=1, f_frsize=4096
         )
 
     asked = []
     monkeypatch.setattr(os, "statvfs", statvfs)
-    for free, reserved in ((30, 5), (25, 0), (24, 0)):
+    # Root alone can use more, but not what ext4 keeps for itself, which is
+    # at most 4096 blocks. btrfs, which counts no files, keeps all of it.
+    for more, files, reserved in (
+        (4096 + 5, 100, 5),
+        (4096, 100, 0),
+        (4095, 100, 0),
+        (0, 100, 0),
+        (-1, 100, 0),
+        (4096 + 5, 0, 0),
+    ):
+        free = 25 + more
         space = hostrun.statvfs_free("/fake", "/boot")
-        assert space == (25 * 4096, 100 * 4096, reserved * 4096)
-    assert asked == ["/fake/boot"] * 3
+        assert space == (25 * 4096, 9000 * 4096, reserved * 4096), (more, files)
+    assert asked == ["/fake/boot"] * 6
     # A table of a test can leave the last one out
     assert hostrun.DiskFree(1, 2) == (1, 2, 0)
 

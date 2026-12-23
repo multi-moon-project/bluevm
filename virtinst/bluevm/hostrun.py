@@ -598,16 +598,24 @@ def _boottime():
 # everybody, its size, and what only root can use besides, as ext4 has it
 DiskFree = collections.namedtuple("DiskFree", ("free", "total", "reserved"), defaults=(0,))
 
+# ext4 also holds back this number of blocks, or fewer, for itself: a write
+# of root does not get them either
+_EXT4_OWN_BLOCKS = 4096
+
 
 def statvfs_free(root, hostpath):
     """The DiskFree of the filesystem of ``hostpath`` below ``root``"""
     if tripwire_armed():
         raise HostAccessForbidden("disk_free: statvfs of the real host")
     st = os.statvfs(os.path.join(root, hostpath.lstrip("/")))
+    reserved = st.f_bfree - st.f_bavail - _EXT4_OWN_BLOCKS
+    if not st.f_files:
+        # btrfs, which counts no files, holds back room for its metadata
+        reserved = 0
     return DiskFree(
         st.f_bavail * st.f_frsize,
         st.f_blocks * st.f_frsize,
-        max(0, st.f_bfree - st.f_bavail) * st.f_frsize,
+        max(0, reserved) * st.f_frsize,
     )
 
 
