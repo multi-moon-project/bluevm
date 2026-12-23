@@ -175,7 +175,9 @@ MESSAGES = {
     ),
     "boot-vga": (
         "PCI device {bdf} is the boot display of the host and must stay with the host.",
-        "Give the VM the other graphics card.",
+        # The setting is the way out for an NVIDIA card, the rest for any other
+        "Make the integrated graphics the primary display in the firmware settings, and give the "
+        "VM only an NVIDIA card.",
     ),
     "gpu-in-use-by-host": (
         _GPU_IN_USE,
@@ -266,7 +268,7 @@ def printable(text):
 def _size_text(kib, up=False):
     """A memory size for people, rounded down, or ``up`` for one that is needed"""
     if kib < 1048576:
-        return "%d MiB" % (kib // 1024)
+        return "%d MiB" % (-(-kib // 1024) if up else kib // 1024)
     tenths = -(-kib * 10 // 1048576) if up else kib * 10 // 1048576
     return "%d.%d GiB" % divmod(tenths, 10)
 
@@ -2157,9 +2159,9 @@ def _reserve_command(memory_kib, page_kib, default):
 
 def _capacity_error(domain, code, numbers, needed, size, mem, command):
     """The HookError for a refusal of capacity()"""
-    fields = dict(numbers, name=domain.name, overhead=_size_text(overhead_kib(domain)))
+    fields = dict(numbers, name=domain.name, overhead=_size_text(overhead_kib(domain), up=True))
     if code == "host-too-small":
-        fields.update(need=_size_text(needed * size), total=_size_text(mem["MemTotal"]))
+        fields.update(need=_size_text(needed * size, up=True), total=_size_text(mem["MemTotal"]))
         return HookError(code, floor=_size_text(HOST_MIN_KIB), **fields)
     # All that has to be available: the pages, QEMU and what stays with the host
     need = mem["MemAvailable"] - numbers["available_after_kib"] + MIN_AVAILABLE_AFTER_KIB

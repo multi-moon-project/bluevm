@@ -1152,36 +1152,46 @@ def test_domcaps_log(tmp_path, monkeypatch, caplog):
     # so the same 80 kB for each check would push everything else out.
     monkeypatch.setattr(DomainCapabilities, "_logged", {})
     caplog.set_level(logging.DEBUG, logger="virtinst")
-    start = "Fetched domain capabilities for (None,x86_64,%s,kvm): "
 
-    def logged(machine="q35"):
-        """The end of the only line about the capabilities of a VM with ``machine``"""
+    def logged(*params):
+        """The end of the only line about the capabilities for ``params``"""
+        start = "Fetched domain capabilities for (%s): " % ",".join(map(str, params))
         lines = [record.getMessage() for record in caplog.records]
         caplog.clear()
-        [line] = [line for line in lines if line.startswith(start % machine)]
-        return line.removeprefix(start % machine)
+        [line] = [line for line in lines if line.startswith(start)]
+        return line.removeprefix(start)
 
     def checked(conn):
         conn.invalidate_caps()
         assert _run(conn)["kvm"].status == OK
-        return logged()
+        return logged(None, "x86_64", "q35", "kvm")
 
     conn = _kvm_conn()
-    again = "the same XML as before"
-    assert checked(conn).startswith("<domainCapabilities>")
+    full, again = "<domainCapabilities>", "the same XML as before"
+    assert checked(conn).startswith(full)
     assert checked(conn) == again
     # Another answer is there in full, for example after an update of QEMU
     no_efi = _fixture_variant(
         tmp_path, "kvm-x86_64-domcaps-latest.xml", [("<value>efi</value>", "")]
     )
     changed = _kvm_conn(domcaps=no_efi)
-    assert checked(changed).startswith("<domainCapabilities>")
+    assert checked(changed).startswith(full)
     assert checked(changed) == again
-    # So is the first one for another kind of VM
-    for wanted in (False, True):
-        DomainCapabilities.build_from_params(changed, None, "x86_64", "pc", "kvm")
-        assert (logged("pc") == again) is wanted
-    assert checked(changed) == again
+    # So is the first one when it comes back: only the last one counts
+    assert checked(conn).startswith(full)
+    assert checked(conn) == again
+    # And the first one for each other kind of VM, none of which takes the
+    # place of this one
+    for params in (
+        ("/usr/bin/qemu-kvm", "x86_64", "q35", "kvm"),
+        (None, "i686", "q35", "kvm"),
+        (None, "x86_64", "pc", "kvm"),
+        (None, "x86_64", "q35", "qemu"),
+    ):
+        for text in (full, again):
+            DomainCapabilities.build_from_params(conn, *params)
+            assert logged(*params).startswith(text)
+        assert checked(conn) == again
 
 
 def test_tpm_versions(tmp_path):

@@ -16,6 +16,7 @@ import collections
 import contextlib
 import errno
 import fcntl
+import fractions
 import functools
 import io
 import itertools
@@ -581,6 +582,23 @@ def test_bluevm_qemuhook_printable():
         assert qemuhook.printable(text) == hostrun.printable(text)
         assert qemuhook.printable(text).isprintable()
     assert qemuhook.printable(12) == "12"
+
+
+@pytest.mark.parametrize(
+    ("kib", "down", "up"),
+    [
+        (512 * 1024, "512 MiB", "512 MiB"),
+        (512 * 1024 + 1, "512 MiB", "513 MiB"),
+        (GIB, "1.0 GiB", "1.0 GiB"),
+        (GIB + 1, "1.0 GiB", "1.1 GiB"),
+        (28 * GIB + GIB // 2, "28.5 GiB", "28.5 GiB"),
+        # The memory of the reference computer
+        (32201008, "30.7 GiB", "30.8 GiB"),
+    ],
+)
+def test_bluevm_qemuhook_size_text(kib, down, up):
+    size_text = getattr(qemuhook, "_size_text")
+    assert (size_text(kib), size_text(kib, up=True)) == (down, up)
 
 
 ##################
@@ -1423,7 +1441,7 @@ def test_bluevm_qemuhook_logs_refusal(host, capsys):
     assert levels == ["info", "error", "error"]
     texts = [text for _level, text in host.log.lines]
     assert texts[0] == "prepare a\\x1bb: not checked: volume v\\u202e of pool p (disk volume)"
-    assert texts[1].endswith("Give the VM the other graphics card. (boot-vga)")
+    assert texts[1].endswith("and give the VM only an NVIDIA card. (boot-vga)")
     assert texts[2].endswith("(host-storage)")
     # The client gets the first reason, in one line
     err = capsys.readouterr().err
@@ -2132,6 +2150,28 @@ def test_bluevm_qemuhook_host_too_small(host, capsys):
     assert not host.writes()
     host.builder.meminfo(floor, 28 * GIB)
     assert host.run("prepare") == 0
+
+
+@pytest.mark.parametrize(
+    ("mib", "video_kib"),
+    [(24640, 0), (24576, 576 * 1024), (24576, 500)],
+    ids=["vm", "qemu-gib", "qemu-mib"],
+)
+def test_bluevm_qemuhook_host_too_small_sizes(host, mib, video_kib):
+    # One KiB too little: the numbers never seem to fit, whatever each of them
+    # is rounded from
+    devices = "<video><model type='vga' vram='%d'/></video>" % video_kib
+    floor = (mib + 512) * 1024 + video_kib + 4 * GIB
+    host.builder.meminfo(floor - 1, floor - 1)
+    with pytest.raises(HookError) as excinfo:
+        host.prepare(mib / 1024, devices=devices)
+    sizes = re.findall("([0-9.]+) ([GM])iB", str(excinfo.value))
+    units = {"G": GIB, "M": 1024}
+    *needed, total = [fractions.Fraction(size) * units[unit] for size, unit in sizes]
+    assert (len(needed), needed[-1]) == (3, 4 * GIB)
+    assert floor - 1 - GIB / 10 < total < floor <= sum(needed) < floor + GIB / 5
+    host.builder.meminfo(floor, floor)
+    assert host.prepare(mib / 1024, devices=devices)
 
 
 def test_bluevm_qemuhook_error_numbers(host):
@@ -4828,6 +4868,27 @@ def test_bluevm_qemuhook_guard_boot_vga(host):
     host.builder.remove(host.builder.devpaths[IGPU] + "/driver")
     host.builder.remove(host.builder.devpaths[IGPU] + "/drm")
     assert host.guard(_interface(IGPU)) == [("boot-vga", IGPU, None)]
+
+
+def test_bluevm_qemuhook_guard_boot_vga_nvidia(host, capsys):
+    # The firmware can make the card of the VM the boot display, for example
+    # after a CMOS reset. Its settings are the way out then: the other card is
+    # refused as well.
+    def boot_display(bdf):
+        for card in (RTX, IGPU):
+            path = host.builder.devpaths[card] + "/boot_vga"
+            host.builder.write(path, "1\n" if card == bdf else "0\n")
+
+    boot_display(RTX)
+    assert host.run("prepare", _domain(_pci(RTX) + _pci(RTX_AUDIO))) == 1
+    assert capsys.readouterr().err == (
+        "blueVM hook: PCI device %s is the boot display of the host and must stay with the host. "
+        "Make the integrated graphics the primary display in the firmware settings, and give the "
+        "VM only an NVIDIA card.\n" % RTX
+    )
+    assert host.guard(_pci(IGPU)) == [("gpu-in-use-other-maker", IGPU, "amdgpu")]
+    boot_display(IGPU)
+    assert host.guard(_pci(RTX) + _pci(RTX_AUDIO)) == []
 
 
 @pytest.mark.parametrize("driver", sorted(qemuhook.GPU_DRIVERS))

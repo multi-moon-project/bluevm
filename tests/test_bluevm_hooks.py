@@ -2893,13 +2893,18 @@ SERIAL_BUS = "0000:0c:00.3"
 
 
 def _card(vendor, *drivers):
-    """For Hosts: the first functions of CARD and SERIAL_BUS, with ``drivers``"""
+    """
+    For Hosts: the first functions of CARD and SERIAL_BUS, with ``drivers``.
+    ``vendor`` is None when sysfs does not tell it.
+    """
 
     def prepare(build):
         classes = (0x030000, 0x040300, 0x0C0330, 0x0C8000)
         for number, driver in enumerate(drivers):
-            ids = (vendor, 0x0010 + number, classes[number])
-            build.pci([*CARD, SERIAL_BUS][number], *ids, driver=driver, group=21)
+            ids = (vendor or 0, 0x0010 + number, classes[number])
+            path = build.pci([*CARD, SERIAL_BUS][number], *ids, driver=driver, group=21)
+            if vendor is None:
+                build.remove(path + "/vendor")
 
     return prepare
 
@@ -2954,6 +2959,10 @@ def test_bluevm_hooks_check_guard_missing(hosts):
 CARD_IN_USE = (
     "The graphics card is in use by the host: PCI device %s is driven by the host driver %s (%s)."
 )
+LEFT_OUT = (
+    "win11 leaves the USB controller %s of its graphics card with the host (driver: %s), but a VM "
+    "can use the IOMMU group of the card only when the host uses nothing in it"
+)
 
 
 def test_bluevm_hooks_check_guard_in_use(hosts):
@@ -2966,18 +2975,63 @@ def test_bluevm_hooks_check_guard_in_use(hosts):
 
 @pytest.mark.parametrize(
     ("vendor", "driver", "advice"),
-    [(0x10DE, "nouveau", PORT_ADVICE), (0x1002, "amdgpu", MAKER_ADVICE)],
-    ids=["nvidia", "other"],
+    [
+        (0x10DE, "nouveau", PORT_ADVICE),
+        (0x1002, "amdgpu", MAKER_ADVICE),
+        (None, "nouveau", MAKER_ADVICE),
+    ],
+    ids=["nvidia", "other", "unknown"],
 )
 def test_bluevm_hooks_check_guard_in_use_for_good(hosts, vendor, driver, advice):
     # setup-vfio refuses the card because of its USB-C port or its maker, so
     # nobody is told to wait for a restart
     prepare = _card(vendor, driver, "snd_hda_intel", "xhci_hcd")
-    lines = [CARD_IN_USE % (CARD[0], driver, "no DRM nodes")]
+    lines = [CARD_IN_USE % (CARD[0], driver, "no DRM nodes"), LEFT_OUT % (CARD[2], "xhci_hcd")]
     found = _check_guard(hosts, prepare, _pci(CARD[0]))
     assert found == (ERROR, lines, [advice])
     found = _check_guard(hosts, prepare, _pci(CARD[0], "yes"))
     assert found == (ERROR, lines + [_managed_text(CARD[0])], [advice])
+
+
+BOOT_DISPLAY = "PCI device %s is the boot display of the host and must stay with the host."
+FIRMWARE_ADVICE = "Make the integrated graphics the primary display in the firmware settings."
+
+
+def _boot_display(bdf, prepare):
+    """For Hosts: ``prepare``, and the firmware shows its picture on the card ``bdf``"""
+
+    def prepared(build):
+        prepare(build)
+        for card in (IGPU, bdf):
+            build.write(build.devpaths[card] + "/boot_vga", "1\n" if card == bdf else "0\n")
+
+    return prepared
+
+
+def test_bluevm_hooks_check_guard_boot_display(hosts):
+    # The firmware can take the card of the VM, for example after a CMOS
+    # reset. Its settings are the way out then, as check 5 says.
+    card = (_pci(RTX), _pci(RTX_AUDIO))
+    prepare = _boot_display(RTX, _on_vfio)
+    found = _check_guard(hosts, prepare, *card)
+    assert found == (ERROR, [BOOT_DISPLAY % RTX], [FIRMWARE_ADVICE])
+    results = vfio.check_gpu_binding(hosts.reference(prepare, fresh=False), None)
+    [advice] = [result.advice for result in results if "primary display" in result.title]
+    assert advice.startswith(FIRMWARE_ADVICE)
+    # What else is wrong with the card gets its own advice
+    found = _check_guard(hosts, _boot_display(RTX, _on_host), *card)
+    lines = [BOOT_DISPLAY % RTX, REFUSES % (RTX_AUDIO, "snd_hda_intel")]
+    assert found == (ERROR, lines, [FIRMWARE_ADVICE, SLOT_ADVICE])
+    # No setting helps a card that blueVM cannot give to a VM: one with a
+    # USB-C port (S7R-02), the graphics of the host, one of an unknown maker
+    port = LEFT_OUT % (CARD[2], "xhci_hcd")
+    for bdf, prepare, more, advice in (
+        (CARD[0], _card(0x10DE, "nouveau", "snd_hda_intel", "xhci_hcd"), [port], PORT_ADVICE),
+        (IGPU, _on_vfio, [], TAKE_OUT),
+        (CARD[0], _card(None, "nouveau"), [], TAKE_OUT),
+    ):
+        found = _check_guard(hosts, _boot_display(bdf, prepare), _pci(bdf))
+        assert found == (ERROR, [BOOT_DISPLAY % bdf] + more, [advice])
 
 
 def test_bluevm_hooks_check_guard_share(hosts):
@@ -3059,12 +3113,6 @@ def test_bluevm_hooks_check_guard_usb_c(hosts, vendor, advice):
     assert _check_guard(hosts, ready, *[_pci(bdf) for bdf in CARD]) == (OK, [PASSES], [])
     found = _check_guard(hosts, ready, *[_pci(bdf, "yes") for bdf in CARD])
     assert found == (WARNING, [_managed_text(display, audio)], [MANAGED_ADVICE])
-
-
-LEFT_OUT = (
-    "win11 leaves the USB controller %s of its graphics card with the host (driver: %s), but a VM "
-    "can use the IOMMU group of the card only when the host uses nothing in it"
-)
 
 
 @pytest.mark.parametrize("driver", ["xhci_hcd", None])

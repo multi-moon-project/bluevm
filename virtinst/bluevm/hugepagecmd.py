@@ -130,8 +130,9 @@ HOOK_CODE_TEXT = {
         "(%(error)s). A restart of the computer frees them."
     ),
     "boot-vga": lambda: _(
-        "PCI device %(bdf)s is the boot display of the host and must stay with the host. Give the "
-        "VM the other graphics card."
+        "PCI device %(bdf)s is the boot display of the host and must stay with the host. Make the "
+        "integrated graphics the primary display in the firmware settings, and give the VM only an "
+        "NVIDIA card."
     ),
     "gpu-in-use-by-host": lambda: _(
         "The graphics card is in use by the host: PCI device %(bdf)s is driven by the host driver "

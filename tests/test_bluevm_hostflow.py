@@ -981,7 +981,7 @@ def _part_e(pc):
     # 1, and with the least memory that part D names for a start
     pc.build.meminfo(pc.build.MEMORY_KIB, BUSY_KIB)
     refused = pc.vms.start(VM)
-    _says(refused, "needs 18.6 GiB of free memory to start", "hugepages alloc --gib 16")
+    _says(refused, "needs 18.7 GiB of free memory to start", "hugepages alloc --gib 16")
     _says(pc.vms.journal[-2], "low-memory")
     assert (pc.pool(), pc.ledgers()) == (0, [])
     enough = re.search("when it shows less than ([0-9]+) kB", _checklist()).group(1)
@@ -1751,7 +1751,7 @@ def test_bluevm_hostflow_pages(path):
     pc.build.meminfo(pc.build.MEMORY_KIB, 17 * GIB_KIB)
     out = pc.run("hugepages", "alloc", "--profile", "balanced", wanted=REFUSED, answer="y")
     assert "(low-memory)" in out
-    assert "needs 18.6 GiB of free memory" in pc.vms.start(VM)
+    assert "needs 18.7 GiB of free memory" in pc.vms.start(VM)
     assert pc.vms.journal[-2].endswith("(low-memory)")
     assert (pc.pool(), pc.ledgers()) == (0, [])
 

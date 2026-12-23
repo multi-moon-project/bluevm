@@ -1424,6 +1424,8 @@ class _DomainGuard:
             bdf = error.fields.get("bdf") or source.removeprefix("PCI device ")
             if error.code in _GPU_IN_USE:
                 advice = self._bind_advice(names, bdf, cards)
+            elif error.code == "boot-vga":
+                advice = self._boot_advice(names, bdf, cards)
             elif error.code == "host-boot-share":
                 advice = _("Share it read-only, or take the share out of the VM: '%(edit)s'")
                 advice %= names
@@ -1505,6 +1507,16 @@ class _DomainGuard:
                 )
                 values = dict(names, bdf=bdf, driver=printable(self.function(bdf)["driver"]))
                 found.add(STATUS_WARNING, text % values, self._take_card_out(names, reason))
+
+    def _boot_advice(self, names, bdf, cards):
+        """What to do about the graphics card ``bdf`` that is the boot display"""
+        if self.function(bdf)["vendor"] != VENDOR_NVIDIA:
+            return _take_out(names)
+        reason = cards.get(_slot(bdf))
+        if reason:
+            # First what the user cannot change, as in the wizard
+            return self._take_card_out(names, reason)
+        return _("Make the integrated graphics the primary display in the firmware settings.")
 
     def _managed(self, found, names, domain, cards):
         """Add the graphics cards that libvirt may take from their host driver"""
