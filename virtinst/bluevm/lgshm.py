@@ -10,8 +10,8 @@ a VM and for this user.
 The file holds pictures of the Windows desktop, so nothing here opens it:
 the facts come from its inode and its extended attributes, which every user
 may read. It lies in a directory where every user may create files, so a
-link, a file of another account and an ACL are expected, and each of them
-has its own state.
+link, a file of another account and an ACL are expected: the first two have
+a state of their own, and a file with an ACL never counts as prepared.
 
 The root process of bluevm-host imports this module: it uses the standard
 library, hostfs and hostinspect only. It has no text for the user.
@@ -85,8 +85,8 @@ class ShmFacts:
     label: the SELinux context, None without one
     has_acl: the file has a POSIX ACL. The group bits of ``mode`` are then
         its mask, not the rights of the group.
-    user_rw: this user has the rights to open it for reading and writing;
-        root always has them
+    user_rw: this user has the rights to open it for reading and writing,
+        as root always has. False when it is no regular file.
     enforcing: SELinux is enforcing, or its state cannot be read
     """
 
@@ -138,8 +138,8 @@ def _attribute(hostfs, name):
 
 def read_shm_facts(hostfs):
     """
-    The ShmFacts of the file below ``hostfs``. This opens nothing and needs
-    no rights on the file.
+    The ShmFacts of the file below ``hostfs``. This never opens the file and
+    needs no rights on it.
     """
     enforcing = hostinspect.selinux_state(hostfs) == "enforcing"
     try:
@@ -258,9 +258,8 @@ def is_prepared(facts, file_uid, file_gid):
 def shm_state(facts, needed_bytes, ids):
     """
     The state of the file, one of STATES: the first one that applies, so
-    that a file which keeps the VM from starting is never taken for one
-    that only needs a warning. ``needed_bytes`` is the size of the VM's own
-    shmem device.
+    that a warning never hides what is known to keep the VM from starting.
+    ``needed_bytes`` is the size of the VM's own shmem device.
     """
     if facts.exists is False:
         return STATE_MISSING

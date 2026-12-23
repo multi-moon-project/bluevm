@@ -1397,12 +1397,13 @@ section 6.1 and FASE4 section 12.1 apply, with no skips.
 
 ### 11.1 Pure tests
 
-**`tests/test_bluevm_lgshm.py` (L1).** `..._constants_match_profile`, `..._read_never_opens` (a `HostFS` whose
-`read_bytes` and `read_text` fail for the path), `..._state_table` (every row of section 4.3 and each
-neighbour: size equal, one byte less, larger; mode 0660, 0664, 0644, 0600), `..._state_order` (two problems at
-once: the blocking one wins), `..._state_no_qemu` (QEMU as owner, by its main group, by a further group, as
-"others", with an ACL, unknown), `..._state_foreign` (another account's file with mode 0660, an ACL and the
-right label is a warning; the same file with its own group and no ACL blocks), `..._is_prepared_strict` (each
+**`tests/test_bluevm_lgshm.py` (L1).** `..._constants_match_profile` (also the texts of `SETUP_COMMAND` and
+`KNOWN_VERSION`), `..._read_never_opens` (a `HostFS` whose `read_bytes` and `read_text` fail for the path),
+`..._state_table` (every row of section 4.3 and each neighbour: size equal, one byte less, larger; mode 0660,
+0664, 0644, 0600), `..._state_order` (two problems at once: the blocking one wins), `..._state_no_qemu` (QEMU as
+owner, by its main group, by a further group, as "others", as root; with an ACL or an unknown account the rows
+after `no-qemu` decide), `..._state_foreign` (another account's file with mode 0660, an ACL and the right label
+is a warning; the same file with its own group and no ACL blocks), `..._is_prepared_strict` (each
 single difference alone: owner root, another group, 0664, an ACL, two names, another label, categories),
 `..._others_can_see`, `..._owner_name` (a name, and a uid without an account), `..._local_ids`,
 `..._selinux_unreadable_is_enforcing`. The lookups of users and groups are replaced in tests. In
@@ -2403,8 +2404,9 @@ The tests about the rules of B7 pass unchanged. These others change:
   (`..._other_versions_are_unknown`), and `..._argv_never_has` allows the options of each table.
 - `test_bluevm_lgshm.py`, `..._others_can_see`, and `test_bluevm_provisioning.py`, `..._gate_others_can_see`:
   the sentence also for QEMU's own 0644 file and for a missing one, never for the prepared file.
-- Every pinned text that names `KNOWN_VERSION` or that section 20.4 changes: `test_bluevm_provisioning.py`,
-  `test_bluevm_setup_ui.py`, `test_bluevm_screen_ui.py`, `test_bluevm_wizard_ui.py`.
+- `KNOWN_VERSION` itself in `test_bluevm_lgshm.py`, `..._constants_match_profile`, and every pinned text that
+  names it or that section 20.4 changes: `test_bluevm_provisioning.py`, `test_bluevm_setup_ui.py`,
+  `test_bluevm_screen_ui.py`, `test_bluevm_wizard_ui.py`.
 
 The files join those of section 11.6, whole and unchanged. The runs used the user `tester`, a VM called
 `vmtest` and a made-up UUID; the only text from the reference PC is the name of its processor. L2c searches

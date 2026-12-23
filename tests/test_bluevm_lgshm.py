@@ -133,6 +133,9 @@ def test_bluevm_lgshm_constants_match_profile():
     _user, _role, label_type, level = lgshm.SHM_LABEL.split(":")
     assert label_type not in lgshm.LABELS_QEMU_CANNOT_OPEN
     assert level == "s0"
+    # What the texts tell the user to type, and which release to build
+    assert lgshm.SETUP_COMMAND == "sudo bluevm-host setup-looking-glass"
+    assert lgshm.KNOWN_VERSION == "B7"
     # The start gate, the Setup tab and the VM screen know the states by name
     assert lgshm.STATES == (
         "missing",
@@ -428,6 +431,9 @@ def test_bluevm_lgshm_local_ids(accounts):
     assert lgshm.local_ids(("gone", 4711)) == unknown
     # QEMU as root is known, although the number is 0
     assert lgshm.local_ids(("root", 0)) == dataclasses.replace(IDS, qemu_uid=0, qemu_gids=(0,))
+    # The numbers of an account and of its main group can differ
+    accounts.users["qemu"] = (QEMU, KVM, [QEMU])
+    assert lgshm.local_ids(("qemu", QEMU)) == dataclasses.replace(IDS, qemu_gids=(KVM, QEMU))
     # A computer without the user, then also without the group
     del accounts.users["qemu"]
     assert lgshm.local_ids(("root", 0)) == lgshm.ShmIds(None, WHEEL, 0, (0,), USER)
@@ -552,8 +558,19 @@ def test_bluevm_lgshm_state_no_qemu():
             assert (_state(facts) == "no-qemu") is refused, (uid, gid, oct(mode))
             # An ACL can give QEMU rights that the mode does not show, and
             # nothing is said about an account that nobody knows
-            assert _state(facts, has_acl=True) != "no-qemu"
+            assert _state(facts, has_acl=True) == "unprepared"
             assert _state(facts, ids=unknown) != "no-qemu"
+    # An unknown account changes no other state
+    for expected, facts in [
+        ("prepared", PREPARED),
+        ("no-user", dataclasses.replace(PREPARED, user_rw=False)),
+        ("foreign", FOREIGN),
+        ("unprepared", QEMU_MADE),
+    ]:
+        assert _state(facts, ids=unknown) == expected
+    # QEMU as root is a known account, although the number is 0
+    root = dataclasses.replace(IDS, qemu_uid=0, qemu_gids=(0,))
+    assert _state(PREPARED, ids=root) == "no-qemu"
 
 
 def test_bluevm_lgshm_state_foreign():
