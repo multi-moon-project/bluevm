@@ -119,6 +119,16 @@ _BLS_ENTRIES = "/boot/loader/entries"
 _UKI_DIR = "/boot/efi/EFI/Linux"
 _KERNEL_PREFIX = "vmlinuz-"
 _RESCUE_PREFIX = "0-rescue-"
+
+# The x86 boot protocol (Documentation/arch/x86/boot.rst of Linux): a magic
+# number, and a u16 that says where the text with the version starts, counted
+# from the second sector. The text can end behind the u16's range.
+_BOOT_MAGIC = b"HdrS"
+_BOOT_MAGIC_AT = 0x202
+_VERSION_FIELD_AT = 0x20E
+_SECOND_SECTOR = 0x200
+_VERSION_BYTES = 256
+_KERNEL_HEAD_BYTES = _SECOND_SECTOR + 0xFFFF + _VERSION_BYTES
 _SECURE_BOOT_VARIABLE = "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c"
 _CONTAINER_MARKERS = (
     "/run/.containerenv",
@@ -570,16 +580,30 @@ class BootEntry:
 class RescueEntry:
     """
     The rescue kernel: its path, whether its own initramfs image exists,
-    and the id of the boot entry that starts it (None when no entry does,
-    or without root).
+    the id of the boot entry that starts it (None when no entry does, or
+    without root), and the version of the kernel that it is a copy of (None
+    when its header does not say). ``modules_exist`` tells whether that
+    kernel is still installed.
     """
 
-    __slots__ = ("kernel", "image_exists", "entry_id")
+    __slots__ = ("kernel", "image_exists", "entry_id", "kver", "modules_exist")
 
-    def __init__(self, kernel, image_exists, entry_id):
+    def __init__(self, kernel, image_exists, entry_id, kver=None, modules_exist=False):
         self.kernel = kernel
         self.image_exists = image_exists
         self.entry_id = entry_id
+        self.kver = kver
+        self.modules_exist = modules_exist
+
+    @property
+    def starts(self):
+        """
+        True when the entry can start the computer. Its image holds the
+        drivers for the disk only: without the modules of its kernel
+        /boot/efi cannot be mounted, and Fedora ends in emergency mode with a
+        locked root account.
+        """
+        return self.image_exists and self.modules_exist
 
 
 class KernelImage:
@@ -741,13 +765,15 @@ def _image_stat(hostfs, hostpath):
     return st if stat.S_ISREG(st.st_mode) else None
 
 
+def _modules_dep(kver):
+    return "/lib/modules/%s/modules.dep" % kver
+
+
 def kernel_present(hostfs, kver):
     """True when the kernel ``kver`` is installed: its modules and its image in /boot"""
     if not valid_kver(kver):
         return False
-    return hostfs.exists("/lib/modules/%s/modules.dep" % kver) and hostfs.exists(
-        "/boot/vmlinuz-" + kver
-    )
+    return hostfs.exists(_modules_dep(kver)) and hostfs.exists("/boot/vmlinuz-" + kver)
 
 
 def _boot_kvers(hostfs, rescue=False):
@@ -787,14 +813,41 @@ def installed_kernels(hostfs):
     return [kernel for _mtime, _key, kernel in found]
 
 
+def _header_kver(hostfs, hostpath):
+    """
+    The version that the kernel image ``hostpath`` gives in its header, the
+    first word of a text such as "6.18.1-300.fc45.x86_64 (mockbuild@...) #1
+    SMP ...", or None
+    """
+    try:
+        head = hostfs.read_bytes(hostpath, _KERNEL_HEAD_BYTES)
+    except OSError as e:
+        log.debug("Could not read the header of %s: %s", hostpath, e)
+        return None
+    field = int.from_bytes(head[_VERSION_FIELD_AT : _VERSION_FIELD_AT + 2], "little")
+    if not head.startswith(_BOOT_MAGIC, _BOOT_MAGIC_AT) or not field:
+        log.debug("The header of %s has no version", hostpath)
+        return None
+    start = _SECOND_SECTOR + field
+    text = head[start : start + _VERSION_BYTES].split(b"\0", 1)[0].decode("ascii", "replace")
+    kver = (text.split() or [""])[0]
+    if not valid_kver(kver):
+        _skipped("the header of " + hostpath, kver)
+        return None
+    return kver
+
+
 def rescue_entries(hostfs, entries):
     """The RescueEntry of every rescue kernel in /boot; ``entries`` are the boot entries or None"""
     found = []
-    for kver in _boot_kvers(hostfs, rescue=True):
-        kernel = "/boot/vmlinuz-" + kver
+    for name in _boot_kvers(hostfs, rescue=True):
+        kernel = "/boot/vmlinuz-" + name
         ids = [entry.entry_id for entry in entries or () if entry.kernel == kernel]
-        image = _image_stat(hostfs, "/boot/initramfs-%s.img" % kver)
-        found.append(RescueEntry(kernel, image is not None, ids[0] if ids else None))
+        image = _image_stat(hostfs, "/boot/initramfs-%s.img" % name)
+        kver = _header_kver(hostfs, kernel)
+        modules = kver is not None and hostfs.exists(_modules_dep(kver))
+        rescue = RescueEntry(kernel, image is not None, ids[0] if ids else None, kver, modules)
+        found.append(rescue)
     return found
 
 
@@ -803,7 +856,7 @@ def _rescue_entry(hostfs, entries):
     # max() keeps the first of equal ones, and /boot is listed in name order
     return max(
         rescue_entries(hostfs, entries),
-        key=lambda rescue: (rescue.entry_id is not None, rescue.image_exists),
+        key=lambda rescue: (rescue.entry_id is not None, rescue.starts, rescue.image_exists),
         default=None,
     )
 

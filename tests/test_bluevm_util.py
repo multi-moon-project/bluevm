@@ -1450,6 +1450,8 @@ def test_bluevm_hostfs_deny_kinds(tmp_path):
     assert stat.S_ISREG(hostfs.lstat("/boot/initramfs-6.1.img").st_mode)
     assert hostfs.resolve("/links/image") == "/boot/initramfs-6.1.img"
     assert hostfs.read_bytes("/boot/vmlinuz-6.1") == b"kernel"
+    assert hostfs.read_bytes("/boot/vmlinuz-6.1", 3) == b"ker"
+    assert hostfs.read_bytes("/boot/vmlinuz-6.1", 300) == b"kernel"
     assert hostfs.read_bytes("/boot/sub/initramfs-6.1.img") == b"nested"
     assert hostfs.read_bytes("/proc/42/environ") == b"A=1\0"
     for hostpath in ("/boot/vmlinuz-6.1", "/boot/sub/initramfs-6.1.img", "/proc/42/environ"):

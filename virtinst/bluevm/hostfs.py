@@ -625,14 +625,15 @@ class HostFS:
     # Strict read methods   #
     #########################
 
-    def read_bytes(self, hostpath):
+    def read_bytes(self, hostpath, limit=None):
         """
-        Return the content of a file as bytes. Raise OSError when it cannot
-        be read, PermissionError among them, unlike read_text().
+        Return the content of a file as bytes, with ``limit`` only that many
+        from its start. Raise OSError when it cannot be read, PermissionError
+        among them, unlike read_text().
         """
         self._check_use(hostpath, "read")
         with open(self._follow(hostpath), "rb") as f:
-            return f.read()
+            return f.read(limit)
 
     def lstat(self, hostpath):
         """

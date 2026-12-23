@@ -1216,6 +1216,15 @@ FAKE_TOOL_SCRIPT = "#!/nonexistent/bluevm-fake-tool\n# fake %s\nexit 1\n"
 TOOL_LINKS = {"restorecon": "setfiles", "modprobe": "kmod"}
 
 
+def kernel_head(kver, start=0x300):
+    """The start of an x86 kernel image; its setup header has the version text at ``start``"""
+    head = bytearray(start)
+    head[0x202:0x206] = b"HdrS"
+    head[0x20E:0x210] = (start - 0x200).to_bytes(2, "little")
+    text = " (mockbuild@example.com) (gcc (GCC) 16.1.1) #1 SMP PREEMPT_DYNAMIC\0"
+    return bytes(head) + (kver + text).encode() + bytes(64)
+
+
 class SysfsBuilder:
     """
     Builds a fake host tree. Every symlink target is relative; every file
@@ -1610,9 +1619,11 @@ class SysfsBuilder:
         for path in paths:
             os.utime(self.local(path), (mtime, mtime), follow_symlinks=False)
 
-    def rescue(self, image=True):
+    def rescue(self, image=True, kver=None):
+        """The rescue kernel, a copy of ``kver``: without it, of the kernel that came first"""
         self.mkdir("/boot")
-        self.write("/boot/vmlinuz-0-rescue-" + MACHINE_ID, b"\x7fELF fake rescue", mode=0o755)
+        head = kernel_head(self.KERNELS[0] if kver is None else kver)
+        self.write("/boot/vmlinuz-0-rescue-" + MACHINE_ID, head, mode=0o755)
         if image:
             self.write("/boot/initramfs-0-rescue-%s.img" % MACHINE_ID, b"fake rescue", mode=0o600)
         self._boot_entry("0-rescue", "0-rescue-" + MACHINE_ID, self.BOOT_ARGS + " ", "")

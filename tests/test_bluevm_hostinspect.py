@@ -11,6 +11,7 @@ an unprivileged run gets the HostFS that denies the root-only paths.
 """
 
 import builtins
+import errno
 import inspect
 import logging
 import os
@@ -855,6 +856,108 @@ def test_bluevm_hostinspect_rescue(tmp_path):
     for name in ("/boot/vmlinuz-" + old, RESCUE_KERNEL):
         builder.remove(name)
     assert hostinspect.boot_snapshot(env).rescue is None
+
+
+@pytest.mark.parametrize("euid", [0, 1000])
+def test_bluevm_hostinspect_rescue_starts(tmp_path, euid):
+    # The rescue kernel is a copy of the kernel that was installed first.
+    # When dnf has removed that one, the entry ends in emergency mode
+    env, builder = _host(tmp_path, euid=euid)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kver, rescue.modules_exist, rescue.starts) == (OLDEST, True, True)
+    builder.remove("/boot/initramfs-%s.img" % RESCUE_KVER)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.image_exists, rescue.modules_exist, rescue.starts) == (False, True, False)
+
+    builder.rescue()
+    builder.remove("/usr/lib/modules/%s/modules.dep" % OLDEST)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kver, rescue.image_exists) == (OLDEST, True)
+    assert (rescue.modules_exist, rescue.starts) == (False, False)
+    # Made again by hand, from the running kernel
+    builder.rescue(kver=NEWEST)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kver, rescue.starts) == (NEWEST, True)
+
+
+def test_bluevm_hostinspect_rescue_prefers_one_that_starts(tmp_path):
+    # Neither has an entry; "0-rescue-0000" comes first in the directory
+    env, builder = _host(tmp_path)
+    builder.remove("/boot/loader/entries/%s.conf" % RESCUE_ID)
+    builder.write("/boot/vmlinuz-0-rescue-0000", fakes.kernel_head("6.1.0-1.fc45.x86_64"))
+    builder.write("/boot/initramfs-0-rescue-0000.img", "", mode=0o600)
+    assert hostinspect.boot_snapshot(env).rescue.kernel == RESCUE_KERNEL
+    # An entry counts more: the other cannot be chosen in the boot menu
+    builder.remove(RESCUE_KERNEL)
+    builder.rescue(kver="6.1.0-1.fc45.x86_64")
+    builder.write("/boot/vmlinuz-0-rescue-0000", fakes.kernel_head(NEWEST))
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kernel, rescue.starts) == (RESCUE_KERNEL, False)
+
+
+KERNEL_HEADS = {
+    "a text at the start of the second sector's range": (fakes.kernel_head(NEWEST, 0x210), NEWEST),
+    "a text that starts at the last place": (fakes.kernel_head(NEWEST, 0x200 + 0xFFFF), NEWEST),
+    "nothing behind the version": (fakes.kernel_head("")[:0x300] + NEWEST.encode(), NEWEST),
+    "an empty file": (b"", None),
+    "another kind of file": (b"\x7fELF" + bytes(0x10400), None),
+    "no magic number": (fakes.kernel_head(NEWEST).replace(b"HdrS", b"HdrT"), None),
+    "no place for the text": (
+        fakes.kernel_head(NEWEST)[:0x20E] + bytes(2) + fakes.kernel_head(NEWEST)[0x210:],
+        None,
+    ),
+    "a file that ends before the text": (fakes.kernel_head(NEWEST)[:0x300], None),
+    "a file that ends in the header": (fakes.kernel_head(NEWEST)[:0x20F], None),
+    "an empty text": (fakes.kernel_head(NEWEST)[:0x300] + b"\0" + NEWEST.encode(), None),
+    "a path": (fakes.kernel_head("../../tmp/x"), None),
+    "an option": (fakes.kernel_head("-r"), None),
+    "a control character": (fakes.kernel_head("6.18.1\x1b[2J"), None),
+    "no ASCII": (fakes.kernel_head("6.18.1\u00e9"), None),
+}
+
+
+@pytest.mark.parametrize("name", KERNEL_HEADS)
+def test_bluevm_hostinspect_rescue_header(tmp_path, caplog, name):
+    head, kver = KERNEL_HEADS[name]
+    env, builder = _host(tmp_path, euid=1000)
+    builder.write(RESCUE_KERNEL, head, mode=0o755)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kver, rescue.modules_exist, rescue.starts) == (kver, bool(kver), bool(kver))
+    assert rescue.image_exists
+    unusual = name in ("a path", "an option", "a control character", "no ASCII", "an empty text")
+    unusual = unusual or name == "a file that ends before the text"
+    warnings = _warnings(caplog)
+    assert len(warnings) == unusual
+    assert not unusual or "of the header of " + RESCUE_KERNEL in warnings[0]
+    assert "\x1b" not in "".join(warnings)
+
+
+def test_bluevm_hostinspect_rescue_header_read(tmp_path, monkeypatch):
+    # The real file has 19 MB: only its start is read, once per snapshot
+    env, builder = _host(tmp_path)
+    read = env.hostfs.read_bytes
+    seen = []
+
+    def read_bytes(hostpath, limit=None):
+        data = read(hostpath, limit)
+        if hostpath == RESCUE_KERNEL:
+            seen.append(len(data))
+        return data
+
+    monkeypatch.setattr(env.hostfs, "read_bytes", read_bytes)
+    builder.write(RESCUE_KERNEL, fakes.kernel_head(NEWEST) + bytes(1 << 20), mode=0o755)
+    assert hostinspect.boot_snapshot(env).rescue.kver == NEWEST
+    assert len(seen) == 1
+    assert seen[0] < 1 << 17
+
+    def failing(hostpath, limit=None):
+        if hostpath == RESCUE_KERNEL:
+            raise OSError(errno.EIO, os.strerror(errno.EIO), hostpath)
+        return read(hostpath, limit)
+
+    monkeypatch.setattr(env.hostfs, "read_bytes", failing)
+    rescue = hostinspect.boot_snapshot(env).rescue
+    assert (rescue.kver, rescue.modules_exist, rescue.starts) == (None, False, False)
 
 
 def test_bluevm_hostinspect_installed_kernels(tmp_path, caplog):
