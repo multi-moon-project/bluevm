@@ -2182,7 +2182,7 @@ def _pci_items(conn, guest, results, remote, hfs, created):
                 "start-hostdev:" + str(address),
                 hostcheck.STATUS_INFO,
                 _("PCI device %s") % str(address),
-                _("Not checked: blueVM cannot read the host's PCI devices here."),
+                _("blueVM cannot read the host's PCI devices here."),
             )
             for address, _managed in functions
         ]
@@ -2331,7 +2331,7 @@ def _hugepage_item(conn, guest, results, remote, hfs):
             "start-hugepages",
             hostcheck.STATUS_INFO,
             title,
-            _("Not checked: blueVM cannot read the free huge pages of the host."),
+            _("blueVM cannot read the free huge pages of the host."),
         )
     need = int(guest.memory or 0)
     free = status.available_pages * status.page_kib
@@ -2582,7 +2582,7 @@ def _media_items(conn, guest, record, remote, hfs):
                     check_id,
                     hostcheck.STATUS_INFO,
                     title,
-                    _("Not checked: blueVM cannot read the host's files here."),
+                    _("blueVM cannot read the host's files here."),
                 )
             )
     return items
@@ -3635,7 +3635,7 @@ def start_confirmation(guest, host_keeps_text, gate):
         details.append(
             _(
                 "If the remote host stops responding, use that host's own console and run "
-                "'virsh destroy %(vm)s' there. Write it down before the first start."
+                "'virsh -c %(uri)s destroy %(vm)s' there. Write it down before the first start."
             )
             % names
         )

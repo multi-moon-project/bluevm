@@ -5486,8 +5486,8 @@ def test_bluevm_provisioning_start_confirmation():
     assert confirmation.checkbox_required
     assert "keeps its own display, disks and input" in confirmation.checkbox
     assert (
-        "If the remote host stops responding, use that host's own console and run 'virsh destroy "
-        "win11-nvidia' there. Write it down before the first start."
+        "If the remote host stops responding, use that host's own console and run 'virsh -c "
+        "qemu:///system destroy win11-nvidia' there. Write it down before the first start."
     ) in confirmation.details
 
 
@@ -5523,7 +5523,7 @@ def test_bluevm_provisioning_start_confirmation_name(name, typed):
     """gui-6: the command has the name of the VM, or the UUID where virsh could misread it"""
     for variant, command in (
         (VARIANT_MAIN, "'virsh -c qemu:///system destroy %s'"),
-        (VARIANT_REMOTE, "'virsh destroy %s' there"),
+        (VARIANT_REMOTE, "'virsh -c qemu:///system destroy %s' there"),
     ):
         guest, _record = _install_guest(wizard_conn(variant))
         guest.name = name
@@ -5558,6 +5558,24 @@ def test_bluevm_provisioning_start_confirmation_advice():
         (recovery,) = [index for index, text in enumerate(details) if "virsh" in text]
         assert recovery == len(details) - 5
         assert details[-4].startswith("If the start fails, the VM stays shut off")
+
+
+def test_bluevm_provisioning_start_confirmation_unknown_host(monkeypatch):
+    """What blueVM cannot read of the host says "Not checked" once, not twice"""
+    monkeypatch.setattr(provisioning, "_hugepage_status", lambda *_args: None)
+    conn = wizard_conn()
+    vm = _define_vm(
+        conn, record=False, edit=lambda xml: _replace_once(xml, WINDOWS_ISO, "/isos/Win11.iso")
+    )
+    record = write_record(conn, vm.dom, new_record(vm.guest(), now=NOW), now=NOW)
+    gate = evaluate_start_gate(conn, vm.dom, vm.guest(), record, [])
+    lines = start_confirmation(vm.guest(), None, gate).details
+    assert [line for line in lines if "Not checked" in line] == [
+        "Not checked: PCI device 0000:01:00.0. blueVM cannot read the host's PCI devices here.",
+        "Not checked: PCI device 0000:01:00.1. blueVM cannot read the host's PCI devices here.",
+        "Not checked: Huge pages. blueVM cannot read the free huge pages of the host.",
+        "Not checked: DVD drive sda. blueVM cannot read the host's files here.",
+    ]
 
 
 def test_bluevm_provisioning_confirmations():
