@@ -31,6 +31,7 @@ import pytest
 
 from tests import bluevm_fakes as fakes
 from tests import test_bluevm_setupcheck as checks
+from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from virtinst.bluevm import bootargs, hostcli, hostinspect, hostrun, hostwrite, txn
 
@@ -1066,6 +1067,37 @@ def test_bluevm_bootargs_unknown_default_entry():
     assert bootargs.plan_setup_iommu(snapshot).changes
 
 
+def _undo_table():
+    """{(added, given back): the command to undo it} of the guide's appendix"""
+    path = os.path.join(utils.TOPDIR, "docs/BLUEVM-HOST-LAMPIRAN.md")
+    with open(path, encoding="utf-8") as f:
+        rows = re.findall(r"(?m)^\| (.+?) \| (.+?) \| `(.+? grubby .+)` \|$", f.read())
+    table = {tuple(re.sub("[`–]", "", cell) for cell in row[:2]): row[2] for row in rows}
+    assert len(table) == len(rows) > 10
+    return table
+
+
+def test_bluevm_bootargs_undo_table():
+    # The guide's table is for a host without bluevm-host: it has each change
+    # that the planner can make, no other one, and the command that "history"
+    # shows for it (S4N-4)
+    words = {
+        "amd": (("", "amd_iommu=off"), ("", "iommu=off", PT)),
+        "intel": (("", ON, OFF, IGFX_OFF, ON_IGFX_OFF), ("", "iommu=off", PT)),
+    }
+    made = {}
+    for vendor, choices in words.items():
+        for *args, iommu_pt, groups in itertools.product(*choices, (False, True), (0, 9)):
+            line = " ".join(["quiet", *args])
+            snapshot = _snapshot(vendor, line, line, line, entries=[line], group_count=groups)
+            plan = bootargs.plan_setup_iommu(snapshot, iommu_pt)
+            if not plan.refusals and plan.changes:
+                step = _only(plan.steps)
+                added, given_back = " ".join(step.add), " ".join(step.given_back)
+                made[added, given_back] = "cd / && " + _shown(_options("ALL", added, given_back))
+    assert made == _undo_table()
+
+
 def _random_args(rng, vendor):
     """Some kernel arguments, most of them about an IOMMU"""
     words = [
@@ -1106,6 +1138,7 @@ def test_bluevm_bootargs_tokens():
         "replaced": {OFF, IGFX_OFF},
     }
     assert "amd_iommu=on" not in set().union(*sets.values())
+    table = _undo_table()
     decided = set()
     for _number in range(20000):
         vendor = rng.choice(("amd", "amd", "intel", "intel", "intel", "other"))
@@ -1147,6 +1180,7 @@ def test_bluevm_bootargs_tokens():
             assert "amd_iommu=on" not in change.summary
             assert (PT in params["add"]) <= iommu_pt
             given_back = params["remove"] + params["replaced"]
+            assert (" ".join(params["add"]), " ".join(given_back)) in table
             lists = [places[0], places[1], *(entries or ())]
             for text in [text for text in lists if text is not None] + [places[2]] * bool(
                 places[2]

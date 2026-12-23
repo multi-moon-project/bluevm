@@ -5723,7 +5723,7 @@ def test_bluevm_txn_history_of_others(hosts, ops):
     assert lines[index + 1 : index + 5] == [
         "0. test-recovery: undone",
         "   Recovery: Remove a\\x1b",
-        "   Undo by hand: sudo grubby --update-kernel=ALL '--args=a b'",
+        "   Undo by hand: cd / && sudo grubby --update-kernel=ALL '--args=a b'",
         "   Entry 1: gone",
     ]
     # An invalid one: why, and which files are there; there is no record to show

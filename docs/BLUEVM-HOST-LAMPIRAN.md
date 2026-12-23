@@ -59,25 +59,25 @@ Selama `bluevm-host` masih ada, `sudo bluevm-host history TXID` menampilkan peri
 
 | Ditambah | Dihapus atau diganti | Perintah untuk membatalkannya |
 |---|---|---|
-| – | `amd_iommu=off` | `sudo grubby --update-kernel=ALL --args="amd_iommu=off"` |
-| – | `iommu=off` | `sudo grubby --update-kernel=ALL --args="iommu=off"` |
-| – | `amd_iommu=off iommu=off` | `sudo grubby --update-kernel=ALL --args="amd_iommu=off iommu=off"` |
-| `iommu=pt` | – | `sudo grubby --update-kernel=ALL --remove-args="iommu=pt"` |
-| `iommu=pt` | `amd_iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="amd_iommu=off"` |
-| `iommu=pt` | `iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="iommu=off"` |
-| `iommu=pt` | `amd_iommu=off iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="amd_iommu=off iommu=off"` |
-| `intel_iommu=on` | – | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on"` |
-| `intel_iommu=on` | `iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="iommu=off"` |
-| `intel_iommu=on` | `intel_iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="intel_iommu=off"` |
-| `intel_iommu=on` | `iommu=off intel_iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="iommu=off intel_iommu=off"` |
-| `intel_iommu=on,igfx_off` | `intel_iommu=igfx_off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off" --args="intel_iommu=igfx_off"` |
-| `intel_iommu=on,igfx_off` | `iommu=off intel_iommu=igfx_off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off" --args="iommu=off intel_iommu=igfx_off"` |
-| `intel_iommu=on iommu=pt` | – | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt"` |
-| `intel_iommu=on iommu=pt` | `iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="iommu=off"` |
-| `intel_iommu=on iommu=pt` | `intel_iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="intel_iommu=off"` |
-| `intel_iommu=on iommu=pt` | `iommu=off intel_iommu=off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="iommu=off intel_iommu=off"` |
-| `intel_iommu=on,igfx_off iommu=pt` | `intel_iommu=igfx_off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off iommu=pt" --args="intel_iommu=igfx_off"` |
-| `intel_iommu=on,igfx_off iommu=pt` | `iommu=off intel_iommu=igfx_off` | `sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off iommu=pt" --args="iommu=off intel_iommu=igfx_off"` |
+| – | `amd_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --args="amd_iommu=off"` |
+| – | `iommu=off` | `cd / && sudo grubby --update-kernel=ALL --args="iommu=off"` |
+| – | `amd_iommu=off iommu=off` | `cd / && sudo grubby --update-kernel=ALL --args="amd_iommu=off iommu=off"` |
+| `iommu=pt` | – | `cd / && sudo grubby --update-kernel=ALL --remove-args="iommu=pt"` |
+| `iommu=pt` | `amd_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="amd_iommu=off"` |
+| `iommu=pt` | `iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="iommu=off"` |
+| `iommu=pt` | `amd_iommu=off iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="iommu=pt" --args="amd_iommu=off iommu=off"` |
+| `intel_iommu=on` | – | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on"` |
+| `intel_iommu=on` | `iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="iommu=off"` |
+| `intel_iommu=on` | `intel_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="intel_iommu=off"` |
+| `intel_iommu=on` | `iommu=off intel_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on" --args="iommu=off intel_iommu=off"` |
+| `intel_iommu=on,igfx_off` | `intel_iommu=igfx_off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off" --args="intel_iommu=igfx_off"` |
+| `intel_iommu=on,igfx_off` | `iommu=off intel_iommu=igfx_off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off" --args="iommu=off intel_iommu=igfx_off"` |
+| `intel_iommu=on iommu=pt` | – | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt"` |
+| `intel_iommu=on iommu=pt` | `iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="iommu=off"` |
+| `intel_iommu=on iommu=pt` | `intel_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="intel_iommu=off"` |
+| `intel_iommu=on iommu=pt` | `iommu=off intel_iommu=off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on iommu=pt" --args="iommu=off intel_iommu=off"` |
+| `intel_iommu=on,igfx_off iommu=pt` | `intel_iommu=igfx_off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off iommu=pt" --args="intel_iommu=igfx_off"` |
+| `intel_iommu=on,igfx_off iommu=pt` | `iommu=off intel_iommu=igfx_off` | `cd / && sudo grubby --update-kernel=ALL --remove-args="intel_iommu=on,igfx_off iommu=pt" --args="iommu=off intel_iommu=igfx_off"` |
 
 Kalau file `/etc/kernel/cmdline` belum ada sebelum `setup-iommu` dijalankan, hapus juga file itu. Kalau dulu sudah ada, seperti di PC Anda, atau Anda tidak yakin, jangan dihapus.
 

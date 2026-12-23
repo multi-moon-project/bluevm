@@ -218,7 +218,9 @@ def _step_lines(step, txdir):
     if recovery.get("inverse"):
         inverse = recovery["inverse"]
         command = inverse if isinstance(inverse, str) else shlex.join(inverse)
-        lines.append("   " + _("Undo by hand: %s") % printable("sudo " + command))
+        # Always from /, for bootargs.typed_command() looks at the arguments
+        # of now, and a record does not have them
+        lines.append("   " + _("Undo by hand: %s") % printable("cd / && sudo " + command))
     return lines + ["   " + printable(line) for line in step.history_lines()]
 
 

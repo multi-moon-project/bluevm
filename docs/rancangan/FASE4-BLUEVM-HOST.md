@@ -3191,7 +3191,7 @@ The check of these fixes, on the same day, found eight more points. All were rig
 
 ### 19.12 The kernel arguments of setup-iommu (S4)
 
-S4-1 to S4-13 were decided after the trial of the real grubby and made together with the code, S4-14 to S4-28 after the independent review of the slice (its findings F1 to F16). Sections 4.1, 4.2 (#3 and #4), 5.2, 5.4, 6.1, 12.2, 12.3, 13 and 18 have the new text. The rows S4R-1 to RESTORECON are from the second review (23 December 2026), which ran a confined copy of Fedora's grubby script on fake roots; it found the 16 findings of the first one closed. The rows after them are from the check of its fixes on the same day. S4N-4 is about the text of `history TXID` (section 6.5) and is not decided here.
+S4-1 to S4-13 were decided after the trial of the real grubby and made together with the code, S4-14 to S4-28 after the independent review of the slice (its findings F1 to F16). Sections 4.1, 4.2 (#3 and #4), 5.2, 5.4, 6.1, 12.2, 12.3, 13 and 18 have the new text. The rows S4R-1 to RESTORECON are from the second review (23 December 2026), which ran a confined copy of Fedora's grubby script on fake roots; it found the 16 findings of the first one closed. The rows after them are from the check of its fixes on the same day.
 
 | ID | Severity | Sections | Fix |
 |---|---|---|---|
@@ -3233,6 +3233,7 @@ S4-1 to S4-13 were decided after the trial of the real grubby and made together 
 | S4N-1 | minor | §6.1 inspect, order; §12.3 | Below `entries-differ` or `rescue-default` in place of "restart pending", the plan still said "Restart to apply the kernel parameters", although no restart does that, and check #4 said so. No plan with a refusal has this note now, also not the one for `iommu=pt` and not beside a general refusal or an open record. |
 | S4N-2 | minor | §5.5 labels; §12.3 | `remove-vfio` and a `setup-vfio` that only builds images began without `restorecon`. When dracut failed then, no backup could come back: after `remove-vfio` both configuration files were gone, and an image too when it was dracut's rename that failed. An image that dracut builds counts as a change that needs `restorecon` now, in a rollback too. |
 | S4N-3 | nit | §5.5 labels; §12.3 | The refusal was not exact beside an undo that had stopped half way. It came for a hook that was gone already, although the rollback had nothing left to label, and it did not come for an image that was back without its label. An "Already undone" file or image counts exactly when it exists. |
+| S4N-4 | nit | §6.5; §11.6; §12.3 | S4R-4 left out the command below "Undo by hand" in `history TXID` and the table of the appendix. Both start with `cd / && ` always, because neither knows the arguments of now. A test makes every change that the planner can produce and compares it with the table. |
 | S4N-5 | nit | §3.6; §12.3 | Below a refused `remove-vfio`, "Restart required." read like something to do now. The heading above the notes is "Nothing was changed. About these changes:" instead of "About these changes:". |
 | S4N-6 | nit | §12.3 | No test had an argument with three double quotes, so a check for exactly one of them would not have been noticed. |
 
