@@ -3865,6 +3865,7 @@ def test_bluevm_ui_stand_in_workers(monkeypatch):
             "read_record",
         },
         "virtinst.bluevm.wizard": {
+            "refresh_pools",
             "gather_host_facts",
             "check_page",
             "build_preview",
