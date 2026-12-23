@@ -3201,7 +3201,9 @@ def _binding_result(host, slot):
     lines += _default_error_lines(host)
     if placed and txn.restart_pending([entry], hostinspect.boot_time(host.env.hostfs)):
         title = _("Restart to apply the early binding of %(bdf)s") % {"bdf": slot.address}
-        return slot.result(STATUS_WARNING, title, lines, _("Restart the computer."))
+        # Not with one half of another change
+        advice = " ".join(_unfinished_first(host) + [_("Restart the computer.")])
+        return slot.result(STATUS_WARNING, title, lines, advice)
 
     cause = _find_cause(host, slot)
     lines.append(cause.text)

@@ -4705,6 +4705,8 @@ def test_bluevm_ui_fix_commands(monkeypatch):
     assert "The change %s was not finished when the Host Check looked." % _TXID in texts[1]
     # The journal cannot tell a change that still runs from one that broke off
     assert "If bluevm-host is still running, wait until it has finished." in texts[1]
+    # What works until then is in the result of the page
+    assert texts[1].endswith("If it was interrupted, this undoes what it has changed.")
     assert "after the next restart" in texts[2]
     assert "holds the graphics card 0000:0a:00.1: " in texts[3]
 

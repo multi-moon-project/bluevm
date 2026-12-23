@@ -2406,6 +2406,33 @@ def test_bluevm_hooks_check_hook_foreign_and_package(hosts):
     assert package[2:] == ("Install blueVM again.", None, False)
 
 
+@pytest.mark.parametrize("state", ["applied", "applying", "invalid"])
+def test_bluevm_hooks_check_hook_unfinished(hosts, state):
+    # install-hooks is refused beside an open or invalid record, so every
+    # advice that names it begins with the command that closes that one
+    def broken_package(build):
+        build.write(HOOK, FOREIGN, 0o755)
+        build.remove(SOURCE)
+
+    txid = "20261220T101500Z-setup-vfio-0001"
+    first = {
+        "applied": "",
+        "applying": "First finish %s with 'sudo bluevm-host rollback %s'. " % (txid, txid),
+        "invalid": "First finish %s with 'sudo bluevm-host rollback %s --abandon'. " % (txid, txid),
+    }[state]
+    for prepare, advice in (
+        (None, INSTALL_ADVICE),
+        (_files(STRAY), "Run 'sudo bluevm-host remove-hooks', then "),
+        (_hook_file(FOREIGN), "If nobody needs it, remove it with "),
+        (broken_package, "If nobody needs it, remove it with "),
+    ):
+        env = hosts(prepare)
+        text = "{" if state == "invalid" else None
+        _put_record(env, txid, "initramfs:6.1", state, text)
+        found = [item[2] for item in _hook_results(env) if "install-hooks" in item[2]]
+        assert [text.startswith(first + advice) for text in found] == [True]
+
+
 def test_bluevm_hooks_check_hook_unprivileged(hosts):
     env = hosts(_installed, euid=1000)
     assert _hook_results(env) == [(INFO, "Needs root to check: %s." % HOOKS, "", None, False)]

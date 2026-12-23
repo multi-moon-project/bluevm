@@ -95,7 +95,7 @@ def describe(fix):
             _(
                 "The change %(txid)s was not finished when the Host Check looked. If bluevm-host "
                 "is still running, wait until it has finished. If it was interrupted, this undoes "
-                "what it has changed. Until then bluevm-host makes no other change."
+                "what it has changed."
             )
             % {"txid": target},
         ),

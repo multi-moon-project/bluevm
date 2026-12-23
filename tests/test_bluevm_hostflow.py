@@ -1786,7 +1786,7 @@ def _named(text):
 KILLED = {
     "setup-vfio": (["install-hooks"], "runner:before", "/usr/bin/dracut *"),
     "remove-vfio": (["setup-vfio"], "runner:before", "/usr/bin/dracut *"),
-    "install-hooks": ([], "fsync-dir", HOOK),
+    "install-hooks": (["setup-vfio"], "fsync-dir", HOOK),
 }
 
 
@@ -1811,6 +1811,9 @@ def test_bluevm_hostflow_unfinished(path, command, way):
     sentence = "Only (.*)the hugepages commands work until this change is undone\\."
     works = re.match(sentence, result["detail"]).group(1)
     named = _named(result["advice"])[:1]
+    # The other results begin with the same command
+    for result in check.results:
+        named += _named(result["advice"] or "")[:1]
     for operation in txn.OPERATION_CHANGE_IDS:
         refused = operation not in works
         out = pc.run(operation, wanted=REFUSED if refused else 0, answer="y")

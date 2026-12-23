@@ -1585,8 +1585,32 @@ def check_domain_guard(env, conn):
 # hook
 
 
-def _install_advice():
-    return _("Run '%(command)s'.") % {"command": "sudo bluevm-host install-hooks"}
+def _unfinished_first(env):
+    """The records that have to be closed before install-hooks runs, as sentences"""
+    store = txn.TxStore(env)
+    try:
+        entries = store.entries() if env.privileged else store.journal()
+    except (txn.JournalUnreadable, HostWriteError) as e:
+        # The check "setup-transactions" reports it
+        log.info("%s", e)
+        return []
+    sentences = []
+    for entry in entries:
+        if entry["state"] in txn.OPEN_STATES:
+            command = "sudo bluevm-host rollback " + entry["txid"]
+        elif entry["state"] == "invalid":
+            command = "sudo bluevm-host rollback %s --abandon" % entry["txid"]
+        else:
+            continue
+        text = _("First finish %(txid)s with '%(command)s'.")
+        sentences.append(text % {"txid": entry["txid"], "command": command})
+    return sentences
+
+
+def _install_advice(env, *before):
+    """What to do until install-hooks works, with the sentences ``before`` it"""
+    run = _("Run '%(command)s'.") % {"command": "sudo bluevm-host install-hooks"}
+    return " ".join([*_unfinished_first(env), *before, run])
 
 
 def _version_lines(found, packaged):
@@ -1616,7 +1640,7 @@ def _file_problem(env, found, packaged):
         advice = _("If nobody needs it, remove it with '%(command)s'.") % {
             "command": _remove_by_hand(found)
         }
-        return STATUS_ERROR, text % names, advice + " " + _install_advice(), None
+        return STATUS_ERROR, text % names, _install_advice(env, advice), None
     status = STATUS_WARNING
     if found.exists and not found.executable:
         status = STATUS_ERROR
@@ -1640,8 +1664,8 @@ def _file_problem(env, found, packaged):
     detail = "\n".join([text % names] + _version_lines(found, packaged))
     if packaged.problem is not None:
         # Until then install-hooks refuses
-        return status, detail, _("Install blueVM again.") + " " + _install_advice(), None
-    return status, detail, _install_advice(), _ACTION_INSTALL
+        return status, detail, _install_advice(env, _("Install blueVM again.")), None
+    return status, detail, _install_advice(env), _ACTION_INSTALL
 
 
 def _package_problem(packaged):
@@ -1693,10 +1717,11 @@ def check_hook(env, _conn):
             add(STATUS_INFO, _("The SELinux label of %(path)s is not known.") % {"path": HOOK_PATH})
     if found.strays:
         header = _("libvirt runs these leftover files at every start and stop of a VM:")
+        run = _("Run 'sudo bluevm-host remove-hooks', then 'sudo bluevm-host install-hooks'.")
         add(
             STATUS_ERROR,
             "\n".join([header] + [printable(path) for path in found.strays]),
-            _("Run 'sudo bluevm-host remove-hooks', then 'sudo bluevm-host install-hooks'."),
+            " ".join([*_unfinished_first(env), run]),
             # It refuses unsafe directories
             _ACTION_INSTALL if found.unsafe is None else None,
         )
