@@ -502,6 +502,43 @@ def test_bluevm_fakes_lsinitrd_needs_root(tmp_path):
         assert run("--unknown")[0] == 1
 
 
+def test_bluevm_fakes_lsinitrd_patterns(tmp_path):
+    # lsinitrd passes the path to cpio, which takes it for a pattern: "*"
+    # matches "/" too and a backslash quotes. Several files come joined, and
+    # a link prints nothing.
+    kver = fakes.SysfsBuilder.KERNELS[0]
+    path = "/boot/initramfs-%s.img" % kver
+    env, builder = _reference_env(tmp_path)
+    files = {
+        "/etc/modprobe.d/b[1].conf": "b\n",
+        "/etc/modprobe.d/a.conf": "\u00e9\n",
+        "/usr/lib/modprobe.d/c.conf": "c\n",
+        "/etc/a.conf": "no\n",
+    }
+    image = fakes.FakeImage(kver, files, links={"/etc/modprobe.d/z.conf": "/dev/null"})
+    builder.write(path, image.to_bytes(), mode=0o600)
+
+    def run(*args):
+        lsinitrd = hostrun.resolve_tool(env, "lsinitrd")
+        return env.runner.run([lsinitrd, *args], check=False).stdout
+
+    for pattern, text in (
+        ("*/modprobe.d/*.conf", "\u00e9\nb\nc\n"),
+        ("/etc/modprobe.d/a.conf", "\u00e9\n"),
+        ("etc/modprobe.d/a.conf", "\u00e9\n"),
+        ("/etc/modprobe.d/?.conf", "\u00e9\n"),
+        ("/etc/modprobe.d/b[1].conf", ""),
+        ("/etc/modprobe.d/b\\[1].conf", "b\n"),
+        ("/etc/modprobe.d/z.conf", ""),
+    ):
+        assert run("-f", pattern, path) == text, pattern
+    lines = run(path).splitlines()
+    # The size is that of the bytes
+    start = "%s   1 root     root     %8d Sep  9 00:00 etc/modprobe.d/%s"
+    assert start % ("-rw-r--r--", 3, "a.conf") in lines
+    assert start % ("lrwxrwxrwx", 9, "z.conf -> /dev/null") in lines
+
+
 def test_bluevm_fakes_simple_fakes():
     nss = fakes.FakeNSS(users={1000: ("alice", 1000)}, groups={"libvirt": (980, ["bob", "alice"])})
     assert nss.user_by_uid(1000) == ("alice", 1000)

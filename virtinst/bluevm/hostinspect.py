@@ -774,17 +774,24 @@ def installed_kernels(hostfs):
     return [kernel for _mtime, _key, kernel in found]
 
 
-def _rescue_entry(hostfs, entries):
-    """The RescueEntry, the one that can boot when there are several, or None"""
+def rescue_entries(hostfs, entries):
+    """The RescueEntry of every rescue kernel in /boot; ``entries`` are the boot entries or None"""
     found = []
     for kver in _boot_kvers(hostfs, rescue=True):
         kernel = "/boot/vmlinuz-" + kver
         ids = [entry.entry_id for entry in entries or () if entry.kernel == kernel]
         image = _image_stat(hostfs, "/boot/initramfs-%s.img" % kver)
         found.append(RescueEntry(kernel, image is not None, ids[0] if ids else None))
+    return found
+
+
+def _rescue_entry(hostfs, entries):
+    """The RescueEntry, the one that can boot when there are several, or None"""
     # max() keeps the first of equal ones, and /boot is listed in name order
     return max(
-        found, key=lambda rescue: (rescue.entry_id is not None, rescue.image_exists), default=None
+        rescue_entries(hostfs, entries),
+        key=lambda rescue: (rescue.entry_id is not None, rescue.image_exists),
+        default=None,
     )
 
 

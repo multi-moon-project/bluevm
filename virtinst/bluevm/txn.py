@@ -353,7 +353,8 @@ class Step:
     ``txdir`` is the host path of the transaction's directory. A step
     raises StepFailed, or any other exception, when it cannot do its job.
     verify_applied(), drift() and verify_undone() return problem texts,
-    empty when all is well. undo() must cope with a change that was made
+    empty when all is well; drift() can return a Refusal for a problem that
+    needs an advice of its own. undo() must cope with a change that was made
     halfway and with one that is already undone. What the user should know
     although it is no problem, such as what the self-test of the hook could
     not find out about the host, goes into ``messages``: the result stays a
@@ -2651,7 +2652,9 @@ def _inverse_plan(env, tx):
         "command": _abandon_command(tx.txid)
     }
     for step in started:
-        refusals += [Refusal("drift", problem, advice) for problem in step.drift(env)]
+        for problem in step.drift(env):
+            own = isinstance(problem, Refusal)
+            refusals.append(problem if own else Refusal("drift", problem, advice))
     if refusals:
         return Plan("rollback", refusals=refusals)
     reboot = any(step.restart_required for step in started)

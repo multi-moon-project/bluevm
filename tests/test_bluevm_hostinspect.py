@@ -145,6 +145,7 @@ def test_bluevm_hostinspect_read_only(tmp_path, euid):
         "parse_grubby_info": ("index=0\n",),
         "kernel_present": (env.hostfs, NEWEST),
         "installed_kernels": (env.hostfs,),
+        "rescue_entries": (env.hostfs, None),
         "boot_snapshot": (env,),
         "unreadable_defaults": (hostinspect.boot_snapshot(env),),
         "pci_devices": (env.hostfs,),

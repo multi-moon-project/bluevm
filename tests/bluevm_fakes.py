@@ -3303,24 +3303,45 @@ def vfio_golden(name):
         return f.read()
 
 
-def _modprobe_config(builder):
-    """{host path: text} of the modprobe configuration files that count, in their order"""
+def _modprobe_config(builder, directories=MODPROBE_DIRS):
+    """{host path: text} of the modprobe configuration files in ``directories``"""
     found = {}
-    for directory in MODPROBE_DIRS:
+    for directory in directories:
         local = os.path.join(builder.root, directory[1:])
         for name in sorted(os.listdir(local)) if os.path.isdir(local) else []:
             if name.endswith(".conf") and os.path.exists(os.path.join(local, name)):
-                found.setdefault(name, directory + "/" + name)
-    return {found[name]: _root_text(builder, found[name]) for name in sorted(found)}
+                path = directory + "/" + name
+                found[path] = _root_text(builder, path)
+    return found
+
+
+def _modprobe_texts(files):
+    """The texts of the modprobe configuration among ``files`` that count, in modprobe's order"""
+    found = {}
+    for directory in MODPROBE_DIRS:
+        for path in files:
+            if os.path.dirname(path) == directory and path.endswith(".conf"):
+                found.setdefault(os.path.basename(path), files[path])
+    return [found[name] for name in sorted(found)]
+
+
+def _cpio_match(pattern, name):
+    """True when cpio extracts ``name`` for ``pattern``: "*" matches "/", a backslash quotes"""
+    text = ""
+    for part in re.findall(r"(?s)\\.|\[[^]]+\]|.", pattern):
+        wild = {"*": ".*", "?": "."}.get(part)
+        literal = re.escape(part[-1]) if part[0] != "[" or len(part) == 1 else part
+        text += wild or literal
+    return re.fullmatch("(?s)" + text, name) is not None
 
 
 class FakeImage:
     """
     A fake initramfs image: JSON with the kernel version, the text of the
-    configuration files and the paths of the modules. The images that
-    SysfsBuilder.kernel() and rescue() write hold no configuration. An image
-    that a killed cp cut off starts with CUT: lsinitrd still finds its
-    files, but exits 2.
+    configuration files, the paths of the modules and, when it has some,
+    {path: target} of links. The images that SysfsBuilder.kernel() and
+    rescue() write hold no configuration. An image that a killed cp cut off
+    starts with CUT: lsinitrd still finds its files, but exits 2.
     """
 
     CUT = b"cut off: "
@@ -3329,14 +3350,17 @@ class FakeImage:
     VFIO_MODULES = ("vfio/pci/vfio-pci-core.ko.xz", "vfio/pci/vfio-pci.ko.xz", "vfio/vfio.ko.xz")
     FORCED = "/etc/cmdline.d/20-force_drivers.conf"
 
-    def __init__(self, kver="", files=None, modules=HOST_MODULES, whole=True):
+    def __init__(self, kver="", files=None, modules=HOST_MODULES, whole=True, links=None):
         self.kver = kver
         self.files = dict(files or {})
         self.modules = list(modules)
         self.whole = whole
+        self.links = dict(links or {})
 
     def to_bytes(self):
         data = {"files": self.files, "kver": self.kver, "modules": self.modules}
+        if self.links:
+            data["links"] = self.links
         text = json.dumps(data, sort_keys=True, indent=1) + "\n"
         return (b"" if self.whole else self.CUT) + text.encode("ascii")
 
@@ -3348,7 +3372,8 @@ class FakeImage:
         whole = not data.startswith(cls.CUT)
         try:
             found = json.loads(data[0 if whole else len(cls.CUT) :].decode("ascii"))
-            return cls(found["kver"], found["files"], found["modules"], whole)
+            links = found.get("links")
+            return cls(found["kver"], found["files"], found["modules"], whole, links)
         except (ValueError, KeyError, TypeError):
             return None
 
@@ -3367,12 +3392,21 @@ class FakeImage:
     def listing(self):
         """What lsinitrd prints about it"""
         top = "usr/lib/modules/%s/kernel/drivers/" % self.kver
-        sizes = [(path[1:], len(text)) for path, text in self.files.items()]
-        sizes += [(top + path, 40960) for path in self.modules]
+        found = [
+            ("-rw-r--r--", len(text.encode("utf-8")), path[1:]) for path, text in self.files.items()
+        ]
+        found += [("-rw-r--r--", 40960, top + path) for path in self.modules]
+        for path, target in self.links.items():
+            found.append(("lrwxrwxrwx", len(target), "%s -> %s" % (path[1:], target)))
         return "".join(
-            "-rw-r--r--   1 root     root     %8d Sep  9 00:00 %s\n" % (size, path)
-            for path, size in sorted(sizes)
+            "%s   1 root     root     %8d Sep  9 00:00 %s\n" % each
+            for each in sorted(found, key=lambda each: each[2])
         )
+
+    def extract(self, pattern):
+        """What cpio prints for ``pattern``: the files that match, joined; nothing for a link"""
+        names = [path for path in sorted(self.files) if _cpio_match(pattern, path[1:])]
+        return "".join(self.files[path] for path in names)
 
 
 class FakeDracut:
@@ -3450,7 +3484,7 @@ class FakeDracut:
 
     def build(self, kver, mode=None):
         """(FakeImage, stderr) of the image that dracut makes for ``kver`` now"""
-        files = _modprobe_config(self.env)
+        files = _modprobe_config(self.env, ("/etc/modprobe.d", "/usr/lib/modprobe.d"))
         forced = self._settings("force_drivers")
         errors = ""
         command = "dracut[E]: FAILED:  /usr/lib/dracut/dracut-install -D %s/initramfs" % (
@@ -3523,10 +3557,11 @@ class FakeDracut:
 
 class FakeLsinitrd:
     """
-    lsinitrd -f <path> <image> and lsinitrd <image>. A file that is not in
-    the image gives no output and exit 0. A normal user, who cannot read the
-    0600 images, and a damaged image get exit 2 with -f, 6 for the listing;
-    a missing image gives 1.
+    lsinitrd -f <path> <image> and lsinitrd <image>. The path, without its
+    first "/", is a pattern for cpio. One that matches no file in the image
+    gives no output and exit 0. A normal user, who cannot read the 0600
+    images, and a damaged image get exit 2 with -f, 6 for the listing; a
+    missing image gives 1.
     """
 
     def __init__(self, env):
@@ -3552,7 +3587,7 @@ class FakeLsinitrd:
         whole = found is not None and found.whole
         errors = "" if whole else "cpio: premature end of file\n"
         if path is not None:
-            text = found.files.get(path, "") if found is not None else ""
+            text = found.extract(path.removeprefix("/")) if found is not None else ""
             return command_result(argv, 0 if whole else 2, text, errors)
         text = head + "Version: dracut-111-4.fc45\n\ndracut modules:\nbash\n" + "=" * 72 + "\n"
         text += found.listing() if found is not None else ""
@@ -3664,7 +3699,7 @@ SysfsBuilder.running_kernel = _running_kernel
 def _last_ids(files, args):
     """The devices that vfio-pci takes: the module uses only the last ids= that it gets"""
     values = []
-    for text in files.values():
+    for text in _modprobe_texts(files):
         for line in text.splitlines():
             words = line.split()
             if words[:1] == ["options"] and words[1].replace("-", "_") == "vfio_pci":
@@ -3775,13 +3810,12 @@ def _reboot_drivers(builder, _now):
     forced = "rd.driver.pre=vfio_pci" in image.files.get(FakeImage.FORCED, "").splitlines()
     early, late = set(), set()
     if usable:
-        if image.has_module("vfio-pci") and (forced or _loads_first(image.files)):
-            early = _last_ids(image.files, args)
         files = _modprobe_config(builder)
-        if _loads_first(files):
+        if image.has_module("vfio-pci") and (forced or _loads_first(image.files)):
+            # Once loaded, the module keeps its ids, also when it got none
+            early = late = _last_ids(image.files, args)
+        elif _loads_first(files):
             late = _last_ids(files, args)
-    # Once loaded, the module keeps the ids of its first load
-    late = early or late
     for bdf, (vendor, device, pci_class, _group) in builder.pci_inventory().items():
         native = _NATIVE_DRIVERS.get((pci_class >> 8, vendor))
         ids = "%04x:%04x" % (vendor, device)

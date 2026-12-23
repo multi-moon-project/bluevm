@@ -24,6 +24,7 @@ has the design.
 """
 
 import datetime
+import fnmatch
 import functools
 import hashlib
 import math
@@ -83,8 +84,16 @@ _MIB = 1 << 20
 _GIB = 1 << 30
 # dracut unpacks the new image in /var/tmp: 379 MiB for one of 174 MB
 _TMP_FACTOR = 2.3
+# An image with the firmware of two graphics cards, where no other is known
+_LARGE_IMAGE = 200 * _MIB
 
 _MODULE_FILE_RE = re.compile(r"([^/\s]+)\.ko(?:\.[a-z0-9]+)?$")
+# The type, link count, size and path of a file or a link in the listing of
+# lsinitrd
+_LISTED_RE = re.compile(r"([-l])\S+ +(\d+) +\S+ +\S+ +(\d+) +\S+ +\d+ +\S+ +(.+)")
+# lsinitrd passes the path to cpio as a pattern, whose "*" matches "/" too
+_PATTERN_RE = re.compile(r"[*?\[\\]")
+_ALL_MODPROBE_CONF = "*/modprobe.d/*.conf"
 _DRACUT_ERROR_RE = re.compile(r"dracut\[E\]|dracut-install: ERROR")
 # dracut also writes this line when all is well and root has no journal
 _DRACUT_HARMLESS = "No '/dev/log' or 'logger' included for syslog logging"
@@ -109,24 +118,72 @@ def _lsinitrd(env, *args):
         return None
 
 
-def image_file(env, image, path):
-    """
-    The text of ``path`` in the initramfs image ``image``: "" when the
-    image does not have that file, None when lsinitrd cannot read the image
-    """
-    result = _lsinitrd(env, "-f", path, image)
+def _image_text(env, image, pattern):
+    """The files in ``image`` that match a pattern of cpio, joined; None when it is unreadable"""
+    result = _lsinitrd(env, "-f", pattern, image)
     if result is None or result.returncode != 0:
         return None
     return result.stdout
 
 
-def image_modules(env, image):
-    """The names of the kernel modules in ``image``, with "_" for "-", or None when unreadable"""
+def image_file(env, image, path):
+    """
+    The text of ``path`` in the initramfs image ``image``: "" when the
+    image does not have that file, None when lsinitrd cannot read the image
+    """
+    return _image_text(env, image, _PATTERN_RE.sub(r"\\\g<0>", path))
+
+
+def image_listing(env, image):
+    """The lines that lsinitrd prints about ``image``, or None when it cannot read it"""
     result = _lsinitrd(env, image)
     if result is None or result.returncode != 0:
         return None
-    found = (_MODULE_FILE_RE.search(line) for line in result.stdout.splitlines())
+    return result.stdout.splitlines()
+
+
+def _listed_modules(lines):
+    """The names of the kernel modules in a listing, with "_" for "-" """
+    found = (_MODULE_FILE_RE.search(line) for line in lines)
     return {_module_name(match.group(1)) for match in found if match}
+
+
+def _listed_files(lines):
+    """
+    ({path: size} of the files, {path: target} of the links) in a listing.
+    The size is None for a hard link of which cpio has the text with a later
+    name only: it lists such a file as empty and prints nothing for it.
+    """
+    files, links = {}, {}
+    for match in filter(None, map(_LISTED_RE.fullmatch, lines)):
+        kind, count, size, path = match.groups()
+        if kind == "l":
+            path, _arrow, target = path.partition(" -> ")
+            links["/" + path] = target
+        else:
+            files["/" + path] = None if count != "1" and size == "0" else int(size)
+    return files, links
+
+
+def _followed(links, path):
+    """Where ``path`` leads with the ``links`` of a listing, or None for a loop"""
+    found, left = [], path.split("/")[::-1]
+    for _step in range(1000):
+        if not left:
+            return "/" + "/".join(found)
+        part = left.pop()
+        if part in ("", "."):
+            continue
+        if part == "..":
+            found = found[:-1]
+            continue
+        target = links.get("/".join(["", *found, part]))
+        if target is None:
+            found.append(part)
+        else:
+            found = [] if target.startswith("/") else found
+            left += target.split("/")[::-1]
+    return None
 
 
 def _module_name(name):
@@ -137,15 +194,18 @@ class ImageFacts:
     """
     What lsinitrd reads in an initramfs image: the text of its copies of
     MODPROBE_CONF and FORCE_DRIVERS_CONF, "" for a file it does not have,
-    and the names of its modules. All are None for an unreadable image.
+    the names of its modules, and the OtherSettings in the other modprobe
+    files that dracut copied into it. The first three are None for an
+    unreadable image.
     """
 
-    __slots__ = ("config", "force_drivers", "modules")
+    __slots__ = ("config", "force_drivers", "modules", "settings")
 
-    def __init__(self, config, force_drivers, modules):
+    def __init__(self, config, force_drivers, modules, settings=()):
         self.config = config
         self.force_drivers = force_drivers
         self.modules = modules
+        self.settings = list(settings)
 
     def __repr__(self):
         return "<ImageFacts config=%r force_drivers=%r>" % (self.config, self.force_drivers)
@@ -159,22 +219,51 @@ class ImageFacts:
         """True when the image loads vfio-pci before any other driver"""
         return FORCE_DRIVERS_LINE in (self.force_drivers or "").splitlines()
 
+    @property
+    def keeps_display(self):
+        """
+        True when the image has the host's graphics driver, which then takes
+        the GPU's display function before the files in /etc count
+        """
+        return bool(self.modules & _HOST_DRM_MODULES)
+
+    @property
+    def lacks_vfio(self):
+        """
+        True when vfio-pci starts from the root file system, with the files
+        in /etc: one that the image loads keeps the ids that it got there
+        """
+        return _VFIO_MODULE not in self.modules
+
+    @property
+    def replacing(self):
+        """The settings because of which vfio-pci takes other devices than ``config`` names"""
+        own = _config_ids(self.config or "")
+        return [each for each in self.settings if each.replaces and set(each.ids or ()) != own]
+
+    def takes(self, ids):
+        """True when the image can give vfio-pci one of the devices ``ids``"""
+        named = (each.ids is None or ids & set(each.ids) for each in self.settings)
+        return bool(self.config) or any(named)
+
 
 def image_facts(env, image):
     """The ImageFacts of ``image``; without root every image is unreadable"""
     config = image_file(env, image, MODPROBE_CONF)
     drivers = None if config is None else image_file(env, image, FORCE_DRIVERS_CONF)
-    modules = None if drivers is None else image_modules(env, image)
-    if modules is None:
+    lines = None if drivers is None else image_listing(env, image)
+    settings = None if lines is None else _image_settings(env, image, lines, config)
+    if settings is None:
         return ImageFacts(None, None, None)
-    return ImageFacts(config, drivers, modules)
+    return ImageFacts(config, drivers, _listed_modules(lines), settings)
 
 
 def image_problems(facts, image, config_sha256):
     """
     Why ``image`` does not do what the configuration says, as translated
-    sentences: it must hold the MODPROBE_CONF with this hash and load
-    vfio-pci first. With ``config_sha256`` None it must not hold any.
+    sentences: it must hold the MODPROBE_CONF with this hash, nothing that
+    counts instead of it, and load vfio-pci first. With ``config_sha256``
+    None it must not hold any; the user's own settings are no problem then.
     """
     names = {"image": image, "path": MODPROBE_CONF}
     if not facts.readable:
@@ -186,9 +275,12 @@ def image_problems(facts, image, config_sha256):
         problems.append(_("%(image)s does not hold %(path)s.") % names)
     elif _sha256(facts.config) != config_sha256:
         problems.append(_("%(image)s holds another version of %(path)s.") % names)
+    if facts.config and facts.replacing:
+        text = _("%(image)s holds another setting of vfio-pci that replaces blueVM's: %(places)s.")
+        problems.append(text % dict(names, places=_places(facts.replacing)))
     if not facts.forces_vfio:
         problems.append(_("%(image)s does not load vfio-pci before the other drivers.") % names)
-    if _VFIO_MODULE not in facts.modules:
+    if facts.lacks_vfio:
         problems.append(_("%(image)s does not hold the module vfio-pci.") % names)
     return problems
 
@@ -233,6 +325,11 @@ def find_leftover(env, image):
 
 def _remove_leftover_command(path):
     return "pgrep -x dracut || sudo rm -f " + shlex.quote(path)
+
+
+def _dracut_command(kernel):
+    """The command that builds the image of ``kernel`` again by hand"""
+    return "sudo dracut --force %s %s" % (shlex.quote(kernel.image), shlex.quote(kernel.kver))
 
 
 def _half_copied(hostfs, image):
@@ -281,6 +378,13 @@ MODPROBE_DIRS = (
 )
 
 
+# Where an OtherSetting is: a line in a file, an argument of this start of
+# the computer, which stays until the next one, or one of a later start
+IN_FILE = "file"
+AT_START = "start"
+IN_ENTRY = "entry"
+
+
 class OtherSetting:
     """
     A setting that blueVM did not make and that tells vfio-pci which
@@ -291,17 +395,20 @@ class OtherSetting:
     computer.
 
     place: where it is, translated. text: the line or the argument.
-    ids: the devices it names, as "10de:2482". replaces: True when modprobe
-    passes it after the ids in MODPROBE_CONF.
+    ids: the devices it names, as "10de:2482", or None for a command that
+    runs instead of the module, which can bind any device. replaces: True
+    when modprobe uses it instead of the ids in MODPROBE_CONF.
+    source: IN_FILE, AT_START or IN_ENTRY.
     """
 
-    __slots__ = ("place", "text", "ids", "replaces")
+    __slots__ = ("place", "text", "ids", "replaces", "source")
 
-    def __init__(self, place, text, ids, replaces):
+    def __init__(self, place, text, ids, replaces, source=IN_FILE):
         self.place = place
         self.text = text
         self.ids = ids
         self.replaces = replaces
+        self.source = source
 
     def __repr__(self):
         return "<OtherSetting %s: %s>" % (self.place, self.text)
@@ -370,15 +477,79 @@ def vfio_lines(text):
                 yield number, line, ids
 
 
-def _modprobe_files(hostfs):
-    """The configuration files that modprobe uses, in its order, without MODPROBE_CONF"""
+def _config_ids(text):
+    """The devices that the vfio-pci lines of a modprobe configuration file name, as a set"""
+    return {each for _number, _line, ids in vfio_lines(text) for each in ids or ()}
+
+
+def _modprobe_files(listdir):
+    """
+    The configuration files that modprobe uses, in its order, without
+    MODPROBE_CONF. ``listdir`` returns the names in a directory.
+    """
     found = {}
     for directory in MODPROBE_DIRS:
-        for name in hostfs.listdir(directory):
+        for name in listdir(directory):
             if name.endswith(".conf") and not name.startswith(".") and len(name) > 5:
                 found.setdefault(name, directory + "/" + name)
     found.pop(os.path.basename(MODPROBE_CONF), None)
     return [found[name] for name in sorted(found)]
+
+
+def _file_settings(path, text):
+    """The OtherSettings in ``text``, the modprobe configuration file ``path``"""
+    settings = []
+    for number, line, ids in vfio_lines(text):
+        place = _("%(path)s, line %(number)d") % {"path": path, "number": number}
+        replaces = ids is None or os.path.basename(path) > os.path.basename(MODPROBE_CONF)
+        settings.append(OtherSetting(place, line.strip(), ids, replaces))
+    return settings
+
+
+def _image_settings(env, image, lines, config):
+    """
+    The OtherSettings in the modprobe files that dracut copied into
+    ``image``, None when one of them cannot be read. ``lines`` is the
+    listing of the image and ``config`` its copy of MODPROBE_CONF.
+    """
+    files, links = _listed_files(lines)
+    names = {}
+    for path in [*files, *links]:
+        directory, name = os.path.split(path)
+        names.setdefault(directory, []).append(name)
+    paths = _modprobe_files(lambda directory: names.get(directory, ()))
+    # Each call unpacks the whole image, and Fedora has a dozen of these
+    # files. So one call reads all of them, and as long as only blueVM's
+    # own mentions vfio-pci, it does not matter which text is whose.
+    joined = _image_text(env, image, _ALL_MODPROBE_CONF)
+    if joined is None:
+        return None
+    sizes = [
+        size or 0 for path, size in files.items() if fnmatch.fnmatchcase(path, _ALL_MODPROBE_CONF)
+    ]
+    if (joined or config) and not sizes:
+        log.info("lsinitrd lists none of the files that it prints from %s", image)
+        return None
+    whole = len(joined.encode("utf-8")) == sum(sizes) and not any(path in links for path in paths)
+    if whole and _mentions(joined) == _mentions(config):
+        return []
+    settings = []
+    for path in paths:
+        target = _followed(links, path)
+        if files.get(target, 0) == 0:
+            # Empty, or a link to nothing or to /dev/null
+            continue
+        text = image_file(env, image, target)
+        if not text:
+            log.info("lsinitrd lists %s in %s but does not print it", target, image)
+            return None
+        settings += _file_settings(path, text)
+    return settings
+
+
+def _mentions(text):
+    """How often ``text`` names vfio, without the backslashes that kmod drops"""
+    return text.replace("\\\n", "").replace("\\", "").count("vfio")
 
 
 def _config_text(hostfs, path):
@@ -406,16 +577,12 @@ def other_settings(env, entries=None):
     """
     hostfs = env.hostfs
     settings, unreadable = [], []
-    own = os.path.basename(MODPROBE_CONF)
-    for path in _modprobe_files(hostfs):
+    for path in _modprobe_files(hostfs.listdir):
         text = _config_text(hostfs, path)
         if text is None:
             unreadable.append(path)
-            continue
-        for number, line, ids in vfio_lines(text):
-            place = _("%(path)s, line %(number)d") % {"path": path, "number": number}
-            replaces = ids is None or os.path.basename(path) > own
-            settings.append(OtherSetting(place, line.strip(), ids or [], replaces))
+        else:
+            settings += _file_settings(path, text)
     places = []
     for path, args in (
         ("/proc/cmdline", hostinspect.kernel_cmdline(hostfs)),
@@ -431,8 +598,9 @@ def other_settings(env, entries=None):
         name = printable(entry.title or entry.kernel or entry.index)
         places.append((_('the boot entry "%s"') % name, entry.args or []))
     for place, args in places:
+        source = AT_START if place == "/proc/cmdline" else IN_ENTRY
         for arg, ids in _ids_arguments(args, _VFIO_MODULE + "."):
-            settings.append(OtherSetting(place, arg, ids, True))
+            settings.append(OtherSetting(place, arg, ids, True, source))
     return settings, unreadable
 
 
@@ -441,7 +609,7 @@ def _taken_devices(settings, devices, inventory):
     (addresses, storage): the PCI functions that ``settings`` would give to
     vfio-pci, and those among them that hold file systems of this host
     """
-    wanted = {each for setting in settings for each in setting.ids}
+    wanted = {each for setting in settings for each in setting.ids or ()}
     taken = sorted(
         str(address)
         for address, info in devices.items()
@@ -451,21 +619,28 @@ def _taken_devices(settings, devices, inventory):
     return taken, [address for address in taken if address in inventory.storage_pci]
 
 
-def _settings_text(settings, devices, inventory):
-    """What is wrong with other settings of vfio-pci, for people"""
-    places = "; ".join(
+def _places(settings):
+    """Every one of ``settings`` with its place, for a sentence"""
+    return "; ".join(
         '%s: "%s"' % (setting.place, printable(setting.text)[:200]) for setting in settings
     )
+
+
+def _storage_text(storage):
+    text = _("%(devices)s holds file systems of this computer, so it might not start any more.")
+    return text % {"devices": ", ".join(storage)}
+
+
+def _settings_text(settings, devices, inventory):
+    """What is wrong with other settings of vfio-pci, for people"""
     text = _(
         "Something else already tells vfio-pci which devices to take: %(places)s. With early "
         "binding, vfio-pci takes such devices from this computer at the next start, and they can "
         "replace the ones that blueVM names."
-    ) % {"places": places}
+    ) % {"places": _places(settings)}
     taken, storage = _taken_devices(settings, devices, inventory)
     if storage:
-        text += " " + _(
-            "%(devices)s holds file systems of this computer, so it might not start any more."
-        ) % {"devices": ", ".join(storage)}
+        text += " " + _storage_text(storage)
     elif taken:
         text += " " + _("Here that would be %(devices)s.") % {"devices": ", ".join(taken)}
     return text
@@ -476,11 +651,32 @@ def _unreadable_text(paths):
     return text % ", ".join(paths)
 
 
-def _settings_advice():
-    return _(
-        "Remove these lines, or these arguments from the kernel command line, restart, then run "
-        "the command again."
-    )
+def _restart_first(settings, configured):
+    """
+    What has to come after ``settings`` were removed and before setup-vfio,
+    as sentences: only a restart takes an argument of this start away. But
+    dracut can have copied the lines of a file into an image. While early
+    binding is set up (``configured``), a start with that image can take a
+    disk controller, so such a restart needs images without both.
+    """
+    sources = {setting.source for setting in settings}
+    if AT_START not in sources:
+        return []
+    if configured and IN_FILE in sources:
+        return [_("Run 'sudo bluevm-host remove-vfio' and restart the computer.")]
+    return [_("Restart the computer.")]
+
+
+def _settings_advice(settings, configured, then=None):
+    """How to get rid of ``settings``; ``then`` is a sentence about the command that follows"""
+    sentences = [_("Remove these lines, or these arguments from the kernel command line.")]
+    sentences += _restart_first(settings, configured)
+    return " ".join(sentences + ([then] if then else []))
+
+
+def _unreadable_advice(then=None):
+    text = _("Look at these files: repair or move away what blueVM cannot read.")
+    return "%s %s" % (text, then) if then else text
 
 
 #################
@@ -509,8 +705,9 @@ KERNEL_STATUSES = (
     UNDO_FAILED,
 )
 
-# What an undo does with an image
+# What an undo does with an image. One that stays is not the earlier one.
 _KEEP = "done"
+_STAY = "stay"
 _RESTORE = "restore"
 _REMOVE = "remove"
 _REBUILD = "rebuild"
@@ -654,6 +851,11 @@ class InitramfsStep(txn.Step):
         self.leftovers = []
         # What _added() found when an undo was planned
         self._later = []
+        # True when the computer was started with the files of a change that
+        # stopped before this step
+        self._in_effect = False
+        # The result of _plain_kernels()
+        self._fallbacks = None
         # Seconds spent waiting for other builders
         self._waited = 0
         # (image, its sha256, that of the configuration) of images that agree
@@ -667,21 +869,26 @@ class InitramfsStep(txn.Step):
     def restart_required(self):
         """
         False for an undo that only takes configuration files back, because
-        the change stopped before this step and nobody built an image since
+        the change stopped before this step, and neither did anybody build
+        an image since nor did the computer start with these files
         """
         built = [each for each in self.kernels if self._is_added(each)]
-        return self.others is not None or bool(built or self._later)
+        return self.others is not None or bool(built or self._later or self._in_effect)
 
     def change(self):
         raise NotImplementedError("The planner makes one Change per kernel")
 
     def is_started(self):
         """
-        After a crash also when only a configuration file was changed: a
-        kernel that was installed since has an image from that file
+        Also when the snapshot failed, because somebody can have built the
+        very images that it looked at, and after a crash when only a
+        configuration file was changed: a kernel that was installed since
+        has an image from that file. In the run that writes the files
+        nobody has the time for that before the snapshot.
         """
         return (
             super().is_started()
+            or self.others is not None
             or self.from_record
             and any(
                 step.is_started() for step in self.transaction.steps if step.target in CONFIG_PATHS
@@ -720,6 +927,11 @@ class InitramfsStep(txn.Step):
         finally:
             self._waited += env.monotonic() - start
 
+    def _created(self):
+        """When the transaction was made, in seconds since the epoch"""
+        created = datetime.datetime.strptime(self.transaction.created, "%Y-%m-%dT%H:%M:%SZ")
+        return created.replace(tzinfo=datetime.timezone.utc).timestamp()
+
     def _busy_text(self):
         return _(
             "Another dracut or kernel-install is still running, so blueVM left the initramfs "
@@ -748,21 +960,25 @@ class InitramfsStep(txn.Step):
             self._checked.add(key)
         return problems
 
-    @staticmethod
-    def _other_settings(env):
+    def _other_settings(self, env):
         """
         The refusal "foreign-vfio-ids" once more, for a setting that
-        appeared after the plan was made: no image may be built with it
+        appeared after the plan was made: no image may be built with it.
+        The advice is that of a rollback.
         """
         settings, unreadable = other_settings(env, hostinspect.boot_snapshot(env).entries)
-        problems = []
+        again = _("Then run 'sudo bluevm-host rollback %(txid)s' again.")
+        again %= {"txid": self.transaction.txid}
+        refusals = []
         if settings:
             devices = hostinspect.pci_devices(env.hostfs)
-            inventory = qemuhook.host_inventory(env.hostfs)
-            problems.append(_settings_text(settings, devices, inventory))
+            text = _settings_text(settings, devices, qemuhook.host_inventory(env.hostfs))
+            advice = _settings_advice(settings, False, again)
+            refusals.append(Refusal("drift", text, advice))
         if unreadable:
-            problems.append(_unreadable_text(unreadable))
-        return problems
+            text = _unreadable_text(unreadable)
+            refusals.append(Refusal("drift", text, _unreadable_advice(again)))
+        return refusals
 
     # Snapshot and apply
 
@@ -892,7 +1108,8 @@ class InitramfsStep(txn.Step):
         self._waited = 0
         if not self._wait_for_builders(env, cancellable=True):
             return [_("Another dracut or kernel-install is still writing initramfs images.")]
-        problems = self._other_settings(env) if self.purpose == CONFIGURE else []
+        others = self._other_settings(env) if self.purpose == CONFIGURE else []
+        problems = [refusal.message for refusal in others]
         for kernel in self.kernels:
             wanted = kernel.before if kernel.status == SKIPPED else kernel.after
             state = self._image_state(env, kernel.image)
@@ -918,7 +1135,9 @@ class InitramfsStep(txn.Step):
         _KEEP when it is as it was, _REMOVE, _RESTORE, or _REBUILD when
         blueVM did not make the present image or has no backup. An image
         that somebody built by hand because the backup is damaged counts as
-        such once it fits the restored files.
+        such once it fits the restored files. One of _plain_kernels() is not
+        built again as long as there is an image without early binding: it
+        stays, or the backup comes back.
         """
         if not hostinspect.kernel_present(env.hostfs, kernel.kver):
             return GONE
@@ -928,12 +1147,41 @@ class InitramfsStep(txn.Step):
         ours = kernel.building or self._same_content(state, kernel.after)
         if kernel.before is None or kernel.regenerate:
             ours = False
-        if kernel.backup is not None and (ours or not state.exists):
-            good = self._good_backup(env, self.transaction.txdir, kernel)
-            return _RESTORE if good or not self._agrees(env, kernel.image) else _REBUILD
         if ours and not kernel.before.exists:
             return _REMOVE
-        return _REBUILD
+        good = self._good_backup(env, self.transaction.txdir, kernel)
+        replaced = kernel.backup is not None and (ours or not state.exists)
+        if replaced and good:
+            return _RESTORE
+        if kernel.kver in self._plain_kernels():
+            if self._is_plain(env, kernel.image):
+                return _STAY
+            if good:
+                return _RESTORE
+        # Without a good backup the restore fails and says so
+        return _RESTORE if replaced and not self._agrees(env, kernel.image) else _REBUILD
+
+    def _plain_kernels(self):
+        """
+        The versions that may have an image without early binding although
+        it is set up once the undo is done: the fallback of this change,
+        and that of the setup-vfio before it
+        """
+        if self.before_sha256 is None:
+            return set()
+        if self._fallbacks is None:
+            record, store = self.transaction.record, self.transaction.store
+            earlier = [each for each in store.records() if each["txid"] != record["txid"]]
+            found = (record, _applied_setup(earlier) or {})
+            self._fallbacks = {each.get("fallback") for each in found} - {None, RESCUE}
+        return self._fallbacks
+
+    @staticmethod
+    def _is_plain(env, image):
+        """True when lsinitrd shows that ``image`` gives no device to vfio-pci"""
+        facts = image_facts(env, image)
+        named = any(setting.ids is None or setting.ids for setting in facts.settings)
+        return facts.readable and not facts.config and not named
 
     def _forced_before(self, env):
         """True when DRACUT_CONF is there once the files are restored, also before they are"""
@@ -950,20 +1198,14 @@ class InitramfsStep(txn.Step):
         forced = self._forced_before(env)
         if self.before_sha256 is not None and forced:
             return not image_problems(facts, image, self.before_sha256)
-        return self._config_agrees(facts.config) and facts.forces_vfio == forced
-
-    def _config_agrees(self, config):
-        """True when an image with this MODPROBE_CONF, "" for none, fits the restored files"""
-        return (_sha256(config) if config else None) == self.before_sha256
+        sha256 = _sha256(facts.config) if facts.config else None
+        replaced = facts.config and facts.replacing
+        return sha256 == self.before_sha256 and not replaced and facts.forces_vfio == forced
 
     @staticmethod
     def _is_added(kernel):
         """True for a kernel that an undo has found with _added()"""
         return kernel.before is None and kernel.status != PENDING
-
-    def _nothing_built(self):
-        """True when no image can have changed: this step did not start, and nobody had the time"""
-        return self.others is None and not self.from_record
 
     def _added(self, env):
         """
@@ -997,25 +1239,33 @@ class InitramfsStep(txn.Step):
             each.kver == kernel.kver and each.before is None and each.status == PENDING
             for each in self.kernels
         )
-        if self._is_kept(env, kernel) or waiting and not self.from_record:
+        old = (self.others or {}).get(kernel.kver)
+        if old is not None and env.writer.state(kernel.image).sha256 == old:
+            return True
+        untouched = waiting and not self._built_since(env, kernel.image)
+        if untouched and not self.from_record:
+            # The snapshot stopped before it came to this image
             return True
         config = image_file(env, kernel.image, MODPROBE_CONF)
-        if waiting and config == "":
+        if self.before_sha256 is None:
+            return None if config is None else not config
+        if untouched and config == "":
             # It can be the image that has no early binding on purpose
             return True
-        return None if config is None else self._config_agrees(config)
+        if kernel.kver in self._plain_kernels() and self._is_plain(env, kernel.image):
+            return True
+        if config and _sha256(config) == self.before_sha256:
+            facts = image_facts(env, kernel.image)
+            return not facts.replacing if facts.readable else None
+        return None if config is None else False
 
-    def _is_kept(self, env, kernel):
-        """
-        True for a kernel whose image the change left alone on purpose: it
-        is still the same image, or it is the fallback of a configuration
-        that the undo keeps
-        """
-        if self.before_sha256 is not None:
-            if kernel.kver == self.transaction.record.get("fallback"):
-                return True
-        old = (self.others or {}).get(kernel.kver)
-        return old is not None and env.writer.state(kernel.image).sha256 == old
+    def _built_since(self, env, image):
+        """True when somebody may have written ``image`` after the transaction was made"""
+        try:
+            return env.hostfs.lstat(image).st_mtime >= self._created()
+        except OSError as e:
+            log.info("%s: %s", image, e)
+            return True
 
     def drift(self, env):
         """
@@ -1025,7 +1275,9 @@ class InitramfsStep(txn.Step):
         /boot every kernel of the record would count as removed.
         """
         if not hostinspect.installed_kernels(env.hostfs):
-            return [_("No installed kernel was found. If /boot is not mounted, mount it first.")]
+            text = _("No installed kernel was found. If /boot is not mounted, mount it first.")
+            advice = _("Mount /boot, then run 'sudo bluevm-host rollback %(txid)s' again.")
+            return [Refusal("drift", text, advice % {"txid": self.transaction.txid})]
         problems = self._other_settings(env) if self.before_sha256 is not None else []
         for kernel in self.kernels:
             if kernel.before is None:
@@ -1034,8 +1286,11 @@ class InitramfsStep(txn.Step):
                 self._image_state(env, kernel.image)
             except (HostWriteError, StepFailed) as e:
                 problems.append(str(e))
-        # It decides whether the undo needs a restart
+        # These two decide whether the undo needs a restart
         self._later = self._added(env)[0]
+        btime = hostinspect.boot_time(env.hostfs)
+        started = btime is None or btime >= self._created()
+        self._in_effect = self.config_created and started
         return problems
 
     def preview_undo(self, env):
@@ -1088,6 +1343,9 @@ class InitramfsStep(txn.Step):
             return self._line(kernel, "ensure", GONE, text)
         if action == _KEEP:
             return self._line(kernel, "ensure", _KEEP, _("Already undone: %(image)s") % names)
+        if action == _STAY:
+            text = _("Keep %(image)s: it has no early binding and stays the fallback") % names
+            return self._line(kernel, "ensure", _STAY, text)
         if action == _REMOVE:
             text = _("Remove %(image)s (there was none before the change)") % names
             return self._line(kernel, "remove", _REMOVE, text)
@@ -1101,23 +1359,24 @@ class InitramfsStep(txn.Step):
         return self._line(kernel, "update", _REBUILD, text)
 
     def undo_notes(self, env):
-        if self.purpose != CONFIGURE or not self.restart_required:
-            return []
-        if self.config_created:
-            return host_driver_notes()
-        return [
-            _(
+        notes = []
+        if self.purpose == CONFIGURE and self.restart_required:
+            text = _(
                 "The configuration files stay. After the restart, 'bluevm-host check' shows "
                 "which driver the GPU has."
             )
-        ]
+            notes += host_driver_notes() if self.config_created else [text]
+        plain = self._plain_kernels()
+        recorded = [each for each in self.kernels if each.kver in plain and each.before is not None]
+        if any(self._undo_action(env, each) == _REBUILD for each in recorded):
+            notes.append(_("No boot entry is left without early binding."))
+        return notes
 
     def undo(self, env, txdir):
-        if self._nothing_built():
-            return
         self._waited = 0
+        # What still runs can make the image of a kernel that is new here
+        busy = not self._wait_for_builders(env)
         problems = self._find_added(env)
-        busy = False
         for kernel in reversed(self.kernels):
             if kernel.before is None:
                 continue
@@ -1227,8 +1486,7 @@ class InitramfsStep(txn.Step):
         too old for a build that still runs; name every other one
         """
         now = env.clock()
-        created = datetime.datetime.strptime(self.transaction.created, "%Y-%m-%dT%H:%M:%SZ")
-        since = created.replace(tzinfo=datetime.timezone.utc).timestamp() - LEFTOVER_AGE_SECONDS
+        since = self._created() - LEFTOVER_AGE_SECONDS
         images = {kernel.image for kernel in self.kernels if kernel.before is not None}
         for image in self._images(env):
             found = find_leftover(env, image)
@@ -1294,7 +1552,8 @@ class InitramfsStep(txn.Step):
             env.writer.remove_temp_files(kernel.image)
             others = self._other_settings(env) if self.before_sha256 is not None else []
             if others:
-                raise StepFailed(" ".join(others))
+                texts = ["%s %s" % (refusal.message, refusal.advice) for refusal in others]
+                raise StepFailed(" ".join(texts))
             try:
                 self._build_restored(env, kernel)
             except Exception:
@@ -1325,8 +1584,6 @@ class InitramfsStep(txn.Step):
             self._restore(env, txdir, kernel)
 
     def verify_undone(self, env):
-        if self._nothing_built():
-            return []
         if not self._wait_for_builders(env):
             return [self._busy_text()]
         recorded = {kernel.kver: kernel for kernel in self.kernels if kernel.before is not None}
@@ -1360,8 +1617,6 @@ class InitramfsStep(txn.Step):
     # Commands and lines for people
 
     def manual_undo(self, env, txdir):
-        if self._nothing_built():
-            return []
         commands = [
             _remove_leftover_command(found.path)
             for found in (find_leftover(env, image) for image in self._images(env))
@@ -1376,34 +1631,30 @@ class InitramfsStep(txn.Step):
                 commands += self._manual_kernel(env, txdir, kernel)
             except (HostWriteError, StepFailed, OSError) as e:
                 log.info("%s: %s", kernel.image, e)
-                commands.append(self._dracut_command(kernel))
+                commands.append(_dracut_command(kernel))
         for each in self._queued_after(env) + self._added_or_unreadable(env):
-            commands.append(self._dracut_command(each))
+            commands.append(_dracut_command(each))
         return commands + _dracut_directories(env)
 
     def _added_or_unreadable(self, env):
         added, unreadable = self._added(env)
         return added + unreadable
 
-    @staticmethod
-    def _dracut_command(kernel):
-        return "sudo dracut --force %s %s" % (shlex.quote(kernel.image), shlex.quote(kernel.kver))
-
     def _manual_kernel(self, env, txdir, kernel):
         action = self._undo_action(env, kernel)
         image = shlex.quote(kernel.image)
-        if action in (GONE, _KEEP):
+        if action in (GONE, _KEEP, _STAY):
             return []
         if action == _REMOVE:
             return ["sudo rm -f " + image]
         if action == _RESTORE and self._good_backup(env, txdir, kernel):
             backup = shlex.quote(txdir + "/" + kernel.backup)
-            return ["sudo cp %s %s && sudo restorecon %s" % (backup, image, image)]
+            return ["sudo cp -T %s %s && sudo restorecon %s" % (backup, image, image)]
         if action == _REBUILD and self._agrees(env, kernel.image):
             return []
         # Never a backup that is not the recorded image: the kernel might
         # not start with it
-        return [self._dracut_command(kernel)]
+        return [_dracut_command(kernel)]
 
     def state_lines(self, env):
         lines = []
@@ -1615,6 +1866,16 @@ def _unfinished(entries):
     return found[-1] if found else None
 
 
+def _rescue_of(env, boot):
+    """
+    The RescueEntry that can be the way back, or None. Of several rescue
+    kernels one with an image comes first: which one has a boot entry only
+    root sees, and everybody must get the same plan.
+    """
+    found = hostinspect.rescue_entries(env.hostfs, boot.entries)
+    return max(found, key=lambda each: (each.image_exists, each.entry_id is not None), default=None)
+
+
 def choose_fallback(kernels, rescue, running, recorded):
     """
     How this host can still boot without early binding afterwards: RESCUE,
@@ -1716,7 +1977,7 @@ class VfioSnapshot:
 
     privileged, container (a Refusal or None), kernels, rescue, running,
     boot (a BootSnapshot), configs (the ConfigFile of each CONFIG_PATHS),
-    missing (texts about tools and directories), busy (pid and comm of
+    missing (Refusals about tools and directories), busy (pid and comm of
     programs that work on boot files), leftovers with now, and disk
     (boot, store and tmp as DiskSpace).
     unfinished: a setup-vfio or remove-vfio is open or invalid.
@@ -1733,7 +1994,7 @@ class VfioSnapshot:
         self.container = txn.container_refusal(env)
         self.boot = hostinspect.boot_snapshot(env)
         self.kernels = self.boot.kernels
-        self.rescue = self.boot.rescue
+        self.rescue = _rescue_of(env, self.boot)
         self.running = running_kernel(env.hostfs)
         self.configs = [read_config(env, path) for path in CONFIG_PATHS]
         self.missing = _missing_tools(env)
@@ -1771,17 +2032,20 @@ class VfioSnapshot:
 
 
 def _missing_tools(env, directories=()):
-    """Why dracut and lsinitrd cannot do their work here, as translated sentences"""
-    problems = []
+    """Why dracut and lsinitrd cannot do their work here, as Refusals"""
+    refusals = []
     for tool in ("dracut", "lsinitrd"):
         try:
             hostrun.resolve_tool(env, tool)
         except hostrun.ToolMissing as e:
-            problems.append(str(e))
+            advice = _("Install it with 'sudo dnf install dracut'.")
+            refusals.append(Refusal("no-dracut", str(e), advice))
     for path in directories:
         if not env.hostfs.isdir(path):
-            problems.append(_("The directory %(path)s does not exist.") % {"path": path})
-    return problems
+            message = _("The directory %(path)s does not exist.") % {"path": path}
+            advice = _("Create it with 'sudo mkdir %(path)s && sudo restorecon %(path)s'.")
+            refusals.append(Refusal("no-dracut", message, advice % {"path": path}))
+    return refusals
 
 
 def inspect_setup(env, _args=None):
@@ -1880,9 +2144,7 @@ def _general_refusals(snapshot):
         if config.problem is not None:
             advice = _("Look at the file, and move it away if it is not needed.")
             refusals.append(Refusal("foreign-file", config.problem, advice))
-    for problem in snapshot.missing:
-        advice = _("Install it with 'sudo dnf install dracut'.")
-        refusals.append(Refusal("no-dracut", problem, advice))
+    refusals += snapshot.missing
     for pid, comm in snapshot.busy:
         message = _("%(name)s (pid %(pid)d) is changing the boot files now.") % {
             "name": printable(comm),
@@ -1915,8 +2177,9 @@ def _disk_refusals(snapshot, rebuilt, backup_bytes, emergency=False):
     if refusals:
         return refusals
 
+    # Without any image to go by the emergency exit is not refused on a guess
     sizes = [kernel.size for kernel in snapshot.kernels if kernel.image_exists]
-    largest = max(sizes, default=0)
+    largest = max(sizes, default=0 if emergency else _LARGE_IMAGE)
     without = len([kernel for kernel in rebuilt if not kernel.image_exists])
     boot_need = largest if emergency else math.ceil(largest * 12 / 10) + 16 * _MIB
     boot_need += without * largest
@@ -1943,6 +2206,15 @@ def _disk_refusals(snapshot, rebuilt, backup_bytes, emergency=False):
         )
         refuse(message, path=store.path, free=store.free, need=store_need, reserve=reserve)
     return refusals
+
+
+def _disk_notes(refusals):
+    """
+    The refusals of _disk_refusals() as notes, for a normal user who would
+    change no file: only root sees whether any image is built at all
+    """
+    text = _("Needs root to check: whether an image has to be built again. If so: %s")
+    return [text % refusal.message for refusal in refusals]
 
 
 def _backup_note(images):
@@ -2106,6 +2378,8 @@ def _slot_refusals(snapshot, gpu):
             if each.blocking
         )
         message = _("The IOMMU group of the GPU is not usable, because of: %s") % printable(peers)
+        if gpu.iommu_status == detect.IOMMU_NONE:
+            message = _("The GPU is in no IOMMU group, although other devices are in one.")
         advice = _("'bluevm-host check' explains what can be done about the group.")
         refusals.append(Refusal("iommu-group", message, advice))
     refusals += _function_refusals(snapshot, gpu)
@@ -2145,11 +2419,14 @@ def _shows_host(snapshot, connector, slot):
 def _setting_refusals(snapshot):
     """Refusal "foreign-vfio-ids": see OtherSetting"""
     refusals = []
+    then = _("Then run the command again.")
     if snapshot.settings:
         text = _settings_text(snapshot.settings, snapshot.devices, snapshot.inventory)
-        refusals.append(Refusal("foreign-vfio-ids", text, _settings_advice()))
+        advice = _settings_advice(snapshot.settings, snapshot.configured, then)
+        refusals.append(Refusal("foreign-vfio-ids", text, advice))
     if snapshot.unreadable and snapshot.privileged:
-        refusals.append(Refusal("foreign-vfio-ids", _unreadable_text(snapshot.unreadable)))
+        text = _unreadable_text(snapshot.unreadable)
+        refusals.append(Refusal("foreign-vfio-ids", text, _unreadable_advice(then)))
     return refusals
 
 
@@ -2171,7 +2448,8 @@ def _boot_refusals(snapshot, fallback, config_sha256):
         message = _("The default boot entry could not be read: %s") % printable(
             boot.default_error or _("it is not in the list of grubby")
         )
-        advice = _default_advice(boot, _check_default_text(snapshot))
+        # GRUB can ignore the entry that grubby sets; the snapshot says so
+        advice = boot.default_advice or _check_default_text(snapshot)
         return [Refusal("default-entry-unknown", message, advice)]
     kernel = entry.kernel or ""
     if _is_rescue(kernel) or (fallback and kernel == _KERNEL_PREFIX + fallback):
@@ -2192,15 +2470,6 @@ def _set_default_text(snapshot):
         "The default entry changes with 'sudo grubby --set-default=%(kernel)s'; check it with "
         "'sudo grubby --default-index'."
     ) % {"kernel": _KERNEL_PREFIX + snapshot.kernels[0].kver}
-
-
-def _default_advice(boot, commands):
-    """
-    What to do about a default entry that is not known: ``commands`` of
-    grubby, unless GRUB ignores the entry that they set. The snapshot then
-    has its own advice, about /etc/default/grub.
-    """
-    return getattr(boot, "default_advice", None) or commands
 
 
 def _check_default_text(snapshot):
@@ -2227,13 +2496,15 @@ def _fallback_refusal(snapshot, kernel):
             "normal start would not get early binding."
         ) % {"kernel": printable(kernel)}
         advice = _("Restart into the default boot entry, then run setup-vfio again.")
-    return Refusal("fallback-default", message, advice + " " + _set_default_text(snapshot))
+    if kernel != _KERNEL_PREFIX + snapshot.kernels[0].kver:
+        advice += " " + _set_default_text(snapshot)
+    return Refusal("fallback-default", message, advice)
 
 
-def _checked_fallback(snapshot, fallback):
+def _checked_fallback(snapshot, fallback, ids):
     """
     (fallback for the record, warnings): as root, whether the image that
-    stays really boots without early binding
+    stays really boots without giving the GPU, with the ``ids``, to vfio-pci
     """
     none_left = _("No boot entry is left without early binding.")
     if fallback is None:
@@ -2245,12 +2516,12 @@ def _checked_fallback(snapshot, fallback):
     names = {"image": image}
     if not facts.readable:
         return None, [_("lsinitrd cannot read %(image)s.") % names, none_left]
-    if facts.config or facts.forces_vfio:
+    if facts.takes(ids):
         return None, [_("%(image)s has early binding already.") % names, none_left]
     if fallback == RESCUE and snapshot.boot.entries is not None:
         if snapshot.rescue.entry_id is None:
             return None, [_("No boot entry starts the rescue kernel."), none_left]
-    if not facts.modules & _HOST_DRM_MODULES:
+    if not facts.keeps_display:
         text = _(
             "%(image)s does not hold the host's graphics driver, so with it vfio-pci takes the "
             "whole GPU too."
@@ -2288,17 +2559,23 @@ def _monitor_note():
     )
 
 
-def _fallback_notes(fallback):
+def _fallback_notes(snapshot, fallback):
     """(what the plan says about the way back, what the result repeats)"""
     if fallback is None:
         return [], [_("No boot entry is left without early binding.")]
+    names = {"kver": fallback}
+    facts = snapshot.images.get(_fallback_image(fallback, snapshot.rescue))
+    if facts is not None and not (facts.keeps_display and facts.lacks_vfio):
+        if fallback == RESCUE:
+            return [_("The rescue boot entry stays as a fallback.")], []
+        text = _("%(kver)s keeps its current image as a fallback until a kernel update removes it.")
+        return [text % names], [text % names]
     if fallback == RESCUE:
         text = _(
             "The rescue boot entry stays as a fallback: with it the display function of the GPU "
             "keeps its host driver, and the other functions go to vfio-pci."
         )
         return [text], []
-    names = {"kver": fallback}
     text = _(
         "%(kver)s keeps its current image as a fallback; when it boots, the display function of "
         "the GPU stays with the host driver, and the other functions go to vfio-pci."
@@ -2350,13 +2627,14 @@ def plan_setup_vfio(snapshot, gpu=None):
 
     refusals += _setting_refusals(snapshot) + _general_refusals(snapshot)
     refusals += _boot_refusals(snapshot, fallback, sha256)
-    refusals += _disk_refusals(snapshot, waiting, backup_bytes) if waiting else []
-    recorded, warnings = _checked_fallback(snapshot, fallback)
+    no_space = _disk_refusals(snapshot, waiting, backup_bytes) if waiting else []
+    refusals += no_space if steps or snapshot.privileged else []
+    recorded, warnings = _checked_fallback(snapshot, fallback, {_id_of(state) for state in states})
     # While another change of these files is unfinished, the engine has to
     # say so, whatever the files and images look like
     satisfied = snapshot.privileged and not snapshot.unfinished and not waiting and not refusals
     restart = _restart_note(states)
-    plan_lines, result_lines = _fallback_notes(recorded)
+    plan_lines, result_lines = _fallback_notes(snapshot, recorded)
     if satisfied:
         notes = [restart] + warnings + _leftover_notes(snapshot, sweep=False)
     else:
@@ -2364,7 +2642,7 @@ def plan_setup_vfio(snapshot, gpu=None):
         notes += _leftover_notes(snapshot, sweep=True)
         notes += [_unchanged_note()] + plan_lines + [_monitor_note()]
         if not snapshot.privileged:
-            notes += _unseen_notes(snapshot)
+            notes += _unseen_notes(snapshot) + ([] if steps else _disk_notes(no_space))
     after_apply = [restart, _unchanged_note()] + result_lines + [_monitor_note()]
     if rebuilt:
         steps.append(
@@ -2431,8 +2709,10 @@ def plan_remove_vfio(snapshot):
     clean = all(each is not None and each.readable and not each.config for each in facts)
     satisfied = snapshot.privileged and not steps and clean
     satisfied = satisfied and not snapshot.unfinished and not refusals
-    if not satisfied:
-        refusals += _disk_refusals(snapshot, snapshot.kernels, backup_bytes, emergency=True)
+    no_space = _disk_refusals(snapshot, snapshot.kernels, backup_bytes, emergency=True)
+    unsure = not steps and not snapshot.privileged
+    if not satisfied and not unsure:
+        refusals += no_space
     warnings = []
     if snapshot.rescue is not None and snapshot.rescue.image_exists:
         image = _rescue_image(snapshot.rescue)
@@ -2456,7 +2736,8 @@ def plan_remove_vfio(snapshot):
         notes = warnings + _leftover_notes(snapshot, sweep=False)
     else:
         notes = [_backup_note(saved)] + _leftover_notes(snapshot, sweep=True)
-        notes += host_driver_notes() if snapshot.kernels else []
+        notes += [_("Restart required.")] + host_driver_notes() if snapshot.kernels else []
+        notes += _disk_notes(no_space) if unsure else []
     if snapshot.kernels:
         steps.append(
             InitramfsStep(
@@ -2550,6 +2831,7 @@ class _Slot:
             hostinspect.function_state(env.hostfs, address) for address in gpu.passthrough_addresses
         )
         self.address = str(gpu.address)
+        self.key = gpu.address.slot_key
         self.states = [state for state in states if state is not None]
         self.unbound = [state for state in self.states if state.driver != VFIO_DRIVER]
         self.ids = {
@@ -2588,11 +2870,16 @@ class _Host:
         self.running = running_kernel(env.hostfs)
         self.args = hostinspect.kernel_cmdline(env.hostfs)
         self.devices = hostinspect.pci_devices(env.hostfs)
+        self.connectors = hostinspect.drm_connectors(env.hostfs)
         self._images = {}
 
     @functools.cached_property
     def boot(self):
         return hostinspect.boot_snapshot(self.env)
+
+    @functools.cached_property
+    def rescue(self):
+        return _rescue_of(self.env, self.boot)
 
     @functools.cached_property
     def other(self):
@@ -2613,12 +2900,25 @@ class _Host:
         entry = _applied_setup(self.entries)
         if entry is not None:
             return entry.get("fallback")
-        rescue = self.boot.rescue
-        return RESCUE if rescue is not None and rescue.image_exists else None
+        return RESCUE if self.rescue is not None and self.rescue.image_exists else None
+
+    @property
+    def untouched(self):
+        """
+        The version of the kernel whose image setup-vfio would leave alone
+        now. It need not be the fallback: when that image could not be one,
+        the record has none.
+        """
+        recorded = (_applied_setup(self.entries) or {}).get("fallback")
+        return choose_fallback(self.kernels, self.rescue, self.running, recorded)
 
     @property
     def config_sha256(self):
         return _content_sha256(self.configs[0])
+
+    def shows_elsewhere(self, slot):
+        """True when a monitor is connected to another graphics card; else setup-vfio is refused"""
+        return any(_shows_host(self, connector, slot.key) for connector in self.connectors)
 
     def image(self, image):
         """The ImageFacts of ``image``, asked once"""
@@ -2630,9 +2930,7 @@ class _Host:
         """True when both files are there and name every function of ``slot``"""
         if not slot.ids or not all(config.ours for config in self.configs):
             return False
-        text = self.configs[0].data.decode("utf-8", errors="replace")
-        ids = [each for _number, _line, found in vfio_lines(text) for each in found or ()]
-        return slot.ids <= set(ids)
+        return slot.ids <= _config_ids(self.configs[0].data.decode("utf-8", errors="replace"))
 
 
 def check_gpu_binding(env, _conn):
@@ -2642,8 +2940,14 @@ def check_gpu_binding(env, _conn):
         return []
     host = _Host(env, len(gpus) > 1)
     results = []
-    for gpu in gpus:
-        slot = _Slot(env, gpu)
+    slots = [_Slot(env, gpu) for gpu in gpus]
+    for slot in slots:
+        reason = _host_card_text(host, slot, slots)
+        if reason is not None:
+            title = _("%(bdf)s is not the passthrough GPU") % {"bdf": slot.address}
+            lines = _function_lines(host, slot) + [reason]
+            results.append(slot.result(STATUS_INFO, title, lines, note=True))
+            continue
         results.append(_binding_result(host, slot))
         results += _boot_vga_results(host, slot)
         # Files and images may be half changed while a change is unfinished
@@ -2653,6 +2957,23 @@ def check_gpu_binding(env, _conn):
             results += _setting_results(host, slot)
             results.append(_fallback_result(host, slot))
     return results
+
+
+def _host_card_text(host, slot, slots):
+    """
+    Why this computer keeps the card in ``slot`` for itself, or None. A
+    single card is always meant for the virtual machine: when the monitor
+    is on it, the user has to connect that elsewhere.
+    """
+    if len(slots) < 2 or not slot.unbound or host.covers(slot):
+        return None
+    if any(host.covers(each) for each in slots):
+        return _("The configuration files of blueVM name another NVIDIA GPU.")
+    connected = [each.address for each in host.connectors if each.status == "connected"]
+    if any(address is not None and address.slot_key == slot.key for address in connected):
+        if not host.shows_elsewhere(slot):
+            return _("It is the only graphics card that a monitor is connected to.")
+    return None
 
 
 def _kind_text(state):
@@ -2763,8 +3084,8 @@ def _setup_command(host, slot):
     return "sudo bluevm-host setup-vfio" + (" --gpu " + slot.address if host.several else "")
 
 
-def _before_setup(host):
-    """What has to be finished before setup-vfio runs, as sentences; it is refused until then"""
+def _unfinished_first(host):
+    """The records that have to be closed before setup-vfio runs, as sentences"""
     sentences = []
     for entry in host.entries:
         if entry["state"] in txn.OPEN_STATES:
@@ -2775,9 +3096,33 @@ def _before_setup(host):
             continue
         text = _("First finish %(txid)s with '%(command)s'.")
         sentences.append(text % {"txid": entry["txid"], "command": command})
-    if host.other[0]:
-        sentences.append(_("First remove the other settings of vfio-pci that are named here."))
     return sentences
+
+
+def _settings_first(host):
+    """The same about other settings of vfio-pci"""
+    settings = host.other[0]
+    if not settings:
+        return []
+    configured = all(config.ours for config in host.configs)
+    text = _("First remove the other settings of vfio-pci that are named here.")
+    return [text] + _restart_first(settings, configured)
+
+
+def _before_setup(host):
+    """What has to be done before setup-vfio runs, as sentences; it is refused until then"""
+    return _unfinished_first(host) + _settings_first(host)
+
+
+def _removal_advice(host, slot, settings):
+    """How to get rid of ``settings`` while the configuration of blueVM is in place"""
+    if not any(setting.source == IN_FILE for setting in settings):
+        return _settings_advice(settings, True)
+    # An image can hold the lines of a file
+    then = _("Then run '%(command)s' and restart the computer.") % {
+        "command": _setup_command(host, slot)
+    }
+    return " ".join(_unfinished_first(host) + [_settings_advice(settings, True, then)])
 
 
 def _other_lines(host):
@@ -2793,11 +3138,13 @@ def _unconfigured_result(host, slot, title, lines):
         lines.append(_("The configuration files of blueVM do not cover this GPU completely."))
     lines += _other_lines(host)
     lines.append(_no_detach())
+    sentences = _before_setup(host)
+    if not host.shows_elsewhere(slot):
+        sentences.append(_("First connect the monitor to the motherboard output."))
     advice = _('Run "%(command)s" and restart. The integrated GPU keeps driving the desktop.') % {
         "command": _setup_command(host, slot)
     }
-    advice = " ".join(_before_setup(host) + [advice])
-    return slot.result(STATUS_ERROR, title, lines, advice, SETUP)
+    return slot.result(STATUS_ERROR, title, lines, " ".join(sentences + [advice]), SETUP)
 
 
 def _deciding_entry(entries):
@@ -2824,7 +3171,7 @@ def _default_error_lines(host):
         return []
     names = {
         "reason": printable(host.boot.default_error or _("it is not in the list of grubby")),
-        "advice": _default_advice(host.boot, None),
+        "advice": host.boot.default_advice,
     }
     if names["advice"]:
         return [_("The default boot entry could not be read (%(reason)s). %(advice)s") % names]
@@ -2926,10 +3273,14 @@ def _find_cause(host, slot):
             return _Cause(text, default.advice, default.action)
         return _boot_cause(host, text)
 
-    settings = [each for each in host.other[0] if each.replaces and not slot.ids <= set(each.ids)]
+    settings = [
+        each
+        for each in host.other[0]
+        if each.replaces and (each.ids is None or not slot.ids <= set(each.ids))
+    ]
     if settings:
         text = _settings_text(settings, host.devices, host.inventory)
-        return _Cause(text, _settings_advice())
+        return _Cause(text, _removal_advice(host, slot, settings))
     if not hostinspect.iommu_state(host.env.hostfs).group_count:
         off = [arg for arg in host.args if arg in _IOMMU_OFF_ARGUMENTS]
         text = _("The IOMMU is off: this computer has no IOMMU groups.")
@@ -2983,24 +3334,46 @@ def _image_results(host, slot):
     """For root: installed kernels that start without early binding although they should not"""
     if not host.privileged:
         return []
-    lacking, lines = [], []
-    for kernel in host.kernels:
-        if kernel.kver == host.fallback:
-            continue
-        problems = [_("%(image)s does not exist.") % {"image": kernel.image}]
-        if kernel.image_exists:
-            problems = image_problems(host.image(kernel.image), kernel.image, host.config_sha256)
-        if problems:
-            lacking.append(kernel.kver)
-            lines += problems
-    if not lacking:
-        return []
-    title = _("%(kvers)s would start without early binding of %(bdf)s") % {
-        "kvers": _joined(lacking),
+    lacking = [
+        kernel
+        for kernel in host.kernels
+        if kernel.kver != host.fallback and _kernel_problems(host, kernel)
+    ]
+    kept = [kernel for kernel in lacking if kernel.kver == host.untouched]
+    rebuilt = [kernel for kernel in lacking if kernel not in kept]
+    results = []
+    if rebuilt:
+        advice = _setup_cause(host, slot, "").advice
+        results.append(_image_result(host, slot, rebuilt, advice, SETUP))
+    if kept:
+        advice = _("setup-vfio leaves this image alone, so build it with '%(command)s'.") % {
+            "command": _dracut_command(kept[0])
+        }
+        if any(setting.source == IN_FILE for setting in host.other[0]):
+            advice = "%s %s" % (_settings_first(host)[0], advice)
+        results.append(_image_result(host, slot, kept, advice))
+    return results
+
+
+def _kernel_problems(host, kernel):
+    """Why ``kernel`` starts without early binding, as sentences"""
+    if not kernel.image_exists:
+        return [_("%(image)s does not exist.") % {"image": kernel.image}]
+    return image_problems(host.image(kernel.image), kernel.image, host.config_sha256)
+
+
+def _image_result(host, slot, kernels, advice, action=None):
+    lines = [problem for kernel in kernels for problem in _kernel_problems(host, kernel)]
+    facts = [host.image(kernel.image) for kernel in kernels if kernel.image_exists]
+    replacing = [setting for each in facts for setting in each.replacing]
+    storage = _taken_devices(replacing, host.devices, host.inventory)[1]
+    if storage:
+        lines.append(_storage_text(storage))
+    title = _("%(kvers)s would start without the early binding that is set up for %(bdf)s") % {
+        "kvers": _joined(kernel.kver for kernel in kernels),
         "bdf": slot.address,
     }
-    advice = _setup_cause(host, slot, "").advice
-    return [slot.result(STATUS_WARNING, title, lines, advice, SETUP)]
+    return slot.result(STATUS_WARNING, title, lines, advice, action)
 
 
 def _default_results(host, slot):
@@ -3014,51 +3387,57 @@ def _default_results(host, slot):
 
 def _setting_results(host, slot):
     """Other settings of vfio-pci, also while the GPU is still bound as it should be"""
-    lines = _other_lines(host)
-    if not host.other[0]:
-        # Only files that could not be read; root is told about them
-        if not lines or not host.privileged:
-            return []
-    title = _("Another setting tells vfio-pci which devices to take")
-    return [slot.result(STATUS_WARNING, title, lines, _settings_advice())]
+    settings, unreadable = host.other
+    if settings:
+        title = _("Another setting tells vfio-pci which devices to take")
+        advice = _removal_advice(host, slot, settings)
+    elif unreadable and host.privileged:
+        title = _("Files that can tell vfio-pci which devices to take cannot be read")
+        advice = _unreadable_advice()
+    else:
+        # A normal user cannot read every file
+        return []
+    return [slot.result(STATUS_WARNING, title, _other_lines(host), advice)]
 
 
 def _fallback_result(host, slot):
     """Whether a boot entry without early binding is left, and which"""
-    problem = _fallback_problem(host)
+    problem = _fallback_problem(host, slot)
     if problem is not None:
         title = _("No boot entry without early binding remains")
         return slot.result(STATUS_WARNING, title, [problem], _safe_display_advice())
+    facts = None
+    if host.privileged:
+        facts = host.image(_fallback_image(host.fallback, host.rescue))
+    names = {"kver": host.fallback, "bdf": slot.address}
+    keeps = facts is None or facts.keeps_display
     if host.fallback == RESCUE:
         title = _("The rescue entry is the fallback")
-        lines = []
-    else:
-        names = {"kver": host.fallback}
+    elif keeps:
         title = _(
             "%(kver)s is the fallback kernel: it keeps the host driver until a kernel update "
             "removes it"
         )
-        title, lines = title % names, []
-    lines.append(
-        _(
-            "When it is started, the display function of %(bdf)s keeps its host driver. The other "
-            "functions go to vfio-pci, because the files in /etc apply there as well."
-        )
-        % {"bdf": slot.address}
-    )
+    else:
+        title = _("%(kver)s is the fallback kernel until a kernel update removes it")
+    if keeps:
+        text = _("When it is started, the display function of %(bdf)s keeps its host driver.")
+        lines = [text % names]
+        if facts is None or facts.lacks_vfio:
+            lines[0] += " " + _(
+                "The other functions go to vfio-pci, because the files in /etc apply there as "
+                "well."
+            )
+    else:
+        lines = [_("Its image does not hold the host's graphics driver: vfio-pci takes it all.")]
     if not host.privileged:
         lines.append(_("Needs root to check: whether its image still has no early binding."))
-    else:
-        modules = host.image(_fallback_image(host.fallback, host.boot.rescue)).modules
-        if not modules & _HOST_DRM_MODULES:
-            text = _("Its image does not hold the host's graphics driver: vfio-pci takes it all.")
-            lines.append(text)
-    return slot.result(STATUS_INFO, title, lines, note=host.privileged)
+    return slot.result(STATUS_INFO, title % names, lines, note=host.privileged)
 
 
-def _fallback_problem(host):
+def _fallback_problem(host, slot):
     """Why the recorded fallback is no way back any more, or None"""
-    fallback, rescue = host.fallback, host.boot.rescue
+    fallback, rescue = host.fallback, host.rescue
     if fallback is None:
         return _("setup-vfio found no boot entry that could stay without early binding.")
     if fallback == RESCUE:
@@ -3075,6 +3454,6 @@ def _fallback_problem(host):
     facts = host.image(image)
     if not facts.readable:
         return _("lsinitrd cannot read %(image)s.") % {"image": image}
-    if facts.config or facts.forces_vfio:
+    if facts.takes(slot.ids):
         return _("%(image)s has early binding as well.") % {"image": image}
     return None

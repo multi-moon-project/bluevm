@@ -3296,6 +3296,21 @@ def test_bluevm_txn_drift(hosts):
 
 
 @pytest.mark.usefixtures("ops")
+def test_bluevm_txn_drift_advice(hosts, monkeypatch):
+    # --abandon gives up a record that could still be rolled back, so a step
+    # that knows a better way out says it itself
+    env = hosts()
+    txid = _apply(env, *MIXED)
+    _put(env, HOOK, "#!/usr/bin/false\n# edited\n", 0o755)
+    own = ("drift", "The disk is not mounted.", "Mount it.")
+    monkeypatch.setattr(txn.DirStep, "drift", lambda self, env: [txn.Refusal(*own)])
+    first, (code, message, advice) = _refusals(env, "rollback", txid, "--yes")
+    assert first == own
+    assert (code, message) == ("drift", "%s was changed after bluevm-host changed it." % HOOK)
+    assert "--abandon" in advice
+
+
+@pytest.mark.usefixtures("ops")
 def test_bluevm_txn_rollback_changed_meanwhile(hosts):
     # SEC-19: the plan is made again under the lock
     env = hosts()
