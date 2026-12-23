@@ -1556,6 +1556,10 @@ Fedora 45, kernel 7.2.11-300, libvirt 12.6.0, QEMU 11.1.2, packages of commit `6
   `permissive=1`, as in F9.24. The mode stayed enforcing, Secure Boot on, the lockdown `integrity`.
 - **Huge pages:** 8192 pages of 2 MiB were there in every start, on a desktop in use with about 26 GiB available, and
   `virsh start` took 2 to 3 seconds with them. After every stop the pool was 0 and no ledger was left.
+- **Huge pages after heavy use:** after half an hour of test runs and test VMs on the PC the hook refused two starts as too
+  fragmented. It had got 1543 and then 4411 of 8192 pages, each time with one compaction. The third start, about a minute
+  after the first, got all of them. So every round gains, and one compaction is too few (finding MEM-2 in PROGRESS).
+  Each write to `compact_memory` left one AVC with `permissive=1`, as in F9.24.
 - **The card** with an installed Windows and the NVIDIA driver 32.0.16.1088: after seven of seven clean stops both functions
   were on vfio-pci, and the kernel logged only the lines "resetting", "reset done" and "enabling device".
 - **Windows and the power button:** at the lock screen, with nobody signed in, Windows 11 26H2 (build 26300) ignored the ACPI

@@ -1403,8 +1403,12 @@ def _swap(host):
 
 
 def _replace_by_directory(host):
+    # Both exist for a moment. A directory that is made after the file is gone
+    # can get its inode number, for example on ext4, and then it does not look
+    # like another file. /dev/shm is a tmpfs, which never uses a number again.
+    host.build.mkdir(SHM + ".new")
     host.build.remove(SHM)
-    host.build.mkdir(SHM)
+    os.rename(host.path(SHM + ".new"), host.path(SHM))
 
 
 @pytest.mark.parametrize(

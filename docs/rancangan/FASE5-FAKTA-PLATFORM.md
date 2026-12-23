@@ -142,6 +142,12 @@ high; replaced medium)
   libsamplerate-devel. The font dejavu-sans-mono-fonts is only the preferred one (F2.10).
 - `wayland-protocols-devel` is not needed: both versions use the copy in their own archive (run without the package).
 - Run: `dnf` installed 363 packages in a bare container. On the reference PC about 62 would be new (by comparing names).
+- Run on 23 December 2026, with exactly the package list and the commands of section 8.2 of the design, in a new
+  container without a network during the build: 22 seconds, no warning. **The finished program needs no new package on
+  the reference PC:** `ldd -r` finds every library and symbol there, although some packages are older than in the
+  container (glibc 2.44-1 instead of 2.44-3, pipewire-libs 1.6.9 instead of 1.6.12), and `--help` names `Looking Glass
+  (B7)`. nettle3.10, libdecor, libsamplerate and pipewire-libs are part of that Fedora Workstation installation. So the
+  client can be built in a container and copied into `~/.local`; `CMAKE_INSTALL_PREFIX` must name the final folder.
 - B8 takes `nettle-devel` 4.0 and also needs `fuse3-devel`, and `fuse3` to run. `usbredir-devel` is only for sound over
   USB (F3.6).
 - **Taking the packages back:** `dnf history undo <number>` restores the exact list right after the installation. After
@@ -817,8 +823,11 @@ reference PC)
 - Sources: SD src/tmpfiles/tmpfiles.c , SD man/tmpfiles.d.xml , tests and policy query on the reference PC
   (systemd 262-3.fc45) , a recording of 20 cases as root in a VM, kept outside this repository, with 18 of its answers in
   tests/data/bluevm/tools/tmpfiles-shared-memory.json
-- Design: the two lines of section 6.1; the step checks the result itself (section 6.3). HL-2 repeats the run on the
-  reference PC with the command.
+- **On the reference PC** (23 December 2026) `bluevm-host setup-looking-glass` replaced the file that QEMU had made
+  (0644 qemu:qemu, `svirt_tmpfs_t`) by the prepared one: `qemu:wheel`, 0660, `svirt_image_t`, size 0. With Windows running it
+  had 32 MiB and the same owner, mode and label, without an AVC about it.
+- Design: the two lines of section 6.1; the step checks the result itself (section 6.3). HL-2 repeats the run after a
+  restart of the reference PC.
 
 **F4.9 At boot two services create files below /dev before any user can log in.** (high)
 - `systemd-tmpfiles-setup-dev-early.service` runs `systemd-tmpfiles --prefix=/dev --create --boot --graceful`,
@@ -878,6 +887,13 @@ reference PC)
 **F4.13 A file owned by the desktop user disappears at logout.** (high)
 - logind's `RemoveIPC=` is on by default: at the last logout of a normal user every file of that user in /dev/shm is
   deleted. Files of root and of system users are left alone.
+- **For this logind looks at every name in /dev/shm, and the policy does not let it look at the prepared file** (run in a
+  Fedora 45 VM, 23 December 2026): one AVC (`systemd_logind_t`, `getattr` on `svirt_image_t`, permissive=0) and the line
+  `Failed to stat() POSIX shared memory segment /dev/shm/looking-glass: Permission denied` at each last logout. It does no
+  harm: logind went on with the next name, removed the user's own files before and after it, and the prepared file
+  stayed. Asked through /sys/fs/selinux/access, the policy of the reference PC lets logind look at `svirt_tmpfs_t`, the
+  label of the file that QEMU makes itself, and lets `svirt_t` and `systemd_tmpfiles_t` do with that type all that
+  section 6 needs (finding LG-2 in PROGRESS).
 - Sources: SD src/shared/clean-ipc.c (lines 23-31, 217-291) , SD man/logind.conf.xml , logind.conf on the reference PC
 - Design: the owner is the system user `qemu`, not the desktop user (L-D6).
 
