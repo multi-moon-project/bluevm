@@ -53,6 +53,7 @@ from virtinst.bluevm import hostcli, hostfs, hostrun, hostwrite, txn
 from virtinst.bluevm import qemuhook
 from virtinst.bluevm import hostclient
 from virtinst.bluevm import lgshm
+from virtinst.bluevm import lookingglass
 from virtinst.bluevm.hostfs import HostFS
 
 FIXED_NOW = datetime.datetime(2026, 12, 21, 10, 15, tzinfo=datetime.timezone.utc)
@@ -4481,3 +4482,76 @@ HOST_DEFAULTS += [
     ("lgshm local_ids", lambda _tmp_path: lambda: lgshm.local_ids((None, None))),
     ("lgshm owner_name", lambda _tmp_path: lambda: lgshm.owner_name(0)),
 ]
+
+
+#######################################
+# Slice L2a: the Looking Glass client #
+#######################################
+
+HOST_DEFAULTS += [
+    ("lookingglass find_client", lambda _tmp_path: lambda: lookingglass.find_client({})),
+    (
+        "lookingglass popen",
+        lambda _tmp_path: lambda: lookingglass.probe_client("/usr/bin/looking-glass-client"),
+    ),
+]
+
+# The options keep the start of Python short
+_LOOKING_GLASS_CLIENT = """#!%s -IS
+import os
+import signal
+import sys
+import time
+
+if sys.argv[1:] == ["--help"]:
+    with open(__file__ + ".answer", "rb") as f:
+        os.write(2, f.read())
+    sys.exit(%d)
+%s
+"""
+
+
+def looking_glass_client(folder, answer, start="", status=255):
+    """
+    Write a stand-in for the Looking Glass client into ``folder`` and return
+    its path. For --help it prints the bytes ``answer`` to stderr and ends
+    with ``status``. With other arguments it runs the Python code ``start``,
+    which has os, signal, sys and time. The answer is in a file beside it,
+    <path>.answer, so a test can change it and leave the program as it is.
+    """
+    path = os.path.join(str(folder), "looking-glass-client")
+    os.makedirs(str(folder), exist_ok=True)
+    with open(path + ".answer", "wb") as f:
+        f.write(answer)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(_LOOKING_GLASS_CLIENT % (sys.executable, status, start))
+    os.chmod(path, 0o755)
+    return path
+
+
+class RecordingPopen:
+    """
+    A popen that starts real processes and records them: ``calls`` has the
+    (argv, keyword arguments) of each one, ``processes`` its Popen. A
+    fixture calls end() after the test, so that a failed one leaves nothing
+    behind.
+    """
+
+    def __init__(self):
+        self.calls = []
+        self.processes = []
+        # A test can replace subprocess.Popen by this object
+        self._popen = subprocess.Popen
+
+    def __call__(self, argv, **kwargs):
+        self.calls.append((argv, kwargs))
+        process = self._popen(argv, **kwargs)
+        self.processes.append(process)
+        return process
+
+    def end(self):
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+        for process in self.processes:
+            process.wait(10)

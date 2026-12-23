@@ -1403,6 +1403,7 @@ class SetupView:
     access_fix_text: list[str]                   # SAF-14: undo commands
 
 def domain_state(dom) -> tuple[str, bool]       # from dom.state()[0] and dom.isActive()
+def has_emulated_display(guest) -> bool         # L2a of FASE5: a video device with another model than "none"
 def evaluate(guest, record, state, active, *, record_state="ok",
              readiness=None, results=None, live_guest=None) -> SetupView
 ```

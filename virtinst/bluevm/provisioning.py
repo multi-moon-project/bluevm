@@ -1020,6 +1020,15 @@ def display_mode(guest):
     return DISPLAY_DIRECT
 
 
+def has_emulated_display(guest):
+    """
+    True when the console window can show a picture: the guest has a video
+    device with another model than "none". ``guest`` is parsed from the live
+    XML while the VM runs, else from the stored one.
+    """
+    return any(model != "none" for model in _video_models(guest))
+
+
 def _step_texts(mode):
     """step id -> (label, help text); built at call time so that _() applies"""
     lg = mode == DISPLAY_LG

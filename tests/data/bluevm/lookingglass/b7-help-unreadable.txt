@@ -1,0 +1,5 @@
+00:00:00.000 [I]              main.c:1858 | main                           | Looking Glass (B7)
+00:00:00.000 [I]              main.c:1859 | main                           | Locking Method: Atomic
+00:00:00.000 [I]           cpuinfo.c:38   | cpuInfo_log                    | CPU Model: AMD Ryzen 5 5500GT with Radeon Graphics
+00:00:00.000 [I]           cpuinfo.c:39   | cpuInfo_log                    | CPU: 1 sockets, 6 cores, 12 threads
+00:00:00.018 [I]            config.c:615  | config_load                    | Loading config from: /home/tester/.config/looking-glass/client.ini

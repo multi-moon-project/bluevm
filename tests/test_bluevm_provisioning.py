@@ -151,6 +151,7 @@ from virtinst.bluevm.provisioning import (
     force_off,
     force_off_confirmation,
     gpu_handoff_text,
+    has_emulated_display,
     hostdev_address,
     hugepage_status,
     is_finalized,
@@ -1482,6 +1483,26 @@ def test_bluevm_provisioning_evaluate_restore_display():
     assert display_mode(no_video) == DISPLAY_DIRECT
     view = evaluate(no_video, direct_record, STATE_SHUTOFF, False)
     assert not view.actions[ACTION_RESTORE_DISPLAY].visible
+
+
+def test_bluevm_provisioning_has_emulated_display():
+    """L2a of FASE5: with which video devices the console window shows a picture"""
+    conn = wizard_conn()
+    guest, record = _install_guest(conn)
+    assert has_emulated_display(guest)
+    assert not has_emulated_display(_finalize(guest, record))
+    vga, none = '<video><model type="vga"/></video>', '<video><model type="none"/></video>'
+    for videos, expected in [
+        (vga, True),
+        (none, False),
+        ('<video><model type="virtio" heads="1"/></video>', True),
+        (vga + vga, True),
+        (vga + none, True),
+        (none + vga, True),
+        ("", False),
+    ]:
+        xml = "<domain type='kvm'><devices>%s</devices></domain>" % videos
+        assert has_emulated_display(parse_guest(conn, xml)) == expected, videos
 
 
 def test_bluevm_provisioning_evaluate_result_wording():
