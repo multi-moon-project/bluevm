@@ -63,7 +63,7 @@
     "========================================================================",
     "drwxr-xr-x   2 root     root            0 Sep  9 00:00 .",
     "lrwxrwxrwx   1 root     root            7 Sep  9 00:00 bin -> usr/bin",
-    1,
+    "drwxr-xr-x   2 root     root            0 Sep  9 00:00 dev",
     "drwxr-xr-x   2 root     root            0 Sep  9 00:00 etc",
     "-rw-------   1 root     root            0 Sep  9 00:00 etc/.pwd.lock",
     "drwxr-xr-x   2 root     root            0 Sep  9 00:00 etc/authselect",

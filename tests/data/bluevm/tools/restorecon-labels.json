@@ -112,6 +112,28 @@
    "reads": false
   },
   {
+   "name": "/usr/bin/bluevm-host with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /usr/bin/bluevm-host",
+   "host": {
+    "labels": {
+     "/usr/bin/bluevm-host": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /usr/bin/bluevm-host from system_u:object_r:tmp_t:s0 to system_u:object_r:bin_t:s0\n",
+   "reads": false
+  },
+  {
+   "name": "/var/log/bluevm-host.log with a wrong type",
+   "call": "/usr/bin/restorecon -n -v /var/log/bluevm-host.log",
+   "host": {
+    "labels": {
+     "/var/log/bluevm-host.log": "system_u:object_r:tmp_t:s0"
+    }
+   },
+   "stdout": "Would relabel /var/log/bluevm-host.log from system_u:object_r:tmp_t:s0 to system_u:object_r:var_log_t:s0\n",
+   "reads": false
+  },
+  {
    "name": "a directory that was made in /run",
    "call": "/usr/bin/restorecon -n -v /run/bluevm",
    "host": {

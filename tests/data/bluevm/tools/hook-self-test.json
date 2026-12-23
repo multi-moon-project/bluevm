@@ -1,0 +1,16 @@
+{
+ "tool": "python3-3.15.3-1.fc45.x86_64",
+ "about": "What blueVM's own hook reports, which Python runs. The computer was a virtual machine without a keyboard.",
+ "recorded": "22 December 2026 in a disposable Fedora 45 VM",
+ "cases": [
+  {
+   "name": "the report of the installed hook",
+   "call": "/etc/libvirt/hooks/qemu.d/bluevm --self-test",
+   "stdout": "{\"default_page_kib\": 2048, \"hook_format\": 1, \"inventory\": {\"errors\": [], \"input_pci\": [], \"keyboards\": 0, \"storage_pci\": [\"0000:00:01.0\"]}, \"page_sizes_kib\": [2048, 1048576], \"python\": \"3.15.3\"}\n",
+   "reads": {
+    "state": "applied",
+    "says": []
+   }
+  }
+ ]
+}

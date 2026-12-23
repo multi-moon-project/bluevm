@@ -1513,6 +1513,14 @@ def test_bluevm_vfio_listed_files():
     assert links == {"/etc/os-release": "initrd-release", "/lib": "usr/lib"}
 
 
+def test_bluevm_vfio_listed_modules():
+    # Not a file whose name only starts like that of a module
+    start = "-rw-r--r--   1 root     root        40960 Sep  9 00:00 usr/lib/modules/x/"
+    names = ("vfio-pci.ko.xz", "loop.ko", "vfio.ko.xz.old", "nouveau.ko-old.xz", "irqbypass.kobj")
+    lines = [start + name for name in names]
+    assert getattr(vfio, "_listed_modules")(lines) == {"vfio_pci", "loop"}
+
+
 VFIO_LINE = "options vfio-pci " + FOREIGN + "\n"
 OTHER_LINE = "options vfio-pci ids=8086:1534\n"
 ETC, USR = "/etc/modprobe.d/", "/usr/lib/modprobe.d/"

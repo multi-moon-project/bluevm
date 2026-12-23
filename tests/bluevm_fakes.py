@@ -2599,6 +2599,8 @@ class FakeRestorecon:
         ("/boot/*", "boot_t"),
         ("/var/lib/bluevm*", "var_lib_t"),
         ("/run/bluevm*", "var_run_t"),
+        ("/usr/bin/*", "bin_t"),
+        ("/var/log/*", "var_log_t"),
     )
 
     def __init__(self, env):
@@ -3399,8 +3401,8 @@ def _cpio_match(pattern, name):
 
 
 def _listed(mode, count, size, name):
-    """A line of "cpio -tv" for a file of root"""
-    return "%s %3d root     root     %8d Sep  9 00:00 %s\n" % (mode, count, size, name)
+    """A line of "cpio -tv" for a file of root; the size of a device is its two numbers"""
+    return "%s %3d root     root     %8s Sep  9 00:00 %s\n" % (mode, count, size, name)
 
 
 class FakeImage:
@@ -3408,9 +3410,10 @@ class FakeImage:
     A fake initramfs image: JSON with the kernel version, the text of the
     configuration files, the paths of the modules and, when it has some,
     {path: target} of links. A file that is only listed can have its size
-    in the place of the text. The images that SysfsBuilder.kernel() and
-    rescue() write hold no configuration. An image that a killed cp cut off
-    starts with CUT: lsinitrd still finds its files, but exits 2.
+    in the place of the text. It holds NODES, or other devices as {path:
+    numbers}. The images that SysfsBuilder.kernel() and rescue() write hold
+    no configuration. An image that a killed cp cut off starts with CUT:
+    lsinitrd still finds its files, but exits 2.
     """
 
     CUT = b"cut off: "
@@ -3418,18 +3421,31 @@ class FakeImage:
     HOST_MODULES = ("gpu/drm/amd/amdgpu/amdgpu.ko.xz", "gpu/drm/nouveau/nouveau.ko.xz")
     VFIO_MODULES = ("vfio/pci/vfio-pci-core.ko.xz", "vfio/pci/vfio-pci.ko.xz", "vfio/vfio.ko.xz")
     FORCED = "/etc/cmdline.d/20-force_drivers.conf"
+    # What dracut makes in every image, except in a container
+    NODES = {
+        "/dev/console": "5,   1",
+        "/dev/kmsg": "1,  11",
+        "/dev/null": "1,   3",
+        "/dev/random": "1,   8",
+        "/dev/urandom": "1,   9",
+    }
 
-    def __init__(self, kver="", files=None, modules=HOST_MODULES, whole=True, links=None):
+    def __init__(
+        self, kver="", files=None, modules=HOST_MODULES, whole=True, links=None, nodes=None
+    ):
         self.kver = kver
         self.files = dict(files or {})
         self.modules = list(modules)
         self.whole = whole
         self.links = dict(links or {})
+        self.nodes = dict(self.NODES if nodes is None else nodes)
 
     def to_bytes(self):
         data = {"files": self.files, "kver": self.kver, "modules": self.modules}
         if self.links:
             data["links"] = self.links
+        if self.nodes != self.NODES:
+            data["nodes"] = self.nodes
         text = json.dumps(data, sort_keys=True, indent=1) + "\n"
         return (b"" if self.whole else self.CUT) + text.encode("ascii")
 
@@ -3441,8 +3457,8 @@ class FakeImage:
         whole = not data.startswith(cls.CUT)
         try:
             found = json.loads(data[0 if whole else len(cls.CUT) :].decode("ascii"))
-            links = found.get("links")
-            return cls(found["kver"], found["files"], found["modules"], whole, links)
+            links, nodes = found.get("links"), found.get("nodes")
+            return cls(found["kver"], found["files"], found["modules"], whole, links, nodes)
         except (ValueError, KeyError, TypeError):
             return None
 
@@ -3459,7 +3475,7 @@ class FakeImage:
         return any(os.path.basename(path).split(".")[0] == name for path in self.modules)
 
     def listing(self):
-        """What lsinitrd prints about its files and links, and the directories that hold them"""
+        """What lsinitrd prints about all that it holds, and the directories above that"""
         top = "/usr/lib/modules/%s/kernel/drivers/" % self.kver
         sizes = {top + path: 40960 for path in self.modules}
         for path, text in self.files.items():
@@ -3468,11 +3484,17 @@ class FakeImage:
         for path, target in self.links.items():
             name = "%s -> %s" % (path[1:], target)
             found[path[1:]] = _listed("lrwxrwxrwx", 1, len(target), name)
-        for path in list(found):
+        for path in [*found, *(path[1:] for path in self.nodes)]:
             while path:
                 path = os.path.dirname(path)
                 found.setdefault(path or ".", _listed("drwxr-xr-x", 2, 0, path or "."))
-        return "".join(found[path] for path in sorted(found))
+        lines = [found[path] for path in sorted(found)]
+        # Its "sort -k9" takes the time of a device for the name
+        lines[1:1] = [
+            _listed("crw-r--r--", 1, numbers, path[1:])
+            for path, numbers in sorted(self.nodes.items())
+        ]
+        return "".join(lines)
 
     def extract(self, pattern):
         """What cpio prints for ``pattern``: the files that match, joined; nothing for a link"""

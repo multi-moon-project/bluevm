@@ -12,18 +12,21 @@ recording.
 
 Most files in tests/data/bluevm/tools/ hold single calls. A case has
   name    what it shows
-  call    the command line without sudo, quoted as for a shell
+  call    the command line without sudo and env, quoted as for a shell
   host    how its host differed from the reference PC, see _host()
   exit, stdout, stderr    the answer, without a status of 0 or an empty text
   leaves  for a call that changes something: what was there afterwards
   reads   what blueVM makes of the answer, see READERS
   why     instead of "reads": why blueVM never makes this call
 A text of several lines can be a list of them. A number in it stands for
-that many lines that the sample leaves out.
+that many lines that the sample leaves out; of the listing of an image it
+keeps the directories above every file.
 
 A new recording, such as one of the owner's PC, needs a new file with such
-cases and no other change. Replace every id in it by a placeholder, and
-write down in "reads" what a person reads in the answer.
+cases and no other change. Write down in "reads" what a person reads in the
+answer. Replace every id in it by a placeholder, and look for the names of
+the computer, its users and its disks: a test finds ids and addresses, but
+no test can know a name.
 
 The other grubby-*.json files are a sample of a differential test that ran
 every case through the real grubby and FakeGrubby. A case has the host
@@ -44,15 +47,29 @@ import types
 import pytest
 
 from tests import bluevm_fakes as fakes
+from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hooks, hostclient, hostinspect, hostrun, vfio
+from virtinst.bluevm import bootargs, hooks, hostclient, hostinspect, hostrun, vfio
 
+DESIGN = os.path.join(utils.TOPDIR, "docs", "rancangan", "FASE4-BLUEVM-HOST.md")
 TOOLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bluevm", "tools")
 FILES = sorted(os.listdir(TOOLS_DIR))
 GRUBBY = "/usr/bin/grubby"
 ENTRIES = "/boot/loader/entries"
 # The ids that a recording may contain, instead of those of a computer
 PLACEHOLDERS = {fakes.MACHINE_ID, "0a1b2c3d-1111-4222-8333-444455556666"}
+# What else gives a computer or its user away
+PERSONAL = (
+    # A MAC address
+    "(?i)(?<![0-9a-f])[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}",
+    # IP addresses
+    "(?:[0-9]{1,3}[.]){3}[0-9]+",
+    r"(?i)(?<![\w:])(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}",
+    r"(?i)(?<![\w:])[0-9a-f]{1,4}(?::[0-9a-f]{1,4})*::[0-9a-f:]*",
+    # The owner in a list of files, and a home directory
+    r"[-bcdlps](?:[-r][-w][-xsStT]){3}[.+@]? +[0-9]+ +(?!root +root )\S+ +\S+",
+    "/home/[^/\\s]*",
+)
 
 
 def _read(name):
@@ -61,9 +78,24 @@ def _read(name):
 
 
 def _ids(text):
-    """The machine ids and UUIDs in ``text``"""
+    """The machine ids, UUIDs and shorter ids of file systems in ``text``"""
+    # The "-" in the name of a systemd unit
+    text = re.sub(r"\\+x2d", "-", text)
     ids = re.findall("(?i)(?<![0-9a-f])[0-9a-f]{32}(?![0-9a-f])", text)
-    return {*ids, *re.findall("(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text)}
+    ids += re.findall("(?i)[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", text)
+    return {*ids, *re.findall(r"(?i)uuid[=/-]([0-9a-f][0-9a-f-]*)(?![\w-])", text)}
+
+
+def _personal_data(text):
+    """What ``text``, the source of a JSON file, holds of a real computer or its user"""
+    text = text.replace("\\n", "\n")
+    found = sorted(_ids(text) - PLACEHOLDERS)
+    for pattern in PERSONAL:
+        found += re.findall(pattern, text)
+    for address in re.findall(r"[\w.-]+@[\w.-]+", text):
+        if not re.search(r"[.](?:service|socket|target)\Z", address):
+            found.append(address)
+    return found
 
 
 ################
@@ -71,8 +103,8 @@ def _ids(text):
 ################
 
 RULE = fakes.FakeLsinitrd.RULE
-# A line about a file, link or directory in the listing of lsinitrd
-LISTED = re.compile(r"([-ld])\S{9} +[0-9]+ \S+ +\S+ +([0-9]+) .{12} (.+)")
+# The kind, size and name in a line of a listing; the size of a device is its two numbers
+LISTED = re.compile(r"([-ldbc])\S{9} +[0-9]+ \S+ +\S+ +([0-9]+(?:, +[0-9]+)?) .{12} (.+)")
 # What dracut also writes on a computer without a journal, when all is well
 HARMLESS = "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n"
 
@@ -86,6 +118,14 @@ def _text(recorded):
 
 def _answer(case):
     return case.get("exit", 0), _text(case.get("stdout", "")), _text(case.get("stderr", ""))
+
+
+def _listed(text):
+    """(kind, size, name) for each line of a listing"""
+    found = [(line, LISTED.fullmatch(line)) for line in text.splitlines()]
+    strange = [line for line, match in found if not match]
+    assert not strange
+    return [match.groups() for _line, match in found]
 
 
 def _calls():
@@ -120,6 +160,13 @@ def _entries(env):
 
 def _default_index(env):
     return hostinspect.boot_snapshot(env).default_index
+
+
+def _grubby_errors(env, target, remove, add):
+    env.active_step = "test"
+    step = bootargs.KernelArgsStep()
+    _private(step, "grubby")(env, target, (remove or "").split(), (add or "").split())
+    return _private(step, "grubby_errors")
 
 
 def _restored(env, path):
@@ -196,14 +243,22 @@ def _image_listing(env, image):
     }
 
 
-def _build(env, _image, _kver):
-    """How setup-vfio ends, and what it says about dracut"""
-    _status, out, _err = fakes.run_cli(env, ["setup-vfio", "--yes", "--json"])
+def _change(env, command, about):
+    """How a command ends that changes the host, and its messages with one of the words ``about``"""
+    _status, out, _err = fakes.run_cli(env, [command, "--yes", "--json"])
     result = json.loads(out)["result"]
     return {
         "state": result["state"],
-        "says": [text for text in result["messages"] if "dracut" in text],
+        "says": [text for text in result["messages"] if re.search(about, text)],
     }
+
+
+def _build(env, _image, _kver):
+    return _change(env, "setup-vfio", "dracut")
+
+
+def _self_test(env):
+    return _change(env, "install-hooks", "self-test|hook does not know")
 
 
 LOCK_PATH = r"rpm --eval %\{_rpmlock_path\}"
@@ -213,8 +268,7 @@ LOCK_PATH = r"rpm --eval %\{_rpmlock_path\}"
 READERS = (
     (r"grubby --info=ALL", _entries),
     (r"grubby --default-index", _default_index),
-    # The replay of the other grubby files calls the simulator directly
-    (r"grubby --update-kernel=\S+( --(remove-)?args=.+)+", None),
+    (r"grubby --update-kernel=(\S+)(?: --remove-args=(.+?))?(?: --args=(.+))?", _grubby_errors),
     (r"dracut --force (\S+) (\S+)", _build),
     (r"lsinitrd -f \*/modprobe\.d/\*\.conf (\S+)", _modprobe_files),
     (r"lsinitrd -f (/\S+) (\S+)", _image_file),
@@ -230,13 +284,12 @@ READERS = (
     (r"systemctl show -p ActiveState (\S+)", _private(hooks, "active_state")),
     (r"systemctl try-reload-or-restart (\S+)", lambda env, unit: _Reload([unit]).read(env)),
     (r"(?:virtqemud|libvirtd) --version", _version),
-    (r"bluevm --self-test", None),
+    (r"bluevm --self-test", _self_test),
 )
 # The command lines that nobody has recorded yet
 UNRECORDED = {
     r"lsinitrd -f \*/modprobe\.d/\*\.conf (\S+)": "The trial read one file at a time",
     r"rpm -qf --qf %\{NAME\}\\n (\S+)": "The trial asked without the end of the line",
-    r"bluevm --self-test": "No tool of Fedora: the simulator runs the hook of blueVM itself",
 }
 # Where a simulator says something else on purpose (section 16), and what
 ACCEPTED = {
@@ -284,7 +337,8 @@ def _write_image(builder, path, image, listing):
     The initramfs image ``image`` of a case. When its listing was recorded,
     it holds what the parser finds there: so the simulator prints the same
     lines again only if the parser missed none and the simulator has their
-    form.
+    form. The devices are those of the listing too: the parser leaves them
+    out, and an image that was built in a container has none.
     """
     if isinstance(image, str):
         data = {"empty": b"", "only microcode": b"early_cpio", "missing": None}[image]
@@ -292,13 +346,14 @@ def _write_image(builder, path, image, listing):
             builder.write(path, data, mode=0o600)
         return
     files = {name: _text(text) for name, text in image.get("files", {}).items()}
-    links = {}
+    links = nodes = None
     parts = listing.split(RULE)
     if len(parts) > 2:
         sizes, links = _private(vfio, "listed_files")(parts[-2].splitlines())
         files = {name: files.get(name, size or 0) for name, size in sizes.items()}
+        nodes = {"/" + name: size for kind, size, name in _listed(parts[-2]) if kind in "bc"}
     whole = not image.get("cut", False)
-    found = fakes.FakeImage(files=files, modules=(), whole=whole, links=links)
+    found = fakes.FakeImage(files=files, modules=(), whole=whole, links=links, nodes=nodes)
     builder.write(path, found.to_bytes(), mode=0o600)
 
 
@@ -314,13 +369,14 @@ def _host(path, case):
       versions    {libvirt daemon: version, or "missing"}
       dracut      how the build goes: a mode of FakeDracut
       image       "missing", "empty", "only microcode" for one that ends
-                  there, or {"files": {path: text}, "cut": true}, where the
-                  end of one that is "cut" is missing
+                  there, or {"files": {path: text}, "cut": true} with the
+                  files whose text the answer shows, where the end of one
+                  that is "cut" is missing
     What a case has recorded of an image or the boot entries is there too.
     """
     host = dict(case.get("host", {}))
     argv = shlex.split(case["call"])
-    env = fakes.b550_env(path, euid=host.pop("user", 0))
+    env = fakes.b550_env(path, euid=host.pop("user", 0), connect=fakes.b550_connect())
     builder = fakes.B550(env.root, env=env)
     builder.pc()
     for name, text in host.pop("files", {}).items():
@@ -427,19 +483,24 @@ def _above(path):
 
 def _plain_listing(text):
     """
-    A listing in parts, without what the simulator does not know: the sizes
-    of the image and of its microcode, the names of dracut's modules, the
-    mode, link count and date of a file, and the empty directories
+    A listing in parts, without what the simulator does not know: the size
+    of the image, how much microcode it has and for which processors, the
+    options of dracut, the names of dracut's modules, the mode, link count
+    and date of a file, and the empty directories. The devices come first,
+    because the real tool sorts them by their date.
     """
     text = re.sub(r"\A(Image: .*: )\S+", r"\1", text)
+    text = re.sub(r"(?m)^(Arguments: ).+", r"\1", text)
     text = re.sub(r"(?m)^(dracut modules:\n)(?:[^=\n]+\n)+", r"\1", text)
     parts = text.split(RULE)
     if parts[1] == "Early CPIO image\n":
-        parts[2] = LISTED.sub(r"\1 \3", parts[2])
-    listed = [LISTED.fullmatch(line).groups() for line in parts[-2].splitlines()]
+        early = [(kind, name) for kind, _size, name in _listed(parts[2])]
+        parts[2] = [each for each in early if not each[1].endswith(".bin")]
+    listed = _listed(parts[-2])
     names = [name.partition(" -> ")[0] for kind, _size, name in listed if kind != "d"]
     used = {above for name in names for above in _above(name)}
-    parts[-2] = [line for line in listed if line[0] != "d" or line[2] in used]
+    listed = [line for line in listed if line[0] != "d" or line[2] in used]
+    parts[-2] = sorted(listed, key=lambda line: line[0] not in "bc")
     return parts
 
 
@@ -452,6 +513,10 @@ def _assert_same(tool, said, recorded):
         err = re.sub(r"/var/tmp/dracut\.d\w{6}", fakes.FakeDracut.WORKDIR, err)
     if RULE in out:
         out, said = _plain_listing(out), (said[0], _plain_listing(said[1]), said[2])
+    if tool == "bluevm" and not status:
+        # The report of the hook is about the computer, so only its form counts
+        _private(hooks, "self_test_errors")(said[1])
+        out = said[1]
     assert said == (status, out, err)
 
 
@@ -465,9 +530,8 @@ def _reader(argv):
     return None, None, ()
 
 
-@pytest.mark.parametrize(("name", "case"), [each for each in _calls() if not _is_pkexec(each)])
-def test_bluevm_tooltranscripts_call(tmp_path, name, case):
-    env = _host(tmp_path, case)
+def _replay(path, name, case):
+    env = _host(path, case)
     replay = Replay(env, case)
     if "why" in case:
         replay(replay.argv, None)
@@ -486,6 +550,67 @@ def test_bluevm_tooltranscripts_call(tmp_path, name, case):
         with pytest.raises(AssertionError):
             _assert_same(replay.tool, replay.answers[0], replay.recorded)
     assert replay.leaves == case.get("leaves")
+
+
+@pytest.mark.parametrize(("name", "case"), [each for each in _calls() if not _is_pkexec(each)])
+def test_bluevm_tooltranscripts_call(tmp_path, name, case):
+    _replay(tmp_path, name, case)
+
+
+# What the listing of another image has besides, and after which text. The
+# trial has no recording of it, because the images that it listed were built
+# in containers and for one processor. The names are from the script of dracut
+# 111, and the lines of the devices are what the real cpio prints for such an
+# archive.
+DEVICES = """\
+crw-r--r--   1 root     root       5,   1 Sep  9 00:00 dev/console
+crw-r--r--   1 root     root       1,  11 Sep  9 00:00 dev/kmsg
+crw-r--r--   1 root     root       1,   3 Sep  9 00:00 dev/null
+crw-r--r--   1 root     root       1,   8 Sep  9 00:00 dev/random
+crw-r--r--   1 root     root       1,   9 Sep  9 00:00 dev/urandom
+"""
+OTHER_IMAGES = {
+    "a computer that is no container": (
+        "drwxr-xr-x   2 root     root            0 Sep  9 00:00 .\n",
+        DEVICES,
+    ),
+    "one with a year in its dates, because it is older than half a year": (
+        "\nopenssl\n" + RULE,
+        DEVICES.replace(" 00:00 ", "  2026 "),
+    ),
+    "the rescue image, for every processor": (
+        "kernel/x86/microcode/AuthenticAMD.bin\n",
+        "-rw-r--r--   1 root     root      9876543 Sep  9 00:00 "
+        "kernel/x86/microcode/GenuineIntel.bin\n",
+    ),
+    "the rescue image, which was built with options": (
+        "\nArguments: ",
+        "--no-hostonly --no-uefi -a 'rescue' --kver '7.2.11-300.fc45.x86_64'",
+    ),
+}
+
+
+@pytest.mark.parametrize("name", OTHER_IMAGES)
+def test_bluevm_tooltranscripts_other_image(tmp_path, name):
+    # Its listing needs no change of the simulator or of this test, and reads
+    # like the recorded one, in which the parser also counts the microcode
+    [case] = [
+        case
+        for case in json.loads(_read("lsinitrd-listings.json"))["cases"]
+        if case["name"] == "a good image"
+    ]
+    after, added = OTHER_IMAGES[name]
+    before, _after, rest = _text(case["stdout"]).rpartition(after)
+    assert before
+    reads = {**case["reads"], "files": case["reads"]["files"] + added.count("-rw-r--r--")}
+    stdout = before + after + added + rest
+    _replay(tmp_path, name, {**case, "stdout": stdout, "reads": reads})
+
+
+def test_bluevm_tooltranscripts_devices():
+    # So the parser meets them in every test of the images, where lsinitrd puts them
+    start = "".join(OTHER_IMAGES["a computer that is no container"])
+    assert fakes.FakeImage().listing().startswith(start)
 
 
 @pytest.mark.parametrize(("name", "case"), [each for each in _calls() if _is_pkexec(each)])
@@ -525,15 +650,29 @@ def test_bluevm_tooltranscripts_complete(tmp_path):
     # The fake lock of rpm does not ask where it is
     assert patterns - seen == {LOCK_PATH}
     cases = [each.values for each in _calls()]
-    calls = [shlex.split(case["call"]) for _name, case in cases if "reads" in case]
-    for each in _grubby_cases():
-        calls += [[GRUBBY, *call["args"]] for call in each.values[1]["calls"]]
-    recorded = {_reader(call)[0] for call in calls}
+    recorded = {_reader(shlex.split(case["call"]))[0] for _name, case in cases if "reads" in case}
     assert patterns - recorded <= set(UNRECORDED) <= patterns
     assert set(ACCEPTED) <= {name for name, _case in cases}
     # The same for the simulator of pkexec
     names = {case["host"].get("pkexec") for _name, case in cases if "host" in case}
     assert set(fakes.PKEXEC_ANSWERS) <= names
+
+
+def test_bluevm_tooltranscripts_checklist():
+    # Part J of section 14 has the owner make calls of bluevm-host, those
+    # that nobody has recorded too, and in its environment
+    with open(DESIGN, encoding="utf-8") as f:
+        [part] = re.findall(r"(?ms)^\*\*J\. .*?^---$", f.read())
+    [given] = re.findall(r'; sudo env -i ((?:\w+=\S+ )+)"\$@" >', part)
+    assert dict(word.split("=", 1) for word in given.split()) == hostrun.FIXED_ENV
+    calls = [
+        shlex.split(call.replace("<", "/"))
+        for line in re.findall("(?m)^- .*", part)
+        for call in re.findall("`([^`]+)`", line)
+    ]
+    named = {_reader(call)[0] for call in calls}
+    assert None not in named
+    assert set(UNRECORDED) <= named
 
 
 def test_bluevm_tooltranscripts_load_state(tmp_path):
@@ -662,18 +801,41 @@ def test_bluevm_tooltranscripts_grubby_info(host, case):
 
 @pytest.mark.parametrize("name", FILES)
 def test_bluevm_tooltranscripts_no_personal_data(name):
-    # A small file without the ids, network addresses, users or home
-    # directories of a real computer, that names the package of the recorded
-    # tool
+    # A small file that names the package of the recorded tool. The names of
+    # the computer, its users and its disks have no form of their own, so
+    # who adds a recording has to look for them.
     text = _read(name)
     assert len(text) < 64 * 1024
     tool = json.loads(text)["tool"]
     assert re.fullmatch("[a-z0-9-]+-[0-9][^ ]*[.]fc45[.](?:x86_64|noarch)", tool)
-    assert _ids(text) <= PLACEHOLDERS
-    assert not re.search("(?i)(?<![0-9a-f])[0-9a-f]{2}(?:[:-][0-9a-f]{2}){5}", text)
-    assert not re.search("/home/|(?:[0-9]{1,3}[.]){3}[0-9]", text)
-    for address in re.findall(r"[\w.-]+@[\w.-]+", text):
-        assert re.search(r"[.](?:service|socket|target)\Z", address), "no unit of systemd"
+    assert _personal_data(text) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "0123456789abcdef0123456789abcdef",
+        "UUID=01234567-89ab-cdef-0123-456789abcdef",
+        "UUID=0123-4567",
+        "PARTUUID=01234567-01",
+        "/dev/disk/by-uuid/0123456789ABCDEF",
+        r"dev-disk-by\x2duuid-0123\x2d4567.device",
+        r"luks-01234567\x2d89ab\x2dcdef\x2d0123\x2d456789abcdef",
+        "52:54:00:12:34:56",
+        "192.0.2.1",
+        "fe80::1c2d:3e4f:5a6b:7c8d",
+        "2001:db8::",
+        "2001:db8:1111:2222:3333:4444:5555:6666",
+        "-rw-r--r--   1 user     user           12 Sep  9 00:00 etc/file",
+        "drwxr-xr-x. 2 root user 4096 Sep  9 00:00 file",
+        "/home/user",
+        "user@computer",
+    ],
+)
+def test_bluevm_tooltranscripts_finds_personal_data(text):
+    # At the start of a line too, in the way a JSON file writes it
+    for before in ("", "a ", "a\n"):
+        assert _personal_data(json.dumps(before + text)), before
 
 
 @pytest.mark.parametrize("name", FILES)
