@@ -302,8 +302,8 @@ def _iommu_reason(gpu):
 
 def _has_host_usb(gpu):
     """
-    True when the host has the USB controller of a GPU with a USB-C port. Its
-    driver is built into the kernel, so setup-vfio refuses such a GPU.
+    True when the host has the USB controller of the GPU. Its driver is built
+    into the kernel, so setup-vfio refuses such a GPU.
     """
     return any(
         (info.pci_class or 0) >> 8 == _SUBCLASS_USB
@@ -319,9 +319,9 @@ def _gpu_choice(gpu, hfs):
     # First what the user cannot change
     if _has_host_usb(gpu):
         reason = _(
-            "This GPU has a USB controller, for a USB-C port. The host takes the controller at "
-            "every boot, so blueVM cannot give this GPU to a VM yet. The VM needs an NVIDIA GPU "
-            "without a USB controller."
+            "This GPU has a USB controller of its own, which some cards use for a USB-C port. The "
+            "host takes the controller at every boot, so blueVM cannot give this GPU to a VM yet. "
+            "The VM needs an NVIDIA GPU without a USB controller."
         )
     elif boot_vga is True:
         reason = _(
@@ -834,16 +834,10 @@ def _host_problems(facts, results):
             }
             problems.append(_error(PAGE_HOST, None, message))
     if not facts.ready_gpus:
-        problems.append(
-            _error(
-                PAGE_HOST,
-                None,
-                _(
-                    "No NVIDIA GPU is ready for passthrough. The Host Check shows why: usually "
-                    "IOMMU is off or the GPU shares its IOMMU group."
-                ),
-            )
-        )
+        # The host page goes on with each GPU and its reason. Without a GPU, the
+        # Host Check results further down say so.
+        message = _("No NVIDIA GPU is ready for passthrough. The lines below say why.")
+        problems.append(_error(PAGE_HOST, None, message))
     return problems
 
 

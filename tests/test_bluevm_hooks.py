@@ -45,7 +45,7 @@ HOOKS = "/etc/libvirt/hooks"
 QEMU_D = HOOKS + "/qemu.d"
 HOOK = QEMU_D + "/bluevm"
 SOURCE = fakes.CODE_DIR + "/virtinst/bluevm/qemuhook.py"
-STRAY = QEMU_D + "/.bluevm-bluevm.00112233.tmp"
+STRAY = QEMU_D + "/.bluevm-bluevm.0011ff33.tmp"
 STATE = "/var/lib/bluevm"
 
 INSTALL = ("install-hooks", "--yes")
@@ -775,6 +775,31 @@ def test_bluevm_hooks_unsafe_path(hosts, command, name):
     assert "%s and %s must be directories, no links" % (QEMU_D, HOOKS) in advice
     # The hook itself can still be removed by hand, which is said once
     assert advice.count("sudo rm -f %s" % HOOK) == (command == "remove-hooks")
+
+
+@pytest.mark.parametrize("name", ["mode-hooks", "link-qemu.d"])
+def test_bluevm_hooks_unsafe_leftovers(hosts, name):
+    # bluevm-host does not go in there, but libvirt runs what a killed one
+    # left: the command by hand and the check name it
+    other, plain = QEMU_D + "/.bluevm-x.0.tmp", STRAY.replace("33", "44")
+
+    def prepare(build):
+        UNSAFE[name](build)
+        for path, mode in ((STRAY, 0o755), (other, 0o755), (plain, 0o644)):
+            build.write(path, OLD_HOOK, mode)
+
+    env = hosts(prepare)
+    command = RM_HOOK + " " + STRAY
+    advice = _refusal(env, "remove-hooks", "unsafe-path")[1]
+    assert advice.endswith(" To remove only the hook, run '%s'." % command)
+    assert STRAY not in _refusal(env, "install-hooks", "unsafe-path")[1]
+    results = hooks.check_hook(env, None)
+    assert "must be directories, no links" in results[0].advice
+    assert results[1].detail.splitlines()[1:] == [STRAY, other]
+    # No button for install-hooks, which refuses until the directories are safe
+    assert [(result.status, result.action) for result in results] == [(ERROR, None)] * 2
+    _by_hand(env, [command])
+    assert _names(env, QEMU_D) == [os.path.basename(path) for path in (plain, other)]
 
 
 def _foreign_link(build):
@@ -1596,9 +1621,11 @@ def test_bluevm_hooks_remove_beside_unsafe_records(hosts):
 BY_HAND = "To remove the hook by hand, run this command:"
 RM_HOOK = "sudo rm -f " + HOOK
 BY_HAND_LINE = BY_HAND + " " + RM_HOOK
-# The same after commands that bring the hook back
-LAST_BY_HAND = "If you do not want the hook back, run the last command below too."
+# The same after commands that restore what was there
+LAST_BY_HAND = "To remove blueVM's hook files anyway, run the last command below too."
 STEPS = "Finish with these commands:"
+# For a second run, after one that did not finish has removed the hook
+GONE = "The hook is gone already. To leave it so, run this command:"
 
 
 def _by_hand(env, commands):
@@ -1697,11 +1724,16 @@ def test_bluevm_hooks_remove_leftovers_by_hand(hosts):
     build = fakes.SysfsBuilder(env.root, env)
     for name in ("x.0", "other.00112233", "bluevm.0011223g", "bluevm.001122334"):
         build.write("%s/.bluevm-%s.tmp" % (QEMU_D, name), FOREIGN, 0o755)
+    build.write(STRAY + "~", FOREIGN, 0o755)
     build.write(QEMU_D + "/.bluevm-bluevm.00112244.tmp", OLD_HOOK, 0o644)
     assert _busy_result(env)["manual_steps"] == [RM_HOOK]
     build.write(STRAY, OLD_HOOK, 0o755)
     command = RM_HOOK + " " + STRAY
     assert _busy_result(env)["manual_steps"] == [command]
+    found = hooks.hook_state(env)
+    # The names are those of HostWriter
+    temps = env.writer.temp_files(HOOK)
+    assert found.leftovers == [path for path in temps if path in found.strays] == [STRAY]
     os.unlink(_local(env, HOOK))
     result = _busy_result(env)
     assert (result["messages"][1:], result["manual_steps"]) == ([BY_HAND], [command])
@@ -1765,12 +1797,41 @@ def test_bluevm_hooks_remove_full_disk(hosts, monkeypatch, end):
         return
     assert result["manual_steps"][-1] == RM_HOOK
     assert result["messages"][-2:] == [LAST_BY_HAND, STEPS]
+    advice = _refusal(env, "remove-hooks", "open-transaction")[1]
+    if end == "gone":
+        assert advice.endswith(" %s %s --abandon" % (GONE, rollback))
+    else:
+        assert advice.endswith(" " + BY_HAND_LINE)
     # The user has the choice, and no record is left that blocks a command
     _by_hand(env, result["manual_steps"][:-1])
     assert _read(env, HOOK) == PACKAGED
     _by_hand(env, [RM_HOOK])
     _applied(env, *REMOVE)
     assert _names(env, HOOKS) is None
+
+
+def test_bluevm_hooks_remove_again(hosts):
+    # Killed after the removal: the rollback of that run, which the refusal
+    # names first, brings the hook back. Who runs remove-hooks wants it gone.
+    env = _made_by_bluevm(hosts)
+    env.faults = fakes.FaultPlan().at("fsync-dir", path=HOOK, crash=True)
+    fakes.run_cli(env, REMOVE, expect_crash=True)
+    env = fakes.recover(env.faults.frozen, connect=Libvirt())
+    [txid] = [name for name in fakes.txid_dirs(env.root) if "-remove-hooks-" in name]
+    abandon = "sudo bluevm-host rollback %s --abandon" % txid
+    advice = _refusal(env, "remove-hooks", "open-transaction")[1]
+    assert "'sudo bluevm-host rollback %s'" % txid in advice
+    assert advice.endswith(" %s %s" % (GONE, abandon))
+    assert GONE not in _refusal(env, "install-hooks", "open-transaction")[1]
+    _by_hand(env, [abandon])
+    assert _names(env, QEMU_D) == []
+    _applied(env, *REMOVE)
+    assert _names(env, HOOKS) is None
+    # Neither a run that is closed nor install-hooks brings a hook back that is gone
+    _put_record(env, "20261220T101500Z-install-hooks-0001", "file:" + HOOK)
+    advice = _refusal(env, "remove-hooks", "open-transaction")[1]
+    assert GONE not in advice
+    assert RM_HOOK not in advice
 
 
 class _FullDisk(fakes.FaultPlan):
@@ -1788,29 +1849,38 @@ class _FullDisk(fakes.FaultPlan):
             raise fakes.FaultInjected("%s: No space left on device" % path)
 
 
-@pytest.mark.parametrize("hook", [True, False])
-def test_bluevm_hooks_remove_full_disk_anywhere(hosts, hook):
+@pytest.mark.parametrize("before", [HOOK, STRAY, None])
+def test_bluevm_hooks_remove_full_disk_anywhere(hosts, before):
     # Whenever the disk becomes full: remove-hooks does its job, or the last
-    # command that it prints does. There is none for a hook that was gone
-    # before, when only the directories are left.
+    # command that it prints does, also when only what a killed bluevm-host
+    # left was there. No rollback brings that back, so there is no command
+    # once it is gone, nor when only the directories are left.
     start = _made_by_bluevm(hosts)
-    if not hook:
+    if before != HOOK:
         os.unlink(_local(start, HOOK))
+    if before == STRAY:
+        fakes.SysfsBuilder(start.root, start).write(STRAY, OLD_HOOK, 0o755)
+    command = RM_HOOK + (" " + STRAY if before == STRAY else "")
     make = _copies(start)
+    failed, incomplete = hostcli.EXIT_FAILED_RESTORED, hostcli.EXIT_RESTORE_INCOMPLETE
     ends = []
     for first in range(1, 100):
         env = make()
         env.faults = _FullDisk(first)
         code, out, err = fakes.run_cli(env, REMOVE)
-        ends.append((code, os.path.exists(_local(env, HOOK))))
+        there = before is not None and os.path.exists(_local(env, before))
+        ends.append((code, there))
         by_hand = [line for line in out.splitlines() if RM_HOOK in line]
-        assert by_hand == ["  " + RM_HOOK] * (hook and code != hostcli.EXIT_OK), out + err
+        needed = code != hostcli.EXIT_OK and (there or before == HOOK)
+        assert by_hand == ["  " + command] * needed, out + err
         assert not by_hand or out.splitlines()[-1] == by_hand[0]
+        assert out.count(LAST_BY_HAND) == (needed and code == incomplete), out
+        assert GONE not in out
         if env.faults.writes < first:
             break
-    failed, incomplete = hostcli.EXIT_FAILED_RESTORED, hostcli.EXIT_RESTORE_INCOMPLETE
     assert ends[-1] == (hostcli.EXIT_OK, False)
-    assert {(failed, hook), (incomplete, hook), (incomplete, False)} <= set(ends), ends
+    found = before is not None
+    assert {(failed, found), (incomplete, found), (incomplete, False)} <= set(ends), ends
 
 
 def test_bluevm_hooks_remove_fails_anywhere(hosts):
@@ -2735,9 +2805,9 @@ TAKE_CARD_OUT = (
 )
 MAKER_ADVICE = "blueVM binds only NVIDIA cards to vfio-pci at boot. " + TAKE_CARD_OUT
 PORT_ADVICE = (
-    "This card has a USB controller, for a USB-C port. The host takes the controller at every "
-    "boot, so a restart does not help, and blueVM cannot give such a card to a VM yet. "
-    + TAKE_CARD_OUT
+    "This card has a USB controller of its own, which some cards use for a USB-C port. The host "
+    "takes the controller at every boot, so a restart does not help, and blueVM cannot give such a "
+    "card to a VM yet. " + TAKE_CARD_OUT
 )
 OTHER_ADVICE = (
     "Set managed='yes' on this device, so that libvirt binds it to vfio-pci when the VM starts, or "
@@ -2809,16 +2879,18 @@ def test_bluevm_hooks_check_guard_cpu_slot(hosts):
 # The functions of a second graphics card: display, audio, and the USB
 # controller of a USB-C port
 CARD = tuple("0000:0c:00.%d" % number for number in range(3))
+# A real card with that port has a serial bus controller too
+SERIAL_BUS = "0000:0c:00.3"
 
 
 def _card(vendor, *drivers):
-    """For Hosts: the first functions of CARD, with ``drivers``"""
+    """For Hosts: the first functions of CARD and SERIAL_BUS, with ``drivers``"""
 
     def prepare(build):
-        classes = (0x030000, 0x040300, 0x0C0330)
+        classes = (0x030000, 0x040300, 0x0C0330, 0x0C8000)
         for number, driver in enumerate(drivers):
             ids = (vendor, 0x0010 + number, classes[number])
-            build.pci(CARD[number], *ids, driver=driver, group=21)
+            build.pci([*CARD, SERIAL_BUS][number], *ids, driver=driver, group=21)
 
     return prepare
 
@@ -2949,6 +3021,12 @@ def test_bluevm_hooks_check_guard_usb_c(hosts, vendor, advice):
     assert found == (WARNING, [_managed_text(display, audio)], [MANAGED_ADVICE])
 
 
+LEFT_OUT = (
+    "win11 leaves the USB controller %s of its graphics card with the host (driver: %s), but a VM "
+    "can use the IOMMU group of the card only when the host uses nothing in it"
+)
+
+
 @pytest.mark.parametrize("driver", ["xhci_hcd", None])
 def test_bluevm_hooks_check_guard_usb_c_whole_card(hosts, driver):
     # setup-vfio refuses the whole card, also when the VM leaves the port
@@ -2956,11 +3034,64 @@ def test_bluevm_hooks_check_guard_usb_c_whole_card(hosts, driver):
     display, audio, port = CARD
     prepare = _card(0x10DE, None, "snd_hda_intel", driver)
     lines = [REFUSES % (display, "none"), REFUSES % (audio, "snd_hda_intel")]
+    left_out = [LEFT_OUT % (port, driver)] if driver else []
     found = _check_guard(hosts, prepare, _pci(display), _pci(audio))
-    assert found == (ERROR, lines, [PORT_ADVICE])
+    assert found == (ERROR, lines + left_out, [PORT_ADVICE])
     lines.append(REFUSES % (port, driver or "none"))
     found = _check_guard(hosts, prepare, *[_pci(bdf) for bdf in CARD])
     assert found == (ERROR, lines, [PORT_ADVICE])
+
+
+@pytest.mark.parametrize(("number", "pci_class"), [(2, 0x0C0320), (7, 0x0C0310)])
+def test_bluevm_hooks_check_guard_usb_c_any_controller(hosts, number, pci_class):
+    # Every kind of USB controller counts, wherever it is in the slot
+    display, audio, _port = CARD
+    port = display.replace(".0", ".%d" % number)
+
+    def prepare(build):
+        _card(0x10DE, None, "vfio-pci")(build)
+        build.pci(port, 0x10DE, 0x0012, pci_class, driver="ehci-pci", group=21)
+
+    found = _check_guard(hosts, prepare, _pci(display), _pci(audio))
+    lines = [REFUSES % (display, "none"), LEFT_OUT % (port, "ehci-pci")]
+    assert found == (ERROR, lines, [PORT_ADVICE])
+
+
+def test_bluevm_hooks_check_guard_usb_c_serial_bus(hosts):
+    # The driver of the fourth function is a module, so setup-vfio takes it
+    # like the display: a restart helps
+    prepare = _card(0x10DE, "vfio-pci", "vfio-pci", "vfio-pci", "nvidia-gpu")
+    found = _check_guard(hosts, prepare, *[_pci(bdf) for bdf in (*CARD, SERIAL_BUS)])
+    assert found == (ERROR, [REFUSES % (SERIAL_BUS, "nvidia-gpu")], [SLOT_ADVICE])
+
+
+@pytest.mark.parametrize("vendor", [0x10DE, 0x1002], ids=["nvidia", "other"])
+def test_bluevm_hooks_check_guard_usb_c_left_out(hosts, vendor):
+    # libvirt has nothing against a VM with the rest of a card that somebody
+    # has bound, but the kernel does not give it the IOMMU group
+    display, audio, port = CARD
+    bound = _card(vendor, "vfio-pci", "vfio-pci", "xhci_hcd")
+    left_out = LEFT_OUT % (port, "xhci_hcd")
+    found = _check_guard(hosts, bound, _pci(display), _pci(audio))
+    assert found == (WARNING, [left_out], [PORT_ADVICE])
+    # Nobody is told to set managed='no', which ends in the same warning
+    found = _check_guard(hosts, bound, _pci(display, "yes"), _pci(audio, "yes"))
+    assert found == (WARNING, [left_out, _managed_text(display, audio)], [PORT_ADVICE])
+    # When the host does not use the controller, the VM can have the rest
+    for driver in (None, "pci-stub", "vfio-pci"):
+        prepare = _card(vendor, "vfio-pci", "vfio-pci", driver)
+        assert _check_guard(hosts, prepare, _pci(display), _pci(audio)) == (OK, [PASSES], [])
+
+    # Nor is one in an IOMMU group of its own in the way
+    def apart(build):
+        _card(vendor, "vfio-pci", "vfio-pci")(build)
+        build.pci(port, vendor, 0x0012, 0x0C0330, driver="xhci_hcd", group=22)
+
+    assert _check_guard(hosts, apart, _pci(display), _pci(audio)) == (OK, [PASSES], [])
+    # setup-vfio refuses an NVIDIA card with it all the same
+    found = _check_guard(hosts, apart, _pci(display, "yes"), _pci(audio, "yes"))
+    advice = PORT_ADVICE if vendor == 0x10DE else MANAGED_ADVICE
+    assert found == (WARNING, [_managed_text(display, audio)], [advice])
 
 
 def test_bluevm_hooks_check_guard_reference_card(hosts):

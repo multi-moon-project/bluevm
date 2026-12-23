@@ -553,8 +553,8 @@ def test_bluevm_wizard_facts_iommu(monkeypatch):
 
 def test_bluevm_wizard_facts_usb_c(tmp_path, monkeypatch):
     """
-    A GPU whose USB controller, for a USB-C port, stays with the host is no
-    choice, because no restart gives that controller to vfio-pci
+    A GPU whose USB controller stays with the host is no choice, because no
+    restart gives that controller to vfio-pci
     """
     conn = wizard_conn()
     tree = _host(tmp_path)
@@ -565,6 +565,8 @@ def test_bluevm_wizard_facts_usb_c(tmp_path, monkeypatch):
         gpu.functions += [
             PCIDeviceInfo("", GPU_AUDIO, pci_class=0x040300, driver="snd_hda_intel"),
             PCIDeviceInfo("", PCIAddress(0, 1, 0, 2), **usb),
+            # The fourth function of a real card is no USB controller
+            PCIDeviceInfo("", PCIAddress(0, 1, 0, 3), pci_class=0x0C8000, driver="nvidia-gpu"),
         ]
         monkeypatch.setattr(wizard, "find_gpus", lambda *_args: [gpu])
         [found] = gather_host_facts(conn, hostfs=tree.hostfs, topology=topo(APU)).gpus
@@ -572,16 +574,18 @@ def test_bluevm_wizard_facts_usb_c(tmp_path, monkeypatch):
         return found.not_ready_reason
 
     reason = (
-        "This GPU has a USB controller, for a USB-C port. The host takes the controller at every "
-        "boot, so blueVM cannot give this GPU to a VM yet. The VM needs an NVIDIA GPU without a "
-        "USB controller."
+        "This GPU has a USB controller of its own, which some cards use for a USB-C port. The host "
+        "takes the controller at every boot, so blueVM cannot give this GPU to a VM yet. The VM "
+        "needs an NVIDIA GPU without a USB controller."
     )
     assert choice("xhci_hcd") == reason
     assert choice("ehci-pci", pci_class=0x0C0320) == reason
     # Without a driver now: the next boot changes that
     assert choice(None) == reason
+    # The host does not use it then, but the VM cannot have it either
+    assert choice("pci-stub") == reason
     assert choice("vfio-pci") is None
-    # A remote connection can leave the driver open
+    # Only libvirt's test driver leaves the driver open
     assert choice(None, known=False) is None
     # Nobody has to repair the IOMMU or the boot display first for nothing
     tree.fixture_device("0000:01:00.0", "nouveau", "1")
@@ -994,11 +998,13 @@ def test_bluevm_wizard_page_host():
             "The Host Check has no results yet.",
         )
 
-    session.facts.gpus = [gpu for gpu in session.facts.gpus if not gpu.ready]
-    assert _errors(session.check(PAGE_HOST, session.choices())) == [
-        "No NVIDIA GPU is ready for passthrough. The Host Check shows why: usually IOMMU is off or "
-        "the GPU shares its IOMMU group."
-    ]
+    # The Host Check calls a GPU with a USB controller ready, so the text does
+    # not send anybody there; it also fits a host without a GPU
+    for gpus in ([gpu for gpu in session.facts.gpus if not gpu.ready], []):
+        session.facts.gpus = gpus
+        assert _errors(session.check(PAGE_HOST, session.choices())) == [
+            "No NVIDIA GPU is ready for passthrough. The lines below say why."
+        ]
 
 
 def test_bluevm_wizard_page_host_blocking_checks():

@@ -32,7 +32,7 @@ from ..logger import log
 from .detect import VENDOR_NVIDIA
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
 from .hostrun import HOOK_PATH, printable
-from .hostwrite import TEMP_PREFIX, HostWriteError
+from .hostwrite import TEMP_PREFIX, TEMP_SUFFIX, HostWriteError
 
 CHECK_HOST_DEVICES = "host-devices"
 # Followed by the name of the VM: "domain-guard:win11"
@@ -47,6 +47,10 @@ LEGACY_HOOK = HOOKS_DIR + "/qemu"
 HOOK_MODE = 0o755
 MARKER = "# bluevm-hook-format:"
 _FORMAT_RE = re.compile(r"^" + re.escape(MARKER) + r" *([0-9]{1,6}) *$", re.MULTILINE)
+# The names that HostWriter gives to the temp files of the hook
+_LEFTOVER_RE = re.compile(
+    re.escape(TEMP_PREFIX + os.path.basename(HOOK_PATH)) + r"\.[0-9a-f]{8}" + re.escape(TEMP_SUFFIX)
+)
 
 # The daemon that starts the VMs: the one of Fedora, and the old single one
 UNITS = ("virtqemud.service", "libvirtd.service")
@@ -127,7 +131,8 @@ class HookState:
     number in it, or None.
     label_ok: whether it has the SELinux label of the policy; None when
     restorecon gives no answer.
-    strays: {path: size} of the executable .bluevm-* files in qemu.d.
+    strays: {path: size} of the executable .bluevm-* files in qemu.d, also
+    of an unsafe one.
     others: {path: whether it is a copy of blueVM's hook} of everything
     else that libvirt runs for a VM.
     """
@@ -160,6 +165,11 @@ class HookState:
     def executable(self):
         """True when libvirt runs the installed hook"""
         return self.ours and bool(self.state.mode & 0o111)
+
+    @property
+    def leftovers(self):
+        """The ``strays`` that a killed bluevm-host left while it wrote the hook"""
+        return [path for path in self.strays if _LEFTOVER_RE.fullmatch(os.path.basename(path))]
 
     @property
     def copies(self):
@@ -199,6 +209,18 @@ def _label_ok(env, path):
         return None
 
 
+def _strays(env, names):
+    """The HookState.strays among the ``names`` in qemu.d"""
+    found = {}
+    for name in names:
+        path = QEMU_D + "/" + name
+        if name.startswith(TEMP_PREFIX) and _runs(env, path):
+            st = env.hostfs.lstat(path)
+            if stat.S_ISREG(st.st_mode):
+                found[path] = st.st_size
+    return found
+
+
 def hook_state(env):
     """The HookState of the host"""
     found = HookState()
@@ -209,6 +231,8 @@ def hook_state(env):
             except HostWriteError as e:
                 if e.reason != "missing":
                     found.unsafe = str(e)
+                    # HostWriter does not go in there, but libvirt does
+                    found.strays = _strays(env, env.hostfs.listdir(QEMU_D))
                     return found
                 found.names[directory] = None
         found.state = env.writer.state(HOOK_PATH)
@@ -221,13 +245,10 @@ def hook_state(env):
         match = _FORMAT_RE.search(data[:4096].decode("ascii", errors="replace"))
         found.hook_format = int(match.group(1)) if found.ours and match else None
         found.label_ok = _label_ok(env, HOOK_PATH)
-    for path in [LEGACY_HOOK] + [QEMU_D + "/" + name for name in found.names[QEMU_D] or ()]:
-        if path == HOOK_PATH or not _runs(env, path):
-            continue
-        st = env.hostfs.lstat(path)
-        if os.path.basename(path).startswith(TEMP_PREFIX) and stat.S_ISREG(st.st_mode):
-            found.strays[path] = st.st_size
-        else:
+    names = found.names[QEMU_D] or ()
+    found.strays = _strays(env, names)
+    for path in [LEGACY_HOOK] + [QEMU_D + "/" + name for name in names]:
+        if path != HOOK_PATH and path not in found.strays and _runs(env, path):
             found.others[path] = _is_copy(env, path)
     return found
 
@@ -557,7 +578,7 @@ def _unsafe_refusal(found, advice=""):
 
 def _remove_by_hand(found):
     """The command that removes what is at HOOK_PATH"""
-    option = "-r" if found.state is not None and found.state.ftype == "dir" else "-f"
+    option = "-r" if found.state.ftype == "dir" else "-f"
     return "sudo rm %s %s" % (option, HOOK_PATH)
 
 
@@ -565,34 +586,52 @@ def _copies_command(found):
     return "sudo rm -f " + " ".join(shlex.quote(path) for path in found.copies)
 
 
+def _removal_command(found):
+    """The command that removes the hook of blueVM, with what a killed bluevm-host left of one"""
+    paths = [shlex.quote(path) for path in found.leftovers]
+    return " ".join([txn.MANUAL_REMOVAL["remove-hooks"], *paths])
+
+
+def _unfinished_removal(env):
+    """The id of a remove-hooks that did not finish, or None; needs root"""
+    for record in txn.TxStore(env).records():
+        if record["operation"] == "remove-hooks" and record["state"] in txn.OPEN_STATES:
+            return record["txid"]
+    return None
+
+
 def _removal_by_hand(env, result, had_hook):
     """
     For hostcli.Operation: the text and the command, None when there is
-    nothing of blueVM for libvirt to run. ``had_hook`` is True when this run
-    found a hook of blueVM before it changed anything.
+    nothing of blueVM for libvirt to run and nothing would bring it back.
+    ``had_hook`` is True when this run found a hook of blueVM before it
+    changed anything.
     """
-    gone = False
-    leftovers = []
+    found = HookState()
+    unfinished = None
     try:
         found = hook_state(env)
-        if found.exists and not found.ours:
-            return None
-        gone = found.state is not None and not found.exists
-        # Not every stray: only the names that bluevm-host itself gives
-        leftovers = [path for path in env.writer.temp_files(HOOK_PATH) if path in found.strays]
+        if result is None and env.privileged:
+            unfinished = _unfinished_removal(env)
     except Exception as e:
         # It may be what stopped remove-hooks. rm does not need to know.
         log.info("The state of the hook is not known: %s", e)
-    incomplete = result is not None and result.exit_code == hostcli.EXIT_RESTORE_INCOMPLETE
-    # What completes the restore brings back the hook that this run removed
-    if gone and not leftovers and not (incomplete and had_hook):
+    if found.exists and not found.ours:
         return None
+    incomplete = result is not None and result.exit_code == hostcli.EXIT_RESTORE_INCOMPLETE
+    gone = found.state is not None and not found.exists and not found.leftovers
+    # What completes the restore brings back the hook that this run removed
+    if gone and not (incomplete and had_hook):
+        if unfinished is None:
+            return None
+        # The engine names the rollback first, which brings the hook back
+        text = _("The hook is gone already. To leave it so, run this command:")
+        return text, "sudo bluevm-host rollback %s --abandon" % unfinished
     if result is not None and result.manual_steps:
-        text = _("If you do not want the hook back, run the last command below too.")
+        text = _("To remove blueVM's hook files anyway, run the last command below too.")
     else:
         text = _("To remove the hook by hand, run this command:")
-    paths = [shlex.quote(path) for path in leftovers]
-    return text, " ".join([txn.MANUAL_REMOVAL["remove-hooks"], *paths])
+    return text, _removal_command(found)
 
 
 def _common_notes(found):
@@ -1045,7 +1084,7 @@ def plan_remove(facts, _args):
     refusals = [facts.container] if facts.container is not None else []
     if found.unsafe is not None:
         by_hand = _("To remove only the hook, run '%(command)s'.") % {
-            "command": _remove_by_hand(found)
+            "command": _removal_command(found)
         }
         refusals.append(_unsafe_refusal(found, " " + by_hand))
     elif found.exists and not found.ours:
@@ -1191,6 +1230,15 @@ def _take_out(names):
     return _("Take the device out of the VM: '%(edit)s'") % names
 
 
+def _usb_reason():
+    """Why blueVM cannot pass a graphics card with a USB controller"""
+    return _(
+        "This card has a USB controller of its own, which some cards use for a USB-C port. The "
+        "host takes the controller at every boot, so a restart does not help, and blueVM cannot "
+        "give such a card to a VM yet."
+    )
+
+
 class _Findings:
     """The lines of one result, with the worst status and the advice of all"""
 
@@ -1252,22 +1300,44 @@ class _DomainGuard:
         """The answer of _cards() for the display function ``card``"""
         slot = _slot(card)
         vendor = self.env.hostfs.read_text("%s/%s/vendor" % (_PCI_DEVICES, card))
-        if vendor != "0x%04x" % VENDOR_NVIDIA:
-            taken = [bdf for bdf, _origin, _managed in domain.pci_hostdevs if _slot(bdf) == slot]
-            if all(self._is_ready(bdf) for bdf in taken):
-                # Somebody else binds it
-                return None
+        if vendor == "0x%04x" % VENDOR_NVIDIA:
+            # Like setup-vfio, which refuses the card then: the whole slot
+            # counts, also what the VM leaves out
+            controllers = self._usb_controllers(slot)
+        elif all(self._is_ready(bdf) for bdf in self._taken(domain, slot)):
+            # Somebody else binds it
+            controllers = self._left_with_host(domain, slot)
+        else:
             return _("blueVM binds only NVIDIA cards to vfio-pci at boot.")
-        # Like setup-vfio, which refuses the card then: the whole slot counts,
-        # also what the VM leaves out
-        for bdf in ["%s.%d" % (slot, number) for number in range(8)]:
-            if _is_usb(self.function(bdf)) and not self._is_ready(bdf):
-                return _(
-                    "This card has a USB controller, for a USB-C port. The host takes the "
-                    "controller at every boot, so a restart does not help, and blueVM cannot give "
-                    "such a card to a VM yet."
-                )
-        return None
+        return _usb_reason() if controllers else None
+
+    @staticmethod
+    def _taken(domain, slot):
+        """The functions of ``slot`` that the VM takes"""
+        return [bdf for bdf, _origin, _managed in domain.pci_hostdevs if _slot(bdf) == slot]
+
+    def _usb_controllers(self, slot):
+        """The USB controllers in ``slot`` that libvirt does not give to a VM as they are"""
+        functions = ["%s.%d" % (slot, number) for number in range(8)]
+        return [bdf for bdf in functions if _is_usb(self.function(bdf)) and not self._is_ready(bdf)]
+
+    def _iommu_group(self, bdf):
+        return self.env.hostfs.readlink_basename("%s/%s/iommu_group" % (_PCI_DEVICES, bdf))
+
+    def _left_with_host(self, domain, slot):
+        """
+        The USB controllers in ``slot`` that keep their host driver while
+        the VM takes something else of their IOMMU group
+        """
+        taken = self._taken(domain, slot)
+        groups = {self._iommu_group(bdf) for bdf in taken}
+        return [
+            bdf
+            for bdf in self._usb_controllers(slot)
+            if bdf not in taken
+            and self.function(bdf)["driver"] not in _UNUSED
+            and self._iommu_group(bdf) in groups
+        ]
 
     def result(self, name, xml):
         """The CheckResult of the VM ``name``"""
@@ -1284,6 +1354,7 @@ class _DomainGuard:
             refused = self._guard(found, names, domain)
             cards = self._cards(domain)
             self._start(found, names, domain, refused, cards)
+            self._split(found, names, domain, cards)
             self._managed(found, names, domain, cards)
         return CheckResult(
             CHECK_DOMAIN_GUARD_PREFIX + name,
@@ -1413,11 +1484,23 @@ class _DomainGuard:
         )
         return text % names
 
+    def _split(self, found, names, domain, cards):
+        """Add the graphics cards whose USB controller the VM leaves with the host"""
+        for slot, reason in cards.items():
+            for bdf in self._left_with_host(domain, slot):
+                text = _(
+                    "%(name)s leaves the USB controller %(bdf)s of its graphics card with the "
+                    "host (driver: %(driver)s), but a VM can use the IOMMU group of the card only "
+                    "when the host uses nothing in it"
+                )
+                values = dict(names, bdf=bdf, driver=printable(self.function(bdf)["driver"]))
+                found.add(STATUS_WARNING, text % values, self._take_card_out(names, reason))
+
     def _managed(self, found, names, domain, cards):
         """Add the graphics cards that libvirt may take from their host driver"""
         slots = {}
         for bdf, origin, managed in domain.pci_hostdevs:
-            # Nothing binds the USB controller of a USB-C port at boot, so
+            # Nothing binds the USB controller of a card at boot, so
             # managed='no' would keep the VM from starting
             usb = _is_usb(self.function(bdf))
             if managed and origin != "disk nvme" and _slot(bdf) in cards and not usb:
@@ -1573,7 +1656,8 @@ def check_hook(env, _conn):
             STATUS_ERROR,
             "\n".join([header] + [printable(path) for path in found.strays]),
             _("Run 'sudo bluevm-host remove-hooks', then 'sudo bluevm-host install-hooks'."),
-            _ACTION_INSTALL,
+            # It refuses unsafe directories
+            _ACTION_INSTALL if found.unsafe is None else None,
         )
     if found.copies:
         header = _("libvirt runs these copies of the hook of blueVM as well:")

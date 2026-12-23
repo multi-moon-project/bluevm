@@ -383,12 +383,13 @@ anything. Its rules:
 
     This settles v1's contradiction (T-20).
   - A GPU is not ready for the first of these reasons that applies:
-    1. It has a USB controller, for a USB-C port: a function of class
-       0x0c03xx in its slot, whose driver is known and is not vfio-pci. The
-       host takes that function at every boot, and Phase 4 binds a card at
-       boot only, so it refuses such a card too (`builtin-driver`, S7R-02 in
-       FASE4-BLUEVM-HOST.md). An unknown driver, as on a remote connection,
-       is no reason. This one comes first, because the user cannot repair it.
+    1. It has a USB controller, which some cards use for a USB-C port: a
+       function of class 0x0c03xx in its slot, whose driver is known and is
+       not vfio-pci. The host takes that function at every boot, and Phase 4
+       binds a card at boot only, so it refuses such a card too
+       (`builtin-driver`, S7R-02 in FASE4-BLUEVM-HOST.md). An unknown driver,
+       which only libvirt's test driver leaves, is no reason. This one comes
+       first, because the user cannot repair it.
     2. `boot_vga is True`, the same rule as Phase 4's guard code `boot-vga`.
     3. `iommu_status` is not IOMMU_READY.
 
@@ -580,7 +581,7 @@ so the acknowledgements are enforced without GTK (W-D20).
 
 | Page | Errors | Warnings |
 |---|---|---|
-| host | `facts.conn_problem`; an ERROR in any of `CREATE_BLOCKING_CHECKS`; `facts.ready_gpus` empty ("No NVIDIA GPU is ready for passthrough. The Host Check shows why: usually IOMMU is off or the GPU shares its IOMMU group."); results missing | none (the page lists non-OK results itself) |
+| host | `facts.conn_problem`; an ERROR in any of `CREATE_BLOCKING_CHECKS`; `facts.ready_gpus` empty ("No NVIDIA GPU is ready for passthrough. The lines below say why."; the page goes on with each GPU and its reason, and further down with the Host Check result when there is no NVIDIA GPU at all); results missing | none (the page lists non-OK results itself) |
 | resources | `memory_plan`/`cpu_plan` ValueError; a name that fails `VM_NAME_RE` ("Use only letters, digits, dots, hyphens and underscores."), is "." or "..", or is longer than `MAX_VM_NAME_CHARS`; `Guest.validate_name(conn, name)` ValueError (invalid or in use; the message suggests `suggest_vm_name`) | `MemoryPlan.warnings`, `CPUPlan.warnings`, unknown host memory |
 | media | A missing Windows or virtio-win ISO; the same file used twice (`diskusers.same_file()`: also with extra slashes, and on a local connection through a link); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
 | gpu | No GPU chosen; the chosen GPU is not ready; an LG resolution not in `LG_RESOLUTIONS` | The readiness of the chosen GPU's functions (section 4.7) as text, with the hand-off of section 3.9. This never blocks Forward: the VM can be created before the host is prepared. |
@@ -899,10 +900,10 @@ def gpu_handoff_text(results, address, driver) -> str
 - **Boot VGA** (the GPU is not offered): "The firmware uses this GPU for its
   boot display, so it must stay with the host. Make the integrated GPU the
   primary display in the firmware setup, then check again."
-- **USB-C port** (the GPU is not offered): "This GPU has a USB controller, for
-  a USB-C port. The host takes the controller at every boot, so blueVM cannot
-  give this GPU to a VM yet. The VM needs an NVIDIA GPU without a USB
-  controller."
+- **USB controller** (the GPU is not offered): "This GPU has a USB controller
+  of its own, which some cards use for a USB-C port. The host takes the
+  controller at every boot, so blueVM cannot give this GPU to a VM yet. The VM
+  needs an NVIDIA GPU without a USB controller."
 
 W6 writes the guide section "Prepare the GPU for the VM" (in
 `docs/PANDUAN-WIZARD.md`). It states:
@@ -2971,11 +2972,12 @@ of these:
     ready; a missing `boot_vga` file gives False; a missing device directory
     gives None.
   - Host memory comes from meminfo.
-- **USB-C port (S7R-02).** A GPU with a USB controller on a host driver or on
-  none is not ready, with the text of section 3.9, also when the boot display
-  and the IOMMU are reasons too. With the controller on vfio-pci, or with an
-  unknown driver, it is no reason. The GPU of the reference host, which has a
-  display and an audio function only, is ready with every driver.
+- **USB controller (S7R-02).** A GPU with a USB controller on a host driver, on
+  `pci-stub` or on none is not ready, with the text of section 3.9, also when
+  the boot display and the IOMMU are reasons too. With the controller on
+  vfio-pci, or with an unknown driver, it is no reason, and the serial bus
+  controller of such a card never is. The GPU of the reference host, which has
+  a display and an audio function only, is ready with every driver.
 - **Without HostFS.** Host memory comes from nodeinfo: the test driver
   reports 31,796 MiB for `<memory>32559108</memory>`, so the result is
   32,559,104 KiB ([V]).

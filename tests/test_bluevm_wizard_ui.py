@@ -1113,7 +1113,10 @@ def test_bluevm_wizard_ui_no_ready_gpu(make):
     gpus = ui.win._facts.gpus
     assert [str(gpu.address) for gpu in gpus] == ["0000:01:00.0", "0000:04:00.0"]
     problem, *rows = ui.rows("host-problems")
-    assert problem[0].startswith("Error: No NVIDIA GPU is ready for passthrough.")
+    assert problem == (
+        "Error: No NVIDIA GPU is ready for passthrough. The lines below say why.",
+        "",
+    )
     assert rows == [
         ("Error: %s at %s" % (gpu.name, gpu.address), gpu.not_ready_reason) for gpu in gpus
     ]

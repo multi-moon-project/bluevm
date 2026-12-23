@@ -169,7 +169,8 @@ class Operation:
     its changes are no transactions, and so do tests.
     ``by_hand(env, result)`` belongs to a command that has to be a way out
     also when it fails: the translated text and the command that do its job
-    without bluevm-host, or None when there is nothing to do. ``result`` is
+    without bluevm-host, or that keep it done when the rollback of an earlier
+    run would undo it, or None when there is nothing to do. ``result`` is
     the TxResult of a run that did not do the job, or None without one. The
     command comes after its manual steps. It never raises.
     """
