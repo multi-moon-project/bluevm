@@ -46,9 +46,11 @@ from . import hostcheck, qemuhook
 from .detect import (
     VENDOR_NVIDIA,
     PCIAddress,
+    is_host_usb,
     read_pci_devices,
     sysfs_class_lookup,
     sysfs_driver_lookup,
+    usb_card_reason,
 )
 from .diskusers import disk_users, is_host_device, same_file
 from .hostfs import local_hostfs
@@ -1877,16 +1879,24 @@ def _tenths_text(kib, up=False):
     return "%d.%d GiB" % divmod(tenths, 10)
 
 
-def gpu_handoff_text(results, address, driver, created=False):
+def gpu_handoff_text(results, address, driver, created=False, host_usb=False):
     """
     What to do when the host driver ``driver`` (None or "" for none) holds
     the GPU function ``address``: the Host Check's advice when a result
     for a function of that slot carries advice or an action (Phase 4's
     gpu-binding:<addr>), else the command of bluevm-host and the guide.
     For a VM that is ``created`` that is short: its start check says what
-    is wrong, function by function.
+    is wrong, function by function. ``host_usb`` says that is_host_usb()
+    holds in that slot: then nothing brings the card to vfio-pci, and all
+    of it has to leave the VM.
     """
     slot = _as_address(address)
+    if host_usb:
+        text = _(
+            "Take this card out of the VM: in the VM details, remove every PCI device whose "
+            "address starts with %(slot)s."
+        )
+        return usb_card_reason() + " " + text % {"slot": str(slot).rpartition(".")[0]}
     intro = ""
     if driver:
         intro = _("The host driver %(driver)s uses the NVIDIA card.") % {"driver": driver} + " "
@@ -2050,12 +2060,20 @@ def _card_title(conn, address):
     return _("PCI device %s") % str(address)
 
 
+def _slot_has_host_usb(address, class_of, driver_of):
+    """is_host_usb() for any function in the slot of ``address``"""
+    functions = [address._replace(function=number) for number in range(8)]
+    return any(is_host_usb(class_of(each), driver_of(each)) for each in functions)
+
+
 def _classify_function(address, managed, pci_class, driver, gpu_slots, results, created=False):
     """
     GateItem for one PCI hostdev function on a local host (SAF-02).
-    ``gpu_slots`` holds the slots of the VM's NVIDIA display functions: only
-    there does blueVM advise binding to vfio-pci. Any other function that a
-    host driver uses, the host's own iGPU included, must stay with the host.
+    ``gpu_slots`` holds the slots of the VM's NVIDIA display functions, each
+    with its _slot_has_host_usb(): only there does blueVM advise binding to
+    vfio-pci, or to take the whole card out of the VM. Any other function
+    that a host driver uses, the host's own iGPU included, must stay with the
+    host.
     """
     title = _("PCI device %s") % str(address)
     hostdev_id = "start-hostdev:" + str(address)
@@ -2063,6 +2081,7 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results, 
     display = pci_class is not None and pci_class >> 16 == _BASE_CLASS_DISPLAY
     audio = pci_class is not None and pci_class >> 8 == _SUBCLASS_AUDIO
     in_gpu_slot = address.slot_key in gpu_slots
+    host_usb = in_gpu_slot and gpu_slots[address.slot_key]
     error = hostcheck.STATUS_ERROR
     if driver is None:
         return GateItem(
@@ -2075,7 +2094,9 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results, 
         return GateItem(
             hostdev_id, hostcheck.STATUS_OK, title, _("The device is bound to vfio-pci.")
         )
-    handoff = gpu_handoff_text(results, address, driver, created) if in_gpu_slot else None
+    handoff = None
+    if in_gpu_slot:
+        handoff = gpu_handoff_text(results, address, driver, created, host_usb)
     if driver in ("", "pci-stub"):
         if managed:
             return GateItem(
@@ -2131,18 +2152,17 @@ def _classify_function(address, managed, pci_class, driver, gpu_slots, results, 
             % names,
             driver=driver,
         )
-    return GateItem(
-        hostdev_id,
-        error,
-        title,
+    text = (
         _(
             "The host driver %(driver)s uses %(address)s (%(class)s). It may hold this "
-            "computer's display, disk, keyboard or network, so blueVM does not give it to the "
-            "VM. Remove it in the VM details."
+            "computer's display, disk, keyboard or network, so blueVM does not give it to the VM."
         )
-        % names,
-        driver=driver,
+        % names
     )
+    if not host_usb:
+        # Else the whole card has to go
+        text += " " + _("Remove it in the VM details.")
+    return GateItem(hostdev_id, error, title, text, handoff if host_usb else None, driver=driver)
 
 
 def _pci_items(conn, guest, results, remote, hfs, created):
@@ -2190,9 +2210,10 @@ def _pci_items(conn, guest, results, remote, hfs, created):
     driver_of = sysfs_driver_lookup(hfs)
     classes = {address: class_of(address) for address, _managed in functions}
     # The slots of the VM's NVIDIA GPUs, from the VM's own functions: no
-    # record field is needed, so this works for adopted records too
+    # record field is needed, so this works for adopted records too. A USB
+    # controller there counts also when the VM leaves it out.
     gpu_slots = {
-        address.slot_key
+        address.slot_key: _slot_has_host_usb(address, class_of, driver_of)
         for address, pci_class in classes.items()
         if pci_class is not None
         and pci_class >> 16 == _BASE_CLASS_DISPLAY

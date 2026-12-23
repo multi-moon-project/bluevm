@@ -2483,6 +2483,145 @@ def test_bluevm_provisioning_gate_card_user_others(monkeypatch):
     assert "start-card-user:" not in " ".join(item.check_id for item in gate.items)
 
 
+# S7N-01: what replaces the way to vfio-pci for a card with a USB controller
+USB_ADVICE = (
+    "This card has a USB controller of its own, which some cards use for a USB-C port. The host "
+    "takes the controller at every boot, so a restart does not help, and blueVM cannot give such a "
+    "card to a VM yet. Take this card out of the VM: in the VM details, remove every PCI device "
+    "whose address starts with 0000:01:00."
+)
+GPU_USB, GPU_SERIAL = "0000:01:00.2", "0000:01:00.3"
+
+
+def _usb_card(tree, driver="xhci_hcd", others=("nouveau", "snd_hda_intel"), pci_class=0x0C0330):
+    """A GPU with four functions, as cards with a USB-C port have"""
+    for address, name in zip((GPU, GPU_AUDIO), others):
+        tree.fixture_device(address, name)
+    tree.pci_device(GPU_USB, pci_class, driver, None, 0x10DE)
+    tree.pci_device(GPU_SERIAL, 0x0C8000, "nvidia-gpu", None, 0x10DE)
+
+
+def _slot_items(conn, tree, managed, addresses=(GPU, GPU_AUDIO, GPU_USB, GPU_SERIAL), results=()):
+    """{address: (kind of the id, status, detail, advice)} of the PCI devices of a VM"""
+    guest = _mini_guest(conn, "".join(_hostdev_xml(address, managed) for address in addresses))
+    found = {}
+    for item in readiness_items(conn, guest, list(results), hostfs=tree.hostfs):
+        kind, _sep, address = item.check_id.partition(":")
+        if kind in ("start-gpu-driver", "start-hostdev"):
+            found[address] = (kind, item.status, item.detail, item.advice)
+    assert list(found) == list(addresses)
+    return found
+
+
+def test_bluevm_provisioning_gate_usb_card(tmp_path):
+    """
+    S7N-01: nobody binds a GPU with a USB controller at boot, and without
+    that controller the IOMMU group cannot be used. So neither setup-vfio nor
+    the removal of one function is a way out.
+    """
+    conn = wizard_conn()
+    tree = FakeHostTree(tmp_path)
+    _usb_card(tree)
+    text = "The host driver %s uses %s, and libvirt does not take it for this VM."
+    binding = CheckResult("gpu-binding:" + GPU, STATUS_ERROR, "GPU", "x", "Buy another.", "a")
+    for results in ((), [binding]):
+        assert _slot_items(conn, tree, False, results=results) == {
+            address: (kind, STATUS_ERROR, text % (driver, address), USB_ADVICE)
+            for address, kind, driver in (
+                (GPU, "start-gpu-driver", "nouveau"),
+                (GPU_AUDIO, "start-hostdev", "snd_hda_intel"),
+                (GPU_USB, "start-hostdev", "xhci_hcd"),
+                (GPU_SERIAL, "start-hostdev", "nvidia-gpu"),
+            )
+        }
+    # Two functions that the VM leaves out count as well
+    found = _slot_items(conn, tree, False, (GPU, GPU_AUDIO))
+    assert [advice for _kind, _status, _detail, advice in found.values()] == [USB_ADVICE] * 2
+
+    # A VM from before slice W0, or one edited by hand. Its audio function is
+    # not what keeps it from starting.
+    found = _slot_items(conn, tree, True)
+    text = (
+        "The host driver %s uses %s (PCI class 0x%06x). It may hold this computer's display, disk, "
+        "keyboard or network, so blueVM does not give it to the VM."
+    )
+    assert found[GPU][:2] == ("start-gpu-driver", STATUS_ERROR)
+    assert found[GPU][2].endswith("doing that while the desktop runs can freeze the host.")
+    assert found[GPU][3] == USB_ADVICE
+    assert (found[GPU_AUDIO][1], found[GPU_AUDIO][3]) == (STATUS_WARNING, None)
+    for address, driver, pci_class in (
+        (GPU_USB, "xhci_hcd", 0x0C0330),
+        (GPU_SERIAL, "nvidia-gpu", 0x0C8000),
+    ):
+        detail = text % (driver, address, pci_class)
+        assert found[address] == ("start-hostdev", STATUS_ERROR, detail, USB_ADVICE)
+
+
+@pytest.mark.parametrize("driver", ["xhci_hcd", "pci-stub", None])
+def test_bluevm_provisioning_gate_usb_card_drivers(tmp_path, driver):
+    """
+    The next boot gives the controller to the host again, also when nothing
+    or pci-stub has it now. libvirt can take it from there all the same.
+    """
+    conn = wizard_conn()
+    tree = FakeHostTree(tmp_path)
+    _usb_card(tree, driver, others=("vfio-pci", None))
+    bound = ("start-hostdev", STATUS_OK, "The device is bound to vfio-pci.", None)
+    not_bound = "libvirt does not bind %s to vfio-pci for this VM."
+    if driver == "xhci_hcd":
+        port = "The host driver xhci_hcd uses %s, and libvirt does not take it for this VM."
+    else:
+        port = not_bound
+    assert _slot_items(conn, tree, False, (GPU, GPU_AUDIO, GPU_USB)) == {
+        GPU: bound,
+        GPU_AUDIO: ("start-hostdev", STATUS_ERROR, not_bound % GPU_AUDIO, USB_ADVICE),
+        GPU_USB: ("start-hostdev", STATUS_ERROR, port % GPU_USB, USB_ADVICE),
+    }
+    if driver != "xhci_hcd":
+        free = "No host driver uses the device. libvirt binds it to vfio-pci when the VM starts."
+        free = ("start-hostdev", STATUS_OK, free, None)
+        assert _slot_items(conn, tree, True, (GPU, GPU_AUDIO, GPU_USB)) == {
+            GPU: bound,
+            GPU_AUDIO: free,
+            GPU_USB: free,
+        }
+
+
+def test_bluevm_provisioning_gate_no_usb_card(tmp_path):
+    """Cards that setup-vfio can bind keep the way there, whatever is beside them"""
+    conn = wizard_conn()
+    tree = FakeHostTree(tmp_path)
+    guide = gpu_handoff_text((), GPU, "nouveau")
+    remove = (
+        "The host driver %s uses %s (PCI class 0x%06x). It may hold this computer's display, disk, "
+        "keyboard or network, so blueVM does not give it to the VM. Remove it in the VM details."
+    )
+
+    def advice():
+        return _slot_items(conn, tree, False, (GPU,))[GPU][3]
+
+    # A USB controller of the computer
+    tree.fixture_device(GPU, "nouveau")
+    tree.fixture_device(USB, "xhci_hcd")
+    assert advice() == guide
+    # Somebody else has bound that of the card, or it is none
+    _usb_card(tree, "vfio-pci")
+    assert advice() == guide
+    _usb_card(tree, pci_class=0x0C8000)
+    assert advice() == guide
+    # Its other functions go one by one, in a VM from before slice W0
+    detail = remove % ("nvidia-gpu", GPU_SERIAL, 0x0C8000)
+    found = _slot_items(conn, tree, True, (GPU, GPU_SERIAL))[GPU_SERIAL]
+    assert found == ("start-hostdev", STATUS_ERROR, detail, None)
+    # A card of another maker, which has no way there at all
+    _usb_card(tree)
+    assert advice() == USB_ADVICE
+    tree.pci_device(GPU, 0x030000, "amdgpu", None, 0x1002)
+    detail = remove % ("amdgpu", GPU, 0x030000)
+    found = _slot_items(conn, tree, False, (GPU,))[GPU]
+    assert found == ("start-hostdev", STATUS_ERROR, detail, None)
+
+
 def test_bluevm_provisioning_gpu_handoff_text():
     iommu = CheckResult(hostcheck.CHECK_GPU_IOMMU_PREFIX + GPU, STATUS_OK, "GPU", "ready", "advice")
     binding = CheckResult("gpu-binding:" + GPU, STATUS_WARNING, "GPU", "x", "Run the step.")
@@ -2500,6 +2639,8 @@ def test_bluevm_provisioning_gpu_handoff_text():
     # The start check names the driver itself (gui-9)
     assert gpu_handoff_text([iommu, other], GPU, "nouveau", created=True) == _BIND
     assert gpu_handoff_text([binding], GPU, "nouveau", created=True) == text
+    # A card that nothing binds at boot, whatever a result says
+    assert gpu_handoff_text([binding], GPU_AUDIO, "nouveau", host_usb=True) == USB_ADVICE
 
 
 def test_bluevm_provisioning_gate_remote_reads_nothing(monkeypatch):

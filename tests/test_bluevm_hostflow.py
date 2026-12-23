@@ -31,6 +31,7 @@ import shutil
 import signal
 import uuid
 import xml.etree.ElementTree as ET
+from copy import deepcopy
 
 import libvirt
 import pytest
@@ -38,7 +39,9 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcli, hostrun, profile, txn, vfio, wizard
+from virtinst.bluevm import hostcli, hostrun, profile, provisioning, txn, vfio, wizard
+from virtinst.bluevm.hostcheck import CheckResult
+from virtinst.bluevm.hostfs import HostFS
 
 RTX = fakes.SysfsBuilder.RTX
 AUDIO = fakes.SysfsBuilder.RTX_AUDIO
@@ -779,6 +782,246 @@ def test_bluevm_hostflow_pc(path):
     for entry in (None, "rescue", None):
         pc.boot(entry)
     assert pc.tree() == start
+
+
+##########################################
+# What blueVM says about a graphics card #
+##########################################
+
+GROUP = "gpu-iommu:" + RTX
+GUARD = "domain-guard:" + VM
+BOUND = "Passthrough GPU binding at " + RTX
+ON_HOST = [
+    "0000:01:00.0 (display, 10de:2482): driver nouveau; /dev/dri/card1 and /dev/dri/renderD129 "
+    "exist.",
+    "0000:01:00.1 (audio, 10de:228b): driver snd_hda_intel.",
+]
+NOT_BOUND = "blueVM VMs that use this GPU do not start until every function is on vfio-pci."
+NO_DETACH = (
+    "Do not detach the card by hand ('virsh nodedev-detach') while the host runs; that is the "
+    "runtime detach blueVM avoids."
+)
+IN_USE = [
+    "The graphics card is in use by the host: PCI device 0000:01:00.0 is driven by the host driver "
+    "nouveau (card1, renderD129).",
+    "libvirt refuses to start win11 until 0000:01:00.1 is on vfio-pci (driver: snd_hda_intel)",
+]
+RUN_SETUP = (
+    'Run "sudo bluevm-host setup-vfio" and restart. The integrated GPU keeps driving the desktop.'
+)
+USB_CARD = (
+    "This card has a USB controller of its own, which some cards use for a USB-C port. The host "
+    "takes the controller at every boot, so a restart does not help, and blueVM cannot give such a "
+    "card to a VM yet."
+)
+USB_GPU = (
+    "This GPU has a USB controller of its own, which some cards use for a USB-C port. The host "
+    "takes the controller at every boot, so blueVM cannot give this GPU to a VM yet."
+)
+OTHER_GPU = "The VM needs an NVIDIA GPU without a USB controller."
+
+
+def _about_card(check):
+    """[(check id, status, title, lines of the detail, advice, action)] of the card and the VM"""
+    return [
+        (
+            result["id"],
+            result["status"],
+            result["title"],
+            result["detail"].splitlines(),
+            result["advice"],
+            result["action"],
+        )
+        for result in check.results
+        if result["id"] in (GROUP, BINDING, GUARD)
+    ]
+
+
+def _choice(pc):
+    """Whether the wizard offers the card, and why not"""
+    [gpu] = wizard.gather_host_facts(pc.vms.conn, hostfs=HostFS(pc.root)).gpus
+    return gpu.ready, gpu.not_ready_reason
+
+
+def _start_list(pc, check=None, managed="no"):
+    """[(id, status, detail, advice)] of the PCI devices in the list before a start of the VM"""
+    results = [CheckResult(*each[:3], "\n".join(each[3]), *each[4:]) for each in check or ()]
+    xml = pc.vms.dumpxml(VM).replace("managed='no'", "managed='%s'" % managed)
+    guest = profile.parse_guest(pc.vms.conn, xml)
+    items = provisioning.readiness_items(pc.vms.conn, guest, results, hostfs=HostFS(pc.root))
+    return [
+        (item.check_id, item.status, item.detail, item.advice)
+        for item in items
+        if item.check_id.startswith(("start-gpu-driver:", "start-hostdev:"))
+    ]
+
+
+def test_bluevm_hostflow_card(path):
+    # The card of the owner has a display and an audio function and nothing
+    # else. What blueVM says about it, word for word: no rule for cards with
+    # more functions may change that.
+    pc = PC(path)
+    pc.add_vm()
+    group = (
+        GROUP,
+        "ok",
+        "IOMMU group of GA104 [GeForce RTX 3070 Ti] at 0000:01:00.0",
+        [
+            "The GPU can be passed to the VM (IOMMU group 0).",
+            "The VM gets: GA104 [GeForce RTX 3070 Ti] at 0000:01:00.0, GA104 High Definition Audio "
+            "Controller at 0000:01:00.1.",
+            "PCI bridges that stay with the host: 0000:00:01.0, 0000:00:01.1.",
+        ],
+        None,
+        None,
+    )
+    guard = "Devices of the VM win11"
+    binding = " Follow the advice of this check and restart."
+    advice = "Follow the advice of 'Passthrough GPU binding' above and restart. " + NO_DETACH
+    lines = [*ON_HOST, NOT_BOUND, NO_DETACH + binding]
+    check = _about_card(pc.check(ERRORS, user=True))
+    assert check == [
+        group,
+        (BINDING, "error", BOUND, lines, RUN_SETUP, "setup-vfio"),
+        (GUARD, "error", guard, IN_USE, advice, None),
+    ]
+    assert _choice(pc) == (True, None)
+    in_use = "The host driver %s uses the NVIDIA card. "
+    setup = (
+        "Before the VM can start, the card must be bound to vfio-pci when the computer boots, so "
+        "that the host desktop never uses it. To set this up, run 'sudo bluevm-host setup-vfio' in "
+        "a terminal on the host, then restart the host. The blueVM guide explains the step in "
+        "'Prepare the GPU for the VM'. The VM can be created without it, but it cannot start."
+    )
+    not_taken = (
+        "The host driver %s uses %s, and libvirt does not take it for this VM. Bind it to vfio-pci "
+        "at boot first."
+    )
+    display, audio = "start-gpu-driver:" + RTX, "start-hostdev:" + AUDIO
+    checked = "The Host Check shows how to change that: " + RUN_SETUP
+    for known, step in ((None, setup), (check, checked)):
+        assert _start_list(pc, known) == [
+            (display, "error", not_taken % ("nouveau", RTX), in_use % "nouveau" + step),
+            (audio, "error", not_taken % ("snd_hda_intel", AUDIO), in_use % "snd_hda_intel" + step),
+        ]
+    # A VM from before slice W0
+    assert _start_list(pc, managed="yes") == [
+        (
+            display,
+            "error",
+            "The host driver nouveau uses the GPU function 0000:01:00.0. libvirt would unbind it "
+            "when the VM starts, and doing that while the desktop runs can freeze the host.",
+            in_use % "nouveau" + setup,
+        ),
+        (
+            audio,
+            "warning",
+            "libvirt takes 0000:01:00.1 (snd_hda_intel) from the host when the VM starts and "
+            "gives it back when the VM stops. It is the HDMI audio of the GPU; the host does not "
+            "need it.",
+            None,
+        ),
+    ]
+
+    pc.configure()
+    on_vfio = ["%s driver vfio-pci." % line.partition(" driver ")[0] for line in ON_HOST]
+    fallback = [
+        "When it is started, the display function of 0000:01:00.0 keeps its host driver. The other "
+        "functions go to vfio-pci, because the files in /etc apply there as well."
+    ]
+    assert _about_card(pc.check()) == [
+        group,
+        (BINDING, "ok", BOUND, on_vfio, None, None),
+        (BINDING, "info", "The rescue entry is the fallback", fallback, None, None),
+        (GUARD, "ok", guard, ["Passes the hook's guard"], None, None),
+    ]
+    assert _choice(pc) == (True, None)
+    for managed in ("no", "yes"):
+        assert _start_list(pc, managed=managed) == [
+            ("start-hostdev:" + bdf, "ok", "The device is bound to vfio-pci.", None)
+            for bdf in (RTX, AUDIO)
+        ]
+
+
+def _usb_card(path, monkeypatch):
+    """
+    The PC with a card that has a USB controller and a serial bus controller
+    too, as cards with a USB-C port do. Fedora's kernel has the driver of
+    USB controllers built in.
+    """
+    tree = ET.parse(fakes.B550_XML)
+    root = tree.getroot()
+    [audio] = [dev for dev in root.findall("device") if dev.findtext("name") == "pci_0000_01_00_1"]
+    for number, driver, pci_class, product in (
+        ("2", "xhci_hcd", "0x0c0330", "0x1ad8"),
+        ("3", "nvidia-gpu", "0x0c8000", "0x1ad9"),
+    ):
+        device = deepcopy(audio)
+        device.find("name").text = "pci_0000_01_00_" + number
+        device.find("path").text = device.findtext("path")[:-1] + number
+        device.find("driver/name").text = driver
+        device.find("capability/class").text = pci_class
+        device.find("capability/function").text = number
+        device.find("capability/product").set("id", product)
+        root.append(device)
+        for group in root.iterfind("device/capability/iommuGroup[@number='0']"):
+            address = deepcopy(audio.find("capability/iommuGroup/address"))
+            address.attrib.update(bus="0x01", slot="0x00", function="0x" + number)
+            group.append(address)
+    tree.write(path / "usb-card.xml")
+    monkeypatch.setattr(fakes, "B550_XML", str(path / "usb-card.xml"))
+    pc = PC(path)
+    builtin = "/usr/lib/modules/%s/modules.builtin" % KERNEL
+    pc.build.write(builtin, "kernel/drivers/usb/host/xhci-pci.ko\n")
+    pc.add_vm()
+    return pc
+
+
+def test_bluevm_hostflow_usb_card(path, monkeypatch):
+    # S7N-01, S7N-02: setup-vfio refuses a card with a USB controller, and
+    # every other place says why, instead of sending the user there
+    pc = _usb_card(path, monkeypatch)
+    plan = pc.json("setup-vfio", "--dry-run", user=True, wanted=REFUSED)["plan"]
+    assert [refusal["code"] for refusal in plan["refusals"]] == ["builtin-driver"]
+    lines = [
+        *ON_HOST,
+        "0000:01:00.2 (USB, 10de:1ad8): driver xhci_hcd.",
+        "0000:01:00.3 (serial bus, 10de:1ad9): driver nvidia-gpu.",
+        NOT_BOUND,
+        USB_CARD,
+        NO_DETACH,
+    ]
+    left = (
+        "win11 leaves the %s of its graphics card with the host (driver: %s), but a VM can use the "
+        "IOMMU group of the card only when the host uses nothing in it"
+    )
+    in_use = [
+        *IN_USE,
+        left % ("USB controller 0000:01:00.2", "xhci_hcd"),
+        left % ("serial bus controller 0000:01:00.3", "nvidia-gpu"),
+    ]
+    edit = USB_CARD + " Take this card out of the VM: 'sudo virsh edit win11'. "
+    remove = (
+        USB_CARD + " Take this card out of the VM: in the VM details, remove every PCI device "
+        "whose address starts with 0000:01:00."
+    )
+    not_taken = "The host driver %s uses %s, and libvirt does not take it for this VM."
+    for _restart in range(2):
+        check = _about_card(pc.check(ERRORS, user=True))
+        assert [each[:2] + each[3:] for each in check] == [
+            (GROUP, "warning", [USB_GPU], OTHER_GPU, None),
+            (BINDING, "error", lines, OTHER_GPU, None),
+            (GUARD, "error", in_use, edit + NO_DETACH.replace("the card", "it"), None),
+        ]
+        assert _choice(pc) == (False, USB_GPU + " " + OTHER_GPU)
+        # The same with the results of the Host Check and without
+        for results in (None, check):
+            assert _start_list(pc, results) == [
+                ("start-gpu-driver:" + RTX, "error", not_taken % ("nouveau", RTX), remove),
+                ("start-hostdev:" + AUDIO, "error", not_taken % ("snd_hda_intel", AUDIO), remove),
+            ]
+        assert "setup-vfio" not in str([check, _choice(pc), _start_list(pc, check)])
+        pc.reboot()
 
 
 ###############################

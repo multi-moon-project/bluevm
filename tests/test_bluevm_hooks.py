@@ -1311,15 +1311,25 @@ class _Closing:
         self.alive.pop()
 
 
-@pytest.mark.parametrize("output", ["", "ActiveState=\n", "LoadState=loaded\n", "active\n"])
-def test_bluevm_hooks_reload_unclear_state(hosts, output):
+@pytest.mark.parametrize(
+    ("output", "shown"),
+    [
+        ("", ""),
+        ("ActiveState=\n", "ActiveState="),
+        ("LoadState=loaded\n", "LoadState=loaded"),
+        ("active\nSubState=\x1b[1mrunning\n", "active; SubState=\\x1b[1mrunning"),
+    ],
+)
+def test_bluevm_hooks_reload_unclear_state(hosts, output, shown):
     def answer(argv):
         return fakes.command_result(argv, 0, output) if argv[1] == "show" else None
 
     env = hosts(**_reloading(Libvirt(), answer))
     # Before, the user is told as if libvirt ran
     assert "Do not start a VM" in _run(env, "install-hooks", "--dry-run")
-    assert "systemctl does not say whether %s runs: " % UNIT in _undone(env)
+    # The end of a line is no part of the answer (S13-O2)
+    text = "systemctl does not say whether %s runs: %s" % (UNIT, shown)
+    assert _undone(env).endswith(text)
     assert env.connect.asked == []
 
 
@@ -2946,13 +2956,17 @@ def test_bluevm_hooks_check_guard_other_maker(hosts, drivers):
             for bdf, driver in zip(card, drivers)
             if driver != "vfio-pci"
         ]
+        left = []
+        if card == CARD[:1] and drivers[1] == "snd_hda_intel":
+            left = [AUDIO_LEFT % (CARD[1], drivers[1])]
         found = _check_guard(hosts, prepare, *[_pci(bdf) for bdf in card])
-        assert found == ((ERROR, lines, [MAKER_ADVICE]) if lines else (OK, [PASSES], []))
+        status = ERROR if lines else WARNING if left else OK
+        advice = [MAKER_ADVICE] if lines or left else []
+        assert found == (status, lines + left or [PASSES], advice)
         # S7R-01: nobody is told to set managed='no' when that ends in the
-        # error above
+        # error above, or in the same warning
         found = _check_guard(hosts, prepare, *[_pci(bdf, "yes") for bdf in card])
-        advice = MAKER_ADVICE if lines else MANAGED_ADVICE
-        assert found == (WARNING, [_managed_text(*card)], [advice])
+        assert found == (WARNING, left + [_managed_text(*card)], advice or [MANAGED_ADVICE])
 
 
 def test_bluevm_hooks_check_guard_vfio_variant(hosts):
@@ -2974,10 +2988,12 @@ def test_bluevm_hooks_check_guard_missing(hosts):
 CARD_IN_USE = (
     "The graphics card is in use by the host: PCI device %s is driven by the host driver %s (%s)."
 )
-LEFT_OUT = (
-    "win11 leaves the USB controller %s of its graphics card with the host (driver: %s), but a VM "
-    "can use the IOMMU group of the card only when the host uses nothing in it"
+LEFT = (
+    "win11 leaves the %s %s of its graphics card with the host (driver: %s), but a VM can use the "
+    "IOMMU group of the card only when the host uses nothing in it"
 )
+LEFT_OUT = LEFT.replace("%s", "USB controller", 1)
+AUDIO_LEFT = LEFT.replace("%s", "audio function", 1)
 
 
 def test_bluevm_hooks_check_guard_in_use(hosts):
@@ -3001,7 +3017,11 @@ def test_bluevm_hooks_check_guard_in_use_for_good(hosts, vendor, driver, advice)
     # setup-vfio refuses the card because of its USB-C port or its maker, so
     # nobody is told to wait for a restart
     prepare = _card(vendor, driver, "snd_hda_intel", "xhci_hcd")
-    lines = [CARD_IN_USE % (CARD[0], driver, "no DRM nodes"), LEFT_OUT % (CARD[2], "xhci_hcd")]
+    lines = [
+        CARD_IN_USE % (CARD[0], driver, "no DRM nodes"),
+        AUDIO_LEFT % (CARD[1], "snd_hda_intel"),
+        LEFT_OUT % (CARD[2], "xhci_hcd"),
+    ]
     found = _check_guard(hosts, prepare, _pci(CARD[0]))
     assert found == (ERROR, lines, [advice])
     found = _check_guard(hosts, prepare, _pci(CARD[0], "yes"))
@@ -3039,9 +3059,9 @@ def test_bluevm_hooks_check_guard_boot_display(hosts):
     assert found == (ERROR, lines, [FIRMWARE_ADVICE, SLOT_ADVICE])
     # No setting helps a card that blueVM cannot give to a VM: one with a
     # USB-C port (S7R-02), the graphics of the host, one of an unknown maker
-    port = LEFT_OUT % (CARD[2], "xhci_hcd")
+    left = [AUDIO_LEFT % (CARD[1], "snd_hda_intel"), LEFT_OUT % (CARD[2], "xhci_hcd")]
     for bdf, prepare, more, advice in (
-        (CARD[0], _card(0x10DE, "nouveau", "snd_hda_intel", "xhci_hcd"), [port], PORT_ADVICE),
+        (CARD[0], _card(0x10DE, "nouveau", "snd_hda_intel", "xhci_hcd"), left, PORT_ADVICE),
         (IGPU, _on_vfio, [], TAKE_OUT),
         (CARD[0], _card(None, "nouveau"), [], TAKE_OUT),
     ):
@@ -3130,14 +3150,14 @@ def test_bluevm_hooks_check_guard_usb_c(hosts, vendor, advice):
     assert found == (WARNING, [_managed_text(display, audio)], [MANAGED_ADVICE])
 
 
-@pytest.mark.parametrize("driver", ["xhci_hcd", None])
+@pytest.mark.parametrize("driver", ["xhci_hcd", "pci-stub", None])
 def test_bluevm_hooks_check_guard_usb_c_whole_card(hosts, driver):
     # setup-vfio refuses the whole card, also when the VM leaves the port
     # out: no function gets the advice to run it and to restart
     display, audio, port = CARD
     prepare = _card(0x10DE, None, "snd_hda_intel", driver)
     lines = [REFUSES % (display, "none"), REFUSES % (audio, "snd_hda_intel")]
-    left_out = [LEFT_OUT % (port, driver)] if driver else []
+    left_out = [LEFT_OUT % (port, driver)] if driver == "xhci_hcd" else []
     found = _check_guard(hosts, prepare, _pci(display), _pci(audio))
     assert found == (ERROR, lines + left_out, [PORT_ADVICE])
     lines.append(REFUSES % (port, driver or "none"))
@@ -3197,6 +3217,54 @@ def test_bluevm_hooks_check_guard_usb_c_left_out(hosts, vendor):
     assert found == (WARNING, [_managed_text(display, audio)], [advice])
 
 
+@pytest.mark.parametrize(
+    ("pci_class", "kind"),
+    [
+        (0x040300, "audio function"),
+        (0x030200, "display function"),
+        (0x0C8000, "serial bus controller"),
+        (0x0C0330, "USB controller"),
+        (0x118000, "function"),
+        (None, "function"),
+    ],
+)
+def test_bluevm_hooks_check_guard_left_out(hosts, pci_class, kind):
+    # S7N-09: the rule of the kernel is the same for every function of the
+    # card that the VM leaves with the host. This card has two of them.
+    display = CARD[0]
+    others = [display.replace(".0", ".1"), display.replace(".0", ".5")]
+
+    def check(vendor, driver, group=21, managed="no", vfio_dev=False):
+        def prepare(build):
+            _card(vendor, "vfio-pci")(build)
+            for bdf in others:
+                path = build.pci(bdf, vendor, 0x0011, pci_class or 0, driver=driver, group=group)
+                if pci_class is None:
+                    build.remove(path + "/class")
+                if vfio_dev:
+                    build.mkdir(path + "/vfio-dev")
+
+        return _check_guard(hosts, prepare, _pci(display, managed))
+
+    lines = [LEFT % (kind, bdf, "some_driver") for bdf in others]
+    usb = kind == "USB controller"
+    # setup-vfio binds the whole card, unless it has a USB controller
+    assert check(0x10DE, "some_driver") == (WARNING, lines, [PORT_ADVICE if usb else SLOT_ADVICE])
+    maker = PORT_ADVICE if usb else MAKER_ADVICE
+    assert check(0x1002, "some_driver") == (WARNING, lines, [maker])
+    # Nobody is told to set managed='no', which ends in the same warning
+    found = check(0x1002, "some_driver", managed="yes")
+    assert found == (WARNING, lines + [_managed_text(display)], [maker])
+    # The host does not use them, or they are in another group. The last one
+    # is for another driver of the VFIO family.
+    passes = (OK, [PASSES], [])
+    for vendor in (0x10DE, 0x1002):
+        for driver in (None, "pci-stub", "vfio-pci"):
+            assert check(vendor, driver) == passes
+        assert check(vendor, "some_driver", group=22) == passes
+        assert check(vendor, "some_driver", vfio_dev=True) == passes
+
+
 def test_bluevm_hooks_check_guard_reference_card(hosts):
     # The card of the reference computer has a display and an audio function,
     # no USB-C port: nothing that is said about it changes with such cards
@@ -3219,6 +3287,14 @@ def test_bluevm_hooks_check_guard_reference_card(hosts):
         assert found == ((ERROR, lines, [SLOT_ADVICE]) if lines else (OK, [PASSES], []))
         found = _check_guard(hosts, prepare, _pci(RTX, "yes"), _pci(RTX_AUDIO, "yes"))
         assert found == (WARNING, [_managed_text(RTX, RTX_AUDIO)], [MANAGED_ADVICE])
+        # S7N-09: a VM that leaves the audio function out
+        found = _check_guard(hosts, prepare, _pci(RTX))
+        lines = [REFUSES % (RTX, "none")] if drivers[0] is None else []
+        status = ERROR if lines else OK
+        if drivers[1] == "snd_hda_intel":
+            lines.append(AUDIO_LEFT % (RTX_AUDIO, "snd_hda_intel"))
+            status = max(status, WARNING, key=[OK, WARNING, ERROR].index)
+        assert found == (status, lines or [PASSES], [SLOT_ADVICE] if lines else [])
 
 
 def test_bluevm_hooks_check_guard_slot_advice(hosts):

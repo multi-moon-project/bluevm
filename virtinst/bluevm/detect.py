@@ -61,15 +61,17 @@ PEER_BRIDGE = "bridge"
 # a device bound to one of HOLDING_DRIVERS
 PEER_HELD = "held"
 
+_VFIO_DRIVER = "vfio-pci"
 # Host drivers that only hold a device for passthrough: the host does not
 # use the device, and VFIO accepts it in the IOMMU group of a VM device
-HOLDING_DRIVERS = ("vfio-pci", "pci-stub")
+HOLDING_DRIVERS = (_VFIO_DRIVER, "pci-stub")
 
 # PCI class codes are 0xBBSSPP: base class, subclass, programming interface
 _CLASS_MAX = 0xFFFFFF
 _BASE_CLASS_DISPLAY = 0x03
 _SUBCLASS_HOST_BRIDGE = 0x0600
 _SUBCLASS_PCI_BRIDGE = 0x0604
+_SUBCLASS_USB = 0x0C03
 
 # [domain:]bus:slot.function in hex, as lspci and libvirt print it
 _ADDRESS_RE = re.compile(
@@ -484,6 +486,49 @@ class GPUInfo:
     def passthrough_addresses(self):
         """Sorted addresses of every function in the slot: what the VM gets."""
         return sorted(info.address for info in self.functions)
+
+    @property
+    def has_host_usb(self):
+        """is_host_usb() for any function of the slot whose driver is known."""
+        return any(
+            info.driver_known and is_host_usb(info.pci_class, info.driver)
+            for info in self.functions
+        )
+
+
+def is_host_usb(pci_class, driver):
+    """
+    True for a USB controller that is not bound to vfio-pci. ``driver`` is
+    its host driver, None or "" for none; the caller has to know it.
+
+    In the slot of an NVIDIA GPU such a controller keeps the whole card from
+    a VM. Its driver is built into Fedora's kernel, so at every boot it is
+    there before vfio-pci, also when nothing or pci-stub has the controller
+    now, and "setup-vfio" refuses the card.
+    """
+    return pci_class is not None and pci_class >> 8 == _SUBCLASS_USB and driver != _VFIO_DRIVER
+
+
+def usb_card_reason():
+    """Why a card with such a controller has no way to vfio-pci, translated"""
+    return _(
+        "This card has a USB controller of its own, which some cards use for a USB-C port. The "
+        "host takes the controller at every boot, so a restart does not help, and blueVM cannot "
+        "give such a card to a VM yet."
+    )
+
+
+def usb_gpu_reason():
+    """The same where a GPU is chosen or checked, translated"""
+    return _(
+        "This GPU has a USB controller of its own, which some cards use for a USB-C port. The "
+        "host takes the controller at every boot, so blueVM cannot give this GPU to a VM yet."
+    )
+
+
+def usb_gpu_advice():
+    """What helps then, translated"""
+    return _("The VM needs an NVIDIA GPU without a USB controller.")
 
 
 def group_peer_role(device):

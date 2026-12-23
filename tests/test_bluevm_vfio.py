@@ -5319,6 +5319,89 @@ def test_bluevm_vfio_binding_function_lines(hosts):
     )
 
 
+USB_CARD = (
+    "This card has a USB controller of its own, which some cards use for a USB-C port. The host "
+    "takes the controller at every boot, so a restart does not help, and blueVM cannot give such a "
+    "card to a VM yet."
+)
+OTHER_CARD = "The VM needs an NVIDIA GPU without a USB controller."
+
+
+@pytest.mark.parametrize("driver", ["xhci_hcd", "pci-stub", None])
+def test_bluevm_vfio_binding_usb_card(hosts, driver):
+    # S7N-01: setup-vfio refuses a card with a USB controller, so nobody is
+    # sent there, whatever else is wrong with this start
+    def prepare(build):
+        _builtin("usb/host/xhci-pci")(build)
+        build.rebind(THIRD, driver, driver and driver.replace("-", "_"))
+
+    host = hosts(prepare=prepare)
+    assert _codes(host.plan("setup-vfio", wanted=REFUSED)) == ["builtin-driver"]
+    lines = [
+        "0000:01:00.0 (display, 10de:2482): driver nouveau; /dev/dri/card1 and "
+        "/dev/dri/renderD129 exist.",
+        "0000:01:00.1 (audio, 10de:228b): driver snd_hda_intel.",
+        "0000:01:00.2 (USB, 10de:1ad8): %s." % ("driver " + driver if driver else "no driver"),
+        NOT_BOUND,
+        USB_CARD,
+        NO_DETACH + "; that is the runtime detach blueVM avoids.",
+    ]
+
+    def check():
+        for each in host.both():
+            item = each.binding()
+            assert (item["status"], item["title"]) == ("error", BOUND)
+            assert item["detail"].splitlines() == lines
+            assert (item["advice"], item["action"]) == (OTHER_CARD, None)
+
+    check()
+    assert [len(each.checks()) for each in host.both()] == [1, 1]
+    # Settings of somebody else, and a file in the place of blueVM's
+    _foreign("vfio.conf")(host)
+    _add_argument(host, "module_blacklist=vfio_pci")
+    check()
+    host.build.write(MODPROBE_CONF, "options vfio-pci ids=10de:2482\n")
+    check()
+    # Files of blueVM for the whole card, from a kernel with that driver as a
+    # module, bind the rest of the card
+    ids = "10de:228b,10de:2482"
+    host.build.write(MODPROBE_CONF, CONFIG.decode().replace(ids, "10de:1ad8," + ids))
+    host.build.write(DRACUT_CONF, vfio.DRACUT_TEXT)
+    check()
+    host.build.rebind(RTX, "vfio-pci", "vfio_pci")
+    host.build.rebind(AUDIO, "vfio-pci", "vfio_pci")
+    lines[0] = "0000:01:00.0 (display, 10de:2482): driver vfio-pci."
+    lines[1] = "0000:01:00.1 (audio, 10de:228b): driver vfio-pci."
+    check()
+    # While a change is unfinished, only finishing it helps
+    txid = _invalid(host, "setup-vfio")
+    item = host.binding()
+    assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
+    assert USB_CARD not in item["detail"]
+    host.build.rebind(THIRD, "vfio-pci", "vfio_pci")
+    for each in host.both():
+        assert _titles(each)[0] == ("ok", BOUND)
+
+
+def test_bluevm_vfio_binding_usb_card_beside(hosts):
+    # Beside it, or beside a USB controller of the computer, any other card
+    # keeps its way to vfio-pci
+    second = "0000:05:00.0"
+
+    def two(build):
+        _builtin("usb/host/xhci-pci")(build)
+        build.pci(second, 0x10DE, 0x2204, 0x030000, "nouveau", "nouveau", False, 12)
+        build.pci("0000:05:01.0", 0x10DE, 0x1AD8, 0x0C0330, "xhci_hcd", "xhci_pci", group=13)
+
+    host = hosts(prepare=two)
+    advice = RUN_SETUP.replace("setup-vfio", "setup-vfio --gpu " + second)
+    for each in host.both():
+        assert [(item["id"], item["advice"], item["action"]) for item in each.checks()] == [
+            ("gpu-binding:" + RTX, OTHER_CARD, None),
+            ("gpu-binding:" + second, advice, "setup-vfio"),
+        ]
+
+
 def _with_argument(text):
     return lambda host: _add_argument(host, text)
 

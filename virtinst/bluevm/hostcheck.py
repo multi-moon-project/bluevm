@@ -892,6 +892,8 @@ def _ready_lines(gpu):
 
 def _check_gpu_iommu(gpu):
     if gpu.iommu_status == detect.IOMMU_READY:
+        if gpu.has_host_usb:
+            return STATUS_WARNING, detect.usb_gpu_reason(), detect.usb_gpu_advice()
         lines = _ready_lines(gpu)
         if not gpu.problems:
             return STATUS_OK, "\n".join(lines), None

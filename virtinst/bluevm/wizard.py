@@ -51,6 +51,8 @@ from .detect import (
     find_gpus,
     sysfs_class_lookup,
     sysfs_driver_lookup,
+    usb_gpu_advice,
+    usb_gpu_reason,
 )
 from .diskusers import (
     DiskUsers,
@@ -147,7 +149,6 @@ _VFIO_DRIVER = "vfio-pci"
 # The video memory that libvirt gives the emulated VGA display
 _SETUP_VIDEO_KIB = 16 * 1024
 _SUBCLASS_AUDIO = 0x0403
-_SUBCLASS_USB = 0x0C03
 _MIB = 1024 * 1024
 _GIB = 1024 * _MIB
 _KIB = 1024
@@ -318,19 +319,6 @@ def _iommu_reason(gpu):
     )
 
 
-def _has_host_usb(gpu):
-    """
-    True when the host has the USB controller of the GPU. Its driver is built
-    into the kernel, so setup-vfio refuses such a GPU.
-    """
-    return any(
-        (info.pci_class or 0) >> 8 == _SUBCLASS_USB
-        and info.driver_known
-        and info.driver != _VFIO_DRIVER
-        for info in gpu.functions
-    )
-
-
 def _pci_devices(conn, dom, flags):
     """The addresses of the PCI devices in the XML of a VM"""
     hostdevs = parse_guest(conn, dom.XMLDesc(flags)).devices.hostdev
@@ -360,12 +348,8 @@ def _gpu_choice(gpu, hfs, vm_devices):
     boot_vga = provisioning.boot_vga_state(hfs, gpu.address)
     reason = None
     # First what the user cannot change
-    if _has_host_usb(gpu):
-        reason = _(
-            "This GPU has a USB controller of its own, which some cards use for a USB-C port. The "
-            "host takes the controller at every boot, so blueVM cannot give this GPU to a VM yet. "
-            "The VM needs an NVIDIA GPU without a USB controller."
-        )
+    if gpu.has_host_usb:
+        reason = usb_gpu_reason() + " " + usb_gpu_advice()
     elif boot_vga is True:
         reason = _(
             "The firmware uses this GPU for its boot display, so it must stay with the host. "

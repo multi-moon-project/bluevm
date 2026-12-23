@@ -3048,6 +3048,16 @@ def _binding_result(host, slot):
     )
     if host.unfinished is not None:
         return _unfinished_result(host, slot, lines)
+    if any(detect.is_host_usb(state.pci_class, state.driver) for state in slot.states):
+        # setup-vfio refuses the card, and no other advice below helps it
+        lines += [
+            detect.usb_card_reason(),
+            _(
+                "Do not detach the card by hand ('virsh nodedev-detach') while the host runs; that "
+                "is the runtime detach blueVM avoids."
+            ),
+        ]
+        return slot.result(STATUS_ERROR, title, lines, detect.usb_gpu_advice())
     for config in host.configs:
         if config.problem is not None:
             advice = _("Look at the file. Move it away if it is not needed, then run setup-vfio.")

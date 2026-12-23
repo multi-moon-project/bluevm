@@ -29,7 +29,7 @@ from . import hostrun
 from . import qemuhook
 from . import txn
 from ..logger import log
-from .detect import VENDOR_NVIDIA
+from .detect import VENDOR_NVIDIA, is_host_usb, usb_card_reason
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
 from .hostrun import HOOK_PATH, printable
 from .hostwrite import TEMP_PREFIX, HostWriteError, is_temp_name
@@ -349,7 +349,7 @@ def _active_state(env, unit):
     if name != "ActiveState" or not value:
         raise txn.StepFailed(
             _("systemctl does not say whether %(unit)s runs: %(output)s")
-            % {"unit": unit, "output": printable(output)}
+            % {"unit": unit, "output": hostrun.one_line(output)}
         )
     return value
 
@@ -1161,6 +1161,18 @@ def _is_usb(function):
     return (function["pci_class"] or 0) >> 8 == _CLASS_USB
 
 
+def _card_kind(function):
+    """What a function of a graphics card is, for a sentence"""
+    if _is_class(function, _CLASS_DISPLAY):
+        return _("display function")
+    names = {
+        0x0403: _("audio function"),
+        _CLASS_USB: _("USB controller"),
+        0x0C80: _("serial bus controller"),
+    }
+    return names.get((function["pci_class"] or 0) >> 8) or _("function")
+
+
 def check_host_devices(env, _conn):
     """What the hook keeps from the VMs, a note; WARNING when it cannot know all of it"""
     inventory = qemuhook.host_inventory(env.hostfs)
@@ -1235,15 +1247,6 @@ def _take_out(names):
     return _("Take the device out of the VM: '%(edit)s'") % names
 
 
-def _usb_reason():
-    """Why blueVM cannot pass a graphics card with a USB controller"""
-    return _(
-        "This card has a USB controller of its own, which some cards use for a USB-C port. The "
-        "host takes the controller at every boot, so a restart does not help, and blueVM cannot "
-        "give such a card to a VM yet."
-    )
-
-
 class _Findings:
     """The lines of one result, with the worst status and the advice of all"""
 
@@ -1307,37 +1310,44 @@ class _DomainGuard:
         if self.function(card)["vendor"] == VENDOR_NVIDIA:
             # Like setup-vfio, which refuses the card then: the whole slot
             # counts, also what the VM leaves out
-            controllers = self._usb_controllers(slot)
-        elif all(self._is_ready(bdf) for bdf in self._taken(domain, slot)):
+            return usb_card_reason() if self._has_host_usb(slot) else None
+        if all(self._is_ready(bdf) for bdf in self._taken(domain, slot)):
             # Somebody else binds it
-            controllers = self._left_with_host(domain, slot)
-        else:
-            return _("blueVM binds only NVIDIA cards to vfio-pci at boot.")
-        return _usb_reason() if controllers else None
+            left = self._left_with_host(domain, slot)
+            if not left:
+                return None
+            if any(_is_usb(self.function(bdf)) for bdf in left):
+                return usb_card_reason()
+        return _("blueVM binds only NVIDIA cards to vfio-pci at boot.")
 
     @staticmethod
     def _taken(domain, slot):
         """The functions of ``slot`` that the VM takes"""
         return [bdf for bdf, _origin, _managed in domain.pci_hostdevs if _slot(bdf) == slot]
 
-    def _usb_controllers(self, slot):
-        """The USB controllers in ``slot`` that libvirt does not give to a VM as they are"""
+    def _not_ready(self, slot):
+        """The functions of ``slot`` that libvirt does not give to a VM as they are"""
         functions = ["%s.%d" % (slot, number) for number in range(8)]
-        return [bdf for bdf in functions if _is_usb(self.function(bdf)) and not self._is_ready(bdf)]
+        return [bdf for bdf in functions if not self._is_ready(bdf)]
+
+    def _has_host_usb(self, slot):
+        """True when ``slot`` has a USB controller that libvirt does not give to a VM as it is"""
+        functions = [self.function(bdf) for bdf in self._not_ready(slot)]
+        return any(is_host_usb(each["pci_class"], each["driver"]) for each in functions)
 
     def _iommu_group(self, bdf):
         return self.env.hostfs.readlink_basename("%s/%s/iommu_group" % (_PCI_DEVICES, bdf))
 
     def _left_with_host(self, domain, slot):
         """
-        The USB controllers in ``slot`` that keep their host driver while
-        the VM takes something else of their IOMMU group
+        The functions of ``slot`` that keep their host driver while the VM
+        takes something else of their IOMMU group
         """
         taken = self._taken(domain, slot)
         groups = {self._iommu_group(bdf) for bdf in taken}
         return [
             bdf
-            for bdf in self._usb_controllers(slot)
+            for bdf in self._not_ready(slot)
             if bdf not in taken
             and self.function(bdf)["driver"] not in _UNUSED
             and self._iommu_group(bdf) in groups
@@ -1500,16 +1510,22 @@ class _DomainGuard:
         return text % names
 
     def _split(self, found, names, domain, cards):
-        """Add the graphics cards whose USB controller the VM leaves with the host"""
-        for slot, reason in cards.items():
+        """Add what the VM leaves with the host of its graphics cards"""
+        for slot in cards:
             for bdf in self._left_with_host(domain, slot):
+                function = self.function(bdf)
                 text = _(
-                    "%(name)s leaves the USB controller %(bdf)s of its graphics card with the "
-                    "host (driver: %(driver)s), but a VM can use the IOMMU group of the card only "
-                    "when the host uses nothing in it"
+                    "%(name)s leaves the %(kind)s %(bdf)s of its graphics card with the host "
+                    "(driver: %(driver)s), but a VM can use the IOMMU group of the card only when "
+                    "the host uses nothing in it"
                 )
-                values = dict(names, bdf=bdf, driver=printable(self.function(bdf)["driver"]))
-                found.add(STATUS_WARNING, text % values, self._take_card_out(names, reason))
+                values = dict(
+                    names,
+                    bdf=bdf,
+                    kind=_card_kind(function),
+                    driver=printable(function["driver"]),
+                )
+                found.add(STATUS_WARNING, text % values, self._bind_advice(names, bdf, cards))
 
     def _boot_advice(self, names, bdf, cards):
         """What to do about the graphics card ``bdf`` that is the boot display"""

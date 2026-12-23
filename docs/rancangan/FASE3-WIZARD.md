@@ -390,11 +390,12 @@ anything. Its rules:
   - A GPU is not ready for the first of these reasons that applies:
     1. It has a USB controller, which some cards use for a USB-C port: a
        function of class 0x0c03xx in its slot, whose driver is known and is
-       not vfio-pci. The host takes that function at every boot, and Phase 4
-       binds a card at boot only, so it refuses such a card too
-       (`builtin-driver`, S7R-02 in FASE4-BLUEVM-HOST.md). An unknown driver,
-       which only libvirt's test driver leaves, is no reason. This one comes
-       first, because the user cannot repair it.
+       not vfio-pci (`GPUInfo.has_host_usb` in `detect.py`). The host takes
+       that function at every boot, and Phase 4 binds a card at boot only, so
+       it refuses such a card too (`builtin-driver`, S7R-02 in
+       FASE4-BLUEVM-HOST.md). An unknown driver, which only libvirt's test
+       driver leaves, is no reason. This one comes first, because the user
+       cannot repair it.
     2. `boot_vga is True`, the same rule as Phase 4's guard code `boot-vga`.
     3. `iommu_status` is not IOMMU_READY.
 
@@ -950,9 +951,16 @@ the desktop."
 ### 3.9 GPU hand-off text (the section v1 referred to but did not contain)
 
 ```python
-def gpu_handoff_text(results, address, driver, created=False) -> str
+def gpu_handoff_text(results, address, driver, created=False, host_usb=False) -> str
 ```
 
+- **When the card has a USB controller** that is not on vfio-pci (`host_usb`,
+  section 4.7), neither a command nor a restart helps, so nothing below
+  applies: "This card has a USB controller of its own, which some cards use
+  for a USB-C port. The host takes the controller at every boot, so a restart
+  does not help, and blueVM cannot give such a card to a VM yet. Take this
+  card out of the VM: in the VM details, remove every PCI device whose address
+  starts with %(slot)s." (S7N-01 in FASE4-BLUEVM-HOST.md)
 - **When Host Check can help.** The text applies when Host Check has a result
   whose id ends with `:<function address>` for a function of the GPU slot (for
   example Phase 4's `gpu-binding:<addr>`), and that result carries advice or
@@ -979,7 +987,8 @@ def gpu_handoff_text(results, address, driver, created=False) -> str
 - **USB controller** (the GPU is not offered): "This GPU has a USB controller
   of its own, which some cards use for a USB-C port. The host takes the
   controller at every boot, so blueVM cannot give this GPU to a VM yet. The VM
-  needs an NVIDIA GPU without a USB controller."
+  needs an NVIDIA GPU without a USB controller." The Host Check result
+  `gpu-iommu:<addr>` of such a GPU is a WARNING with the same sentences.
 
 W6 writes the guide section "Prepare the GPU for the VM" (in
 `docs/PANDUAN-WIZARD.md`). It states:
@@ -1593,6 +1602,17 @@ function `a`, on a local connection with `hfs`:
 | Local without `hfs` (test connection without an override) | INFO `start-hostdev:<a>` | "blueVM cannot read the host's PCI devices here." The start question puts "Not checked: " and the title before it. |
 
 `boot_vga` is checked for every function, independently of the table.
+
+**A card that no VM can have yet** (S7N-01 in FASE4-BLUEVM-HOST.md). When a
+function in a GPU slot is a USB controller that is not on vfio-pci
+(`detect.is_host_usb()`), also one that the VM leaves out, no step for one
+function helps: nothing binds the controller at boot, and without it the IOMMU
+group of the card cannot be used. The ids and statuses of that slot stay those
+of the table. The texts lose their last sentence ("Bind it to vfio-pci first.",
+"Bind it to vfio-pci at boot first.", "Remove it in the VM details."), and the
+advice of each ERROR is the hand-off text of section 3.9 for such a card, which
+says how to take out all of it. The results of the Host Check do not change
+that.
 
 **Huge page rules for `start-hugepages`:**
 
@@ -3003,6 +3023,14 @@ All other profile tests pass unchanged.
   the ERROR names it and the folders in it, and `start-media` is INFO. Nothing
   blocks when only those in it are left, and the Start confirmation names the ISO
   that was not checked.
+- **A card that no VM can have yet (S7N-01 in FASE4-BLUEVM-HOST.md).** Each
+  function of a GPU with a USB controller keeps the id and the status of the
+  table and gets the advice to take the whole card out of the VM: with
+  `managed='no'` and `managed='yes'`, with and without a `gpu-binding` result,
+  with the controller on a host driver, on `pci-stub` or on none, and when the
+  VM leaves it out. Such a controller in another slot, on vfio-pci or in a card
+  of another maker changes no text, and neither does the serial bus controller
+  of a card alone.
 - **Remote (T-10).**
   - With a recording HostFS on the remote URI: zero reads, a
     `start-hostdev-remote` INFO, and `needs_ack` set.

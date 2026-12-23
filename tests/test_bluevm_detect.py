@@ -543,6 +543,46 @@ def test_is_bridge():
     assert not header_only.is_host_bridge
 
 
+def test_is_host_usb():
+    # The interfaces UHCI, OHCI, EHCI, xHCI and USB4. The next boot gives the
+    # controller to the host again, also from pci-stub or from no driver.
+    for pci_class in (0x0C0300, 0x0C0310, 0x0C0320, 0x0C0330, 0x0C0340):
+        for driver in ("xhci_hcd", "pci-stub", "", None):
+            assert detect.is_host_usb(pci_class, driver), (hex(pci_class), driver)
+        assert not detect.is_host_usb(pci_class, "vfio-pci")
+    # The other functions of such a card, two serial buses, no class at all
+    for pci_class in (0x030000, 0x040300, 0x0C8000, 0x0C0010, 0x0C0500, 0x000C03, None):
+        assert not detect.is_host_usb(pci_class, "xhci_hcd"), pci_class
+
+
+def test_has_host_usb(tmp_path):
+    def gpu(conn=None, address="0000:01:00.2", **kwargs):
+        controller = _info(address, conn, pci_class="0x0c0330", **kwargs)
+        display = _info("0000:01:00.0", conn, driver="vfio-pci")
+        return detect.gpus_from_devices(_devices(display, controller))[0]
+
+    for driver in ("xhci_hcd", "pci-stub", None):
+        assert gpu(driver=driver).has_host_usb is True
+        assert gpu(driver=driver, address="0000:01:00.7").has_host_usb is True
+        # In the next slot
+        assert gpu(driver=driver, address="0000:01:01.2").has_host_usb is False
+    assert gpu(driver="vfio-pci").has_host_usb is False
+    # libvirt's test driver does not tell the driver
+    assert gpu(_testconn()).has_host_usb is False
+
+    # The reference computer: the RTX has no such controller, but two are in
+    # the slot of the integrated graphics
+    conn = utils.URIs.openconn(_uri("bluevm-b550.xml"))
+    assert [gpu.has_host_usb for gpu in detect.find_gpus(conn)] == [False, False]
+    _write(tmp_path, "/sys/bus/pci/devices/0000:07:00.3/class", "0x0c0330")
+    lookup = detect.sysfs_driver_lookup(HostFS(str(tmp_path)))
+    gpus = detect.find_gpus(conn, driver_lookup=lookup)
+    assert [(gpu.kind, gpu.has_host_usb) for gpu in gpus] == [
+        (detect.GPU_NVIDIA, False),
+        (detect.GPU_IGPU, True),
+    ]
+
+
 ################
 # assess_iommu #
 ################

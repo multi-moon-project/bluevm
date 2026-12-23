@@ -1456,6 +1456,54 @@ def test_gpu_group_drivers(tmp_path):
     assert result.detail == usb + " shares IOMMU group 5 with the GPU."
 
 
+def test_gpu_usb_controller(tmp_path):
+    # S7N-02: the wizard refuses a GPU with a USB controller of its own, also
+    # when its IOMMU group can go to a VM. Here the audio function of the
+    # second GPU is such a controller.
+    def transform(text):
+        before, name, after = text.partition("<name>pci_0000_04_00_1</name>")
+        return before + name + after.replace("0x040300", "0x0c0330", 1)
+
+    host = _FakeHost(tmp_path / "host")
+    conn = _kvm_conn(_testdriver_variant(tmp_path, "bluevm-gpu.xml", transform))
+
+    def check(driver, other="vfio-pci"):
+        """``other`` is the driver of the device that shares the IOMMU group"""
+        host.pci_device("0000:04:00.1", driver)
+        host.pci_device("0000:05:00.0", other)
+        results = _run(conn, host.hostfs)
+        # The first GPU has none
+        assert results[_GPU_READY].status == OK
+        return results[_GPU_PROBLEM]
+
+    # The next boot gives the controller to the host again, whoever has it
+    # now. Another device without a driver is not worth a word then.
+    for driver in ("xhci_hcd", "pci-stub", None):
+        for other in ("vfio-pci", None):
+            result = check(driver, other)
+            assert (result.status, result.detail) == (
+                WARNING,
+                "This GPU has a USB controller of its own, which some cards use for a USB-C port. "
+                "The host takes the controller at every boot, so blueVM cannot give this GPU to a "
+                "VM yet.",
+            )
+            assert result.advice == "The VM needs an NVIDIA GPU without a USB controller."
+            assert result.action is None
+    # What is wrong with the IOMMU group is said first
+    result = check("xhci_hcd", "xhci_hcd")
+    assert result.status == ERROR
+    assert "shares IOMMU group 5 with the GPU and uses the xhci_hcd driver" in result.detail
+
+    ready = "The GPU can be passed to the VM (IOMMU group 5)."
+    result = check("vfio-pci")
+    assert (result.status, result.advice) == (OK, None)
+    assert result.detail.splitlines()[0] == ready
+    # libvirt's test driver does not tell the driver
+    host.remove(_DEVDIR + "0000:04:00.1")
+    result = _run(conn, host.hostfs)[_GPU_PROBLEM]
+    assert (result.status, result.detail.splitlines()[0]) == (OK, ready)
+
+
 def test_amd_host(tmp_path):
     # bluevm-amd.xml: the GPU shares its group with a PCIe GPP bridge and a
     # "PCIe Dummy Host Bridge", which has no driver and stays with the host
