@@ -106,6 +106,17 @@ Kalau ada fungsi GPU yang masih dipegang driver host, tab Setup tidak menyalakan
 
 Hanya VM yang XML-nya dibuat pembuat profil sejak W0 memakai `managed='no'`, untuk semua fungsi kartu, juga kalau fungsinya lebih dari dua. Kartu yang punya kontroler USB sendiri (biasanya untuk port USB-C) belum bisa dipakai blueVM: host selalu mengambil kontroler itu saat boot, jadi wizard menolak kartunya. VM yang dibuat sebelum W0 tidak diubah otomatis dan masih memakai `managed='yes'`.
 
+## Alur membuat VM dan memasang Windows
+
+Rancangannya ada di [FASE3-WIZARD.md](rancangan/FASE3-WIZARD.md), dan langkah untuk pengguna ada di [PANDUAN-WIZARD.md](PANDUAN-WIZARD.md). Jendelanya (`virtManager/bluevm/wizard.py`, `virtManager/bluevm/setup.py`) hanya menampilkan dan bertanya; semua keputusan ada di modul tanpa GTK (`virtinst/bluevm/wizard.py`, `virtinst/bluevm/provisioning.py`).
+
+1. **Wizard.** Lima halaman mengumpulkan pilihan, dan setiap halaman diperiksa terhadap fakta host sebelum **Forward**. Sebelum **Create** tidak ada yang ditulis, kecuali pengguna menyetujui **Fix Permissions...**, yaitu izin (ACL) supaya QEMU bisa melewati folder ke berkas ISO. Perintah pembatalannya disimpan bersama VM.
+2. **Create.** blueVM mencari sekali lagi VM lain yang memakai disk itu, membuat volume kalau diminta, lalu mendaftarkan VM di libvirt tanpa menyalakannya. Kalau satu langkah gagal, yang sudah dibuat dihapus lagi, dan sisa yang tidak bisa dihapus disebutkan.
+3. **Catatan penyiapan.** Kemajuan pemasangan disimpan di `<metadata>` VM, di namespace `urn:bluevm:libvirt:provisioning:1.0` di samping penanda VM blueVM. Isinya yang dikerjakan blueVM dan jawaban pengguna tentang Windows; blueVM tidak memeriksa isi Windows. Kesiapan host tidak pernah disimpan, tetapi diperiksa ulang setiap kali. VM tanpa penanda blueVM tidak pernah diubah.
+4. **Tab Setup.** Dari catatan itu tab ini menampilkan enam tahap (Install Windows, Drivers and updates, Display, Security, Finalize, Testing) dan memegang tombol Start. Syarat yang belum terpenuhi tidak bisa dilewati. Start pertama meminta libvirt mengosongkan variabel firmware, supaya sisa VM lama dengan nama yang sama tidak terpakai.
+5. **Finalize** dan **Restore Setup Display.** Perubahan perangkat ditulis sekali jalan saat VM mati, lalu dibaca ulang. Kalau hasilnya berbeda dari yang direncanakan, XML sebelumnya dikembalikan.
+6. **Start Over.** Hanya tersedia selama catatan menunjukkan Windows belum terpasang, dan tidak pernah untuk VM yang diadopsi lewat **Set Up This VM**. VM dihapus bersama variabel firmware dan TPM-nya. Volume disk hanya dihapus kalau blueVM yang membuatnya, pengguna mencentangnya, dan tidak ada VM lain yang memakainya.
+
 ## Pembagian resource
 
 ### RAM (total 32 GB)

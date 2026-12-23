@@ -19,7 +19,7 @@ Urutan ini sudah dicoba di VM dengan Fedora 45, tetapi belum di PC ini. Karena i
 - Kabel monitor di port HDMI **motherboard**, di belakang PC dekat port USB. RTX 3070 Ti belum diberi kabel monitor; kabel dayanya tetap terpasang.
 - Semua flashdisk dicabut, supaya PC tidak menyala dari sana. Flashdisk Fedora disimpan di dekat PC.
 - Panduan ini terbuka juga di HP, karena PC akan di-restart tiga kali. Kalau belum, minta tautannya ke Claude.
-- Untuk langkah 8: kabel DisplayPort, input DisplayPort kosong di monitor, serta file ISO (isi DVD) Windows 11 dan virtio-win di folder **Downloads**. Ruang kosong di SSD Fedora paling sedikit 85 GB (kolom **Avail** dari perintah `df -h /`); kalau kurang, minta Claude membersihkan berkas kerjanya dulu.
+- Untuk langkah 8: kabel DisplayPort, input DisplayPort kosong di monitor, serta file ISO (isi DVD) Windows 11 dan virtio-win di folder **Downloads**. Ruang kosong di SSD Fedora paling sedikit 91 GB (kolom **Avail** dari perintah `df -h /`); kalau kurang, minta Claude membersihkan berkas kerjanya dulu.
 
 Anda boleh berhenti di antara dua langkah. Hanya langkah 5 yang harus selesai sampai PC di-restart.
 
@@ -85,6 +85,8 @@ Artinya RTX belum diserahkan ke VM, dan penjaga VM belum dipasang (libvirt adala
 **[Warning] Memory for huge pages** juga boleh ada: memori yang bebas saat ini kurang untuk VM. Kalau ada **[Error]** atau **[Warning]** lain, berhenti dulu dan baca [Membaca hasil check](#membaca-hasil-check).
 
 ### Langkah 3: Coba entri rescue
+
+Kerjakan langkah 3 sampai 7 bersama Claude: kabari Claude sebelum mulai.
 
 Menu saat PC menyala punya satu baris cadangan (entri) bernama rescue, artinya penyelamat. blueVM tidak mengubahnya, jadi lewat sana Anda tetap bisa masuk ke Fedora kalau layar gelap setelah langkah 5. Cobalah sekarang, selagi semuanya normal.
 
@@ -350,7 +352,7 @@ Di jendela blueVM, klik **Details** untuk melihat pesan lengkapnya. Kalau ada tu
 | **is driven by the host driver** | RTX masih dipakai Fedora. Restart dari desktop ke entri yang biasa. Kalau tetap ditolak, jalankan `sudo bluevm-host check` |
 | **must be manually detached from the host** | Sama seperti di atas. Jangan pernah menjalankan `virsh nodedev-detach`, walaupun disarankan di internet: desktop bisa membeku |
 | **must stay with the host** | VM itu meminta layar, SSD, atau keyboard yang dipakai Fedora. Klik dua kali VM-nya di Virtual Machine Manager, buka **View > Details**, pilih perangkat itu di daftar kiri, lalu klik **Remove** (keluarkan) |
-| **Could not open '….iso': Permission denied** | VM belum boleh membaca file ISO. Selama Windows belum dipasang: klik **Start Over...** (mulai dari awal) di tab **Setup**, buat VM-nya lagi, dan klik **Fix Permissions...** sebelum **Create** |
+| **Could not open '….iso': Permission denied** | VM belum boleh membaca file ISO. Di tab **Setup**, klik **Fix Permissions...** (perbaiki izin), lalu **OK**, dan nyalakan VM lagi |
 | **unable to map backing store for guest RAM** | Memori belum disisihkan, biasanya karena penjaga VM belum dipasang. Kerjakan [langkah 7](#langkah-7-pasang-penjaga-vm) |
 | **Timeout was reached** sesaat setelah `install-hooks` | Nyalakan VM sekali lagi |
 | Pesan lain | Foto layarnya dan kabari Claude |

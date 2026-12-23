@@ -20,7 +20,7 @@ Yang sudah dicoba: jendela blueVM di VM percobaan tanpa RTX asli, dan pemasang W
 - Dua file ISO (isi DVD) di folder **Downloads**: `Windows11_Client_x64_en-us_26300_9457.iso` dan `virtio-win-0.1.302.iso`. Biarkan di sana dengan nama yang sama sampai tahap [Finalize](#menyelesaikan-pemasangan-finalize) selesai: tanpa keduanya VM tidak mau menyala.
 - Ruang kosong paling sedikit 91 GB di SSD Fedora: 70 GB untuk disk Windows, sisanya supaya Fedora tidak kehabisan ruang.
 - Internet, akun Microsoft, dan lisensi Windows 11 untuk VM ini. Lisensi Windows lain di PC ini tidak ikut berlaku di VM.
-- Tidur otomatis Fedora mati, supaya PC tidak tidur di tengah pemasangan. Periksa di **Settings > Power**, tab **Power Saving**: sakelar **Automatic Suspend** (tidur otomatis) atau **When Plugged In** (saat memakai listrik) harus mati.
+- Tidur otomatis Fedora mati, supaya PC tidak tidur di tengah pemasangan. Buka **Settings > Power** dan gulir ke **Power Saving**: sakelar **Automatic Suspend** (tidur otomatis) harus mati. Di bawahnya Fedora menyarankan supaya sakelar itu dibiarkan hidup; abaikan saran itu.
 - Panduan ini terbuka juga di HP, karena mulai langkah B browser di PC ditutup. Kalau belum, minta tautannya ke Claude.
 - Waktu luang beberapa jam; sebagian besar hanya menunggu. Anda boleh berhenti setelah langkah A, D, atau E, asal Windows dimatikan dulu dengan **Start > Power > Shut down**. Langkah B sampai D dikerjakan sekali jalan.
 
@@ -50,7 +50,7 @@ Di setiap halaman, **Forward** berarti maju dan **Back** berarti kembali.
 
    > Di halaman ini Anda tidak perlu memilih SSD. **Kalau suatu saat sebuah jendela menawarkan SSD 512 GB untuk VM, jangan dipilih:** isinya bisa tertimpa, dan penjaga VM (pengaman dari langkah 7 di Menyiapkan Fedora) tidak melindunginya.
 
-   Klik **Forward**. Kalau muncul **Choose at most … GiB** (pilih paling banyak … GiB), ruang kosongnya kurang. Klik **Cancel** (batal), lalu **Yes**, dan tutup Virtual Machine Manager. Minta Claude mengosongkan ruang, lalu mulai lagi dari nomor 1, supaya angkanya dibaca ulang. Jangan mencentang **I understand that this disk can grow until it fills this computer's storage** (disk ini bisa membesar sampai memenuhi SSD): kalau SSD penuh, Fedora dan VM tidak bisa bekerja dengan benar.
+   Klik **Forward**. Kalau muncul **Choose at most … GiB** (pilih paling banyak … GiB), ruang kosongnya kurang. Klik **OK** di pesan itu, lalu **Cancel** (batal) dan **Yes**. Tutup Virtual Machine Manager, dan juga jendela **QEMU/KVM - blueVM** kalau terbuka. Minta Claude mengosongkan ruang, lalu mulai lagi dari nomor 1, supaya angkanya dibaca ulang. Jangan mencentang **I understand that this disk can grow until it fills this computer's storage** (disk ini bisa membesar sampai memenuhi SSD): kalau SSD penuh, Fedora dan VM tidak bisa bekerja dengan benar.
 6. **Step 4 of 5: GPU and display** (kartu grafis dan layar). Harus tertulis **Every function of this GPU is bound to vfio-pci: the VM can take it.** (RTX siap untuk VM). Kalau tidak, lihat [Menyiapkan GPU untuk VM](#menyiapkan-gpu-untuk-vm-prepare-the-gpu-for-the-vm). Biarkan **Looking Glass: Windows in a window on this desktop** (Windows tampil di jendela Fedora) terpilih, walaupun monitor Anda juga tersambung ke RTX. Klik **Forward**.
 7. **Step 5 of 5: Summary** (ringkasan). Periksa dua baris ini: kartunya **GeForce RTX 3070 Ti**, dan ukuran disknya sama dengan yang Anda ketik. Kalau berbeda, klik **Back** dan perbaiki pilihannya. Nama filenya boleh berakhir dengan `-2`.
 
@@ -79,7 +79,7 @@ Penyalaan pertama dikerjakan bersama Claude, dengan pemeriksaan singkat sebelum 
 
    Lalu foto bagian [Layar gelap atau desktop Fedora membeku](#layar-gelap-atau-desktop-fedora-membeku) dengan HP.
 2. Simpan pekerjaan Anda dan tutup aplikasi lain, terutama browser; jendela Claude boleh tetap terbuka. Selama VM menyala, 16 GB memori hanya untuk Windows. Mulai sekarang baca panduan ini di HP.
-3. Di tab **Setup**, klik **Start Windows Installation...** (mulai pemasangan Windows). Muncul pertanyaan **Start 'win11-nvidia' and give it the NVIDIA GPU?** (nyalakan VM dan beri RTX?), dengan beberapa keterangan. Kalau ada **The start needs … GiB of free memory** (memori bebas kurang), klik **Cancel** dan tutup aplikasi lain dulu. Dua yang lain boleh diabaikan: peringatan **0 bytes free in huge pages**, dan perintah darurat kalau desktop membeku. Petunjuk di foto Anda lebih lengkap.
+3. Di tab **Setup**, klik **Start Windows Installation...** (mulai pemasangan Windows). Muncul pertanyaan **Start 'win11-nvidia' and give it the NVIDIA GPU?** (nyalakan VM dan beri RTX?), dengan beberapa keterangan. Kalau ada **The start needs … GiB of free memory** (memori bebas kurang), klik **Cancel** dan tutup aplikasi lain dulu. Dua yang lain tidak perlu Anda kerjakan sekarang: peringatan **0 bytes free in huge pages** itu normal, dan perintah daruratnya hanya untuk desktop yang membeku. Petunjuk di foto Anda lebih lengkap.
 
    Klik **OK** dan tunggu. Pertama kali ini bisa lebih dari setengah menit, dan selama itu desktop bisa diam. Itu belum berarti membeku.
 4. Jendela VM terbuka, dengan judul **win11-nvidia on QEMU/KVM**. Itulah layar VM. **Segera klik satu kali di dalamnya**, supaya ketikan Anda masuk ke VM. Kalau Fedora bertanya **Allow inhibiting shortcuts** (boleh memakai semua tombol?), klik **Allow** (izinkan). Begitu baris ini muncul, tekan **Enter** satu kali:
@@ -114,7 +114,7 @@ Keyboard dan mouse selalu lewat jendela VM, juga waktu Anda melihat input Displa
 
 ## Langkah C: Pasang Windows
 
-Kerjakan di jendela VM. Kalau mouse tidak bergerak di sana, pakai keyboard: **Tab** untuk pindah, **Spasi** untuk mencentang, **Enter** untuk menekan tombol.
+Kerjakan di jendela VM. Kalau mouse tidak bergerak di sana, pakai keyboard: **Tab** untuk pindah, tombol panah untuk memilih di dalam daftar, **Spasi** untuk mencentang, **Enter** untuk menekan tombol.
 
 1. **Select language settings** (bahasa): klik **Next**.
 2. **Select keyboard settings** (keyboard): biarkan **US**, klik **Next**.
@@ -317,7 +317,7 @@ Itu terjadi kalau Anda menekan tombol saat **Press any key to boot from CD or DV
 
 VM dihentikan sementara, biasanya karena SSD Fedora penuh. Kalau Anda sendiri yang mengeklik tombol jeda, langsung ke nomor 2.
 
-1. Kosongkan beberapa GB di Fedora, misalnya hapus unduhan besar dan kosongkan **Trash** (tempat sampah). Jangan menghapus kedua file ISO dan `win11-nvidia.qcow2`, disk Windows Anda.
+1. Kosongkan beberapa GB di Fedora, misalnya hapus unduhan besar dan kosongkan **Trash** (tempat sampah). Jangan menghapus kedua file ISO, dan jangan menghapus file yang namanya diawali `win11-nvidia`: itu disk Windows Anda.
 2. Di jendela VM, pilih menu **Virtual Machine > Resume** (lanjutkan). Kalau VM berhenti lagi, foto layarnya dan tanya Claude.
 
 ## Mengulang atau menghapus VM
@@ -329,7 +329,7 @@ Tombol **Start Over...** ada di tab **Setup** selama **Windows finished installi
 1. Kalau VM masih menyala, klik **Force Off...**, lalu **OK**.
 2. Klik **Start Over...**. Muncul **Delete the VM 'win11-nvidia'?** (hapus VM ini?).
 3. Centang **Also delete the disk volume blueVM created: …** (hapus juga file disknya). Isi disk VM itu hilang.
-4. Klik **OK**, lalu mulai lagi dari [langkah A](#langkah-a-buat-vm).
+4. Klik **OK**. Muncul pesan bahwa VM sudah dihapus; tutup saja. Izin folder yang disebut di sana masih diperlukan VM yang baru. Lalu mulai lagi dari [langkah A](#langkah-a-buat-vm).
 
 **Lupa mencentang nomor 3?** File lamanya tetap memakai ruang di SSD. Di Virtual Machine Manager, klik baris **QEMU/KVM**, pilih **Edit > Connection Details**, buka tab **Storage** (penyimpanan), lalu pilih **default**. Pilih file yang namanya diawali `win11-nvidia` dan kolom **Used By**-nya (dipakai oleh) kosong, klik tombol hapus (**Delete volume**) di atas daftar, lalu **Yes**. Kalau ragu, tanya Claude.
 

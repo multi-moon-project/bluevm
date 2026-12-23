@@ -372,14 +372,16 @@ def test_bluevm_policy_guide():
         txn.removal_guide_text(),
     )
     heading, name = match.groups()
-    names = [name, "BLUEVM-HOST-LAMPIRAN.md"]
+    names = [name, "BLUEVM-HOST-LAMPIRAN.md", "PANDUAN-WIZARD.md"]
     lines = [entry.split() for entry in _file_lists()[COMMON] if entry.startswith("%doc ")]
     assert ["%doc"] + ["docs/" + each for each in names] in lines
-    guide, appendix = [_read("docs/" + each) for each in names]
+    guide, appendix, wizard = [_read("docs/" + each) for each in names]
     assert len(re.findall("^## .*%s" % re.escape(heading), guide, re.MULTILINE)) == 1
-    # rpmbuild puts both into one directory, so the links between them work
+    # rpmbuild puts all into one directory, so the links between them work
     assert "](%s#" % names[1] in guide
     assert "](%s)" % names[0] in appendix
+    assert "](%s)" % names[2] in guide
+    assert "](%s#" % names[0] in wizard
     # One sentence for all: each place that names the section uses it
     assert [name for name, text in _user_texts() if heading in text] == ["virtinst/bluevm/txn.py"]
 

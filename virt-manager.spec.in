@@ -161,11 +161,11 @@ machine).
 %dir %{_datadir}/%{name}
 %{_datadir}/%{name}/virtinst
 
-# blueVM: bluevm-host helper, its polkit policy, runtime directories and guide
+# blueVM: bluevm-host helper, its polkit policy, runtime directories and the guides
 %{_bindir}/bluevm-host
 %{_datadir}/polkit-1/actions/org.bluevm.host.policy
 %{_prefix}/lib/tmpfiles.d/bluevm.conf
-%doc docs/BLUEVM-HOST.md docs/BLUEVM-HOST-LAMPIRAN.md
+%doc docs/BLUEVM-HOST.md docs/BLUEVM-HOST-LAMPIRAN.md docs/PANDUAN-WIZARD.md
 
 
 %files -n virt-install

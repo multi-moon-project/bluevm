@@ -4053,9 +4053,9 @@ shared registration files get sorted insertions only (section 2).
     undid it." with the details "blueVM could not check the stored VM:
     <error>". Show the message and the details.
 - **For W6 (guide).** Start the new VM the first time with the Start button
-  on blueVM's Setup tab. Until a checklist step is ticked, blueVM treats each
-  Start as the first one and resets the VM's UEFI variables, so that
-  variables left by an older VM of the same name are not reused. If the VM
+  on blueVM's Setup tab. Only that first Start resets the VM's UEFI variables,
+  so that variables left by an older VM of the same name are not reused. The
+  start is then recorded by itself, without any tick. If the VM
   was started another way first (virt-manager's Run button, virsh or
   autostart), tick the checklist steps that are already done before using
   blueVM's Start; otherwise that Start resets the variables again, and
