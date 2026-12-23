@@ -795,6 +795,14 @@ reference PC)
   `system_u:object_r:svirt_image_t:s0`: exit 0, mode 0660, group wheel, the label set, size 0; a second run
   changed nothing and kept the same inode. With an unknown user name: message `Failed to resolve user`, exit 65,
   no file. With `--graceful` the file is made without the ownership.
+- Run as root in a Fedora 45 VM on 23 December 2026 (systemd 262-3.fc45, selinux-policy 45.23-1.fc45, enforcing),
+  with the two lines of section 6.1: `qemu:wheel 0660 system_u:object_r:svirt_image_t:s0`, size 0, at once and again
+  after a restart, without an SELinux denial. A new file of root with mode 0600 keeps its inode and gets the rest.
+- The exit status alone proves little (same run). It is 65 for a wrong line, but the good lines run all the same, so a
+  file can be there. It is 73 when the name is a link, a directory, a FIFO or a socket, which stays but gets the label;
+  the target of a link is not touched. It is 73 too for a label that the policy does not know, and then the file has
+  the right owner and mode and the wrong label. It is 0 for somebody else's regular file, also one with a second name:
+  that is taken over with its content.
 - The installed policy lets `systemd_tmpfiles_t` relabel from `tmpfs_t` and `user_tmp_t` to `svirt_image_t`. Started
   from a root shell the program stays in `unconfined_t`, which may do the same.
 - As root in a Fedora 45 VM (23 December 2026; the same versions, SELinux enforcing) the two lines of section 6.1 gave
@@ -807,13 +815,20 @@ reference PC)
   link or a folder the `t` line has still set the label on it. Exit 0 also comes when the file is not there and only the `t`
   line exists.
 - Sources: SD src/tmpfiles/tmpfiles.c , SD man/tmpfiles.d.xml , tests and policy query on the reference PC
-  (systemd 262-3.fc45) , a recording of 20 cases as root in a VM, kept outside this repository
-- Design: the two lines of section 6.1. HL-2 covers the run on the reference PC.
+  (systemd 262-3.fc45) , a recording of 20 cases as root in a VM, kept outside this repository, with 18 of its answers in
+  tests/data/bluevm/tools/tmpfiles-shared-memory.json
+- Design: the two lines of section 6.1; the step checks the result itself (section 6.3). HL-2 repeats the run on the
+  reference PC with the command.
 
 **F4.9 At boot two services create files below /dev before any user can log in.** (high)
 - `systemd-tmpfiles-setup-dev-early.service` runs `systemd-tmpfiles --prefix=/dev --create --boot --graceful`,
   `systemd-tmpfiles-setup-dev.service` runs the same without `--graceful`. Both are ordered before `sysinit.target`.
   Exit code 65 counts as success, so a bad line does not stop the boot.
+- With the lines of section 6.1 no line of the journal names the file after a restart (run in the VM of F4.8). The
+  journal of `systemd-tmpfiles` is not empty, though: Fedora 45 itself has two messages "Duplicate line for path" there,
+  for /var/lib/systemd and /var/log.
+- When the user of a line does not exist, for example after QEMU was removed, the first service makes the file all the
+  same, as root:wheel with mode 0660 and the right label (run in the VM).
 - The same lines also run in between: a trigger of the systemd package calls `systemd-tmpfiles --create` after every
   package change that touches /usr/lib/tmpfiles.d, blueVM's own updates included. A line of type `f` takes over an
   existing regular file and sets owner and mode without asking who made it.
@@ -833,9 +848,9 @@ reference PC)
 - Of two files with the same NAME only one is read. A file in /etc/tmpfiles.d or /run/tmpfiles.d replaces the one in
   /usr/local/lib/tmpfiles.d, and that one replaces the one in /usr/lib/tmpfiles.d (tested with
   `systemd-tmpfiles --root=... --cat-config` on scratch files).
-- Seen in the VM of F4.8: a line of a type that takes patterns, such as `z /dev/shm/looking* 0600 root root -`, runs after the
-  `f` line and wins, whatever the name of its file is, and nothing is logged. With the file as an argument only that file is
-  read, so a conflict shows only at the next boot.
+- Lines that change files come after those that create them. Seen in the VM of F4.8: a line of a type that takes patterns,
+  such as `z /dev/shm/looking* 0600 root root -`, runs after the `f` line and wins, whatever the name of its file is, and
+  nothing is logged. With the file as an argument only that file is read, so a conflict shows only at the next boot.
 - On the reference PC no file names /dev/shm, and `/usr/local/lib/tmpfiles.d` does not exist yet. The policy lets
   `systemd_tmpfiles_t` read files with the label `lib_t`, which this place gets.
 - Sources: tmpfiles.d(5) of systemd 262-3.fc45, test, `matchpathcon` and policy query on the reference PC

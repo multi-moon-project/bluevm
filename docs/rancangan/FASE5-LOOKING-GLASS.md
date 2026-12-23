@@ -904,14 +904,19 @@ Refusals (exit 8):
 | Code | Condition | What the message says to do |
 |---|---|---|
 | `container` | `txn.container_refusal()`, as in FASE4 | run it on the host |
-| `foreign-file` | the target exists without blueVM's marker | look at the file; blueVM does not overwrite it |
-| `other-tmpfiles-entry` | another file in one of the four tmpfiles.d directories has a line whose path is, or matches with wildcards, `/dev/shm/looking-glass`: the earliest file name would win. Or `/etc/tmpfiles.d` or `/run/tmpfiles.d` has a file with the name of ours: systemd would read it instead of ours [F: 4.10] | names the file and the line; remove it first |
+| `foreign-file` | the target exists without blueVM's marker, or cannot be read | look at the file; blueVM does not overwrite it |
+| `other-tmpfiles-entry` | another file in one of the four tmpfiles.d directories has a line whose path is, or matches with wildcards, `/dev/shm/looking-glass`: the earliest file name would win, and a line that changes files (`z` and others) wins whatever the name of its file is [F: 4.10]. A line of a type that also changes everything below its path (`A`, `H`, `T`, `Z`) counts for a directory above the file too. Or `/etc/tmpfiles.d` or `/run/tmpfiles.d` has a file with the name of ours: systemd would read it instead of ours [F: 4.10] | names the file and the line; remove it first |
 | `no-qemu-user` | the user `qemu` does not exist | install the virtualization packages of Phase 4 first |
 | `no-wheel-group` | the group `wheel` does not exist | not supported in v1 |
 | `no-selinux` | SELinux is switched off, so the label cannot be set | not supported in v1. Permissive mode is not a remedy and is never proposed |
 | `not-a-file` | the runtime name is a folder, a link or a device | restart; then find the program that makes it |
 | `shm-in-use` (root only) | `hostinspect.holders()` finds a process with the file open | shut down the VM and close the VM screen, then run the command again |
-| `unsafe-path` | a part of the path is a link or writable for others; for example `/usr/local` on an image-based Fedora | not supported in v1 |
+| `unsafe-path` | a part of the path is a link or writable for others; for example `/usr/local` on an image-based Fedora. Also a missing `/usr/local/lib`, and a `/dev/shm` that does not belong to root or is not sticky | not supported in v1; make the missing directory; restart the computer, which sets up `/dev/shm` again |
+| `shm-unreadable` | owner, mode or label of the runtime file cannot be read | restart the computer |
+| `no-systemd-tmpfiles` | `systemd-tmpfiles` is missing, or others can change it | reinstall systemd |
+
+The last two, `not-a-file` and `shm-in-use` appear only when the runtime file has to be made: a prepared one
+that a VM uses is satisfied. `no-restorecon` comes from the engine (FASE4 section 5.5).
 
 Notes shown before the confirmation:
 
@@ -924,7 +929,9 @@ Notes shown before the confirmation:
 
 `lgsetup.SharedMemoryStep`, kind `shared-memory`, `derived=True`, no parameters from outside.
 
-`apply` does this, as root:
+`apply` does this, as root. Before it changes anything, it looks that the tmpfiles.d file has exactly the
+bytes of section 6.1 and that only root can change it, because root will do what it says; and that the tool is
+there, so that a missing one leaves the old file.
 
 1. Open `/dev/shm` with `O_DIRECTORY|O_NOFOLLOW` and check that it belongs to root and is sticky. When this
    check fails, nothing is changed yet, so the step sets `untouched` again (FASE4 section 5.4). Otherwise its
@@ -958,9 +965,17 @@ same reason as for `setup-iommu`: the change is harmless while unused.
 |---|---|
 | the tmpfiles.d file | removed, or the previous bytes restored |
 | the directory | removed when bluevm-host created it and it is empty |
-| the runtime file (`after_undo_all`) | removed when no process has it open. Otherwise it stays, with the note "It disappears at the next restart." Both count as undone. When blueVM's tmpfiles.d file still exists after the undo, because this record did not create it, the runtime file is prepared again from it |
+| the runtime file (`after_undo_all`) | removed when no process has it open. Otherwise it stays, with the note "It disappears at the next restart." Both count as undone. So does a file that is still exactly as before the change, for example when the step failed before it removed it: it stays. When blueVM's tmpfiles.d file still exists after the undo, because this record did not create it, the runtime file is prepared again from it |
 
-- The state of the runtime file is never drift: QEMU changes its size, and it is gone after a restart.
+- The state of the runtime file is never drift: QEMU changes its size, and it is gone after a restart. Only
+  when it cannot be examined, the rollback is refused with `shm-unreadable` (section 6.2), because the undo
+  could not tell what to do with it.
+- After a crash between the tmpfiles.d file and this step, a restart makes the runtime file from the lines
+  although the step never started. So a step that comes from a record counts as started as soon as that of the
+  lines does, and the rollback removes this file too. `InitramfsStep` of FASE4 has the same rule for the
+  images of new kernels.
+- When the undo has to make the file again and cannot, no file stays, and the result says so. The rollback has
+  ended well all the same: QEMU makes its own file, and the next restart tries again.
 - `restart_required` is False.
 - A failure or crash in the middle leaves at worst no runtime file, and then QEMU makes its own as
   before Phase 5. The operation cannot make a VM or the host unbootable, so it is no emergency exit in
@@ -1544,15 +1559,20 @@ so L4 changes these two files too.
 file appears in no file below `/var/lib/bluevm` and in no log), `..._rollback`,
 `..._rollback_while_in_use` (the preview shows the kept file as `ensure`), `..._rollback_restores_older_file`,
 `..._rollback_of_second_run` (the tmpfiles.d file belongs to the first record: the runtime file is prepared
-again), `..._reboot_makes_file_again`, `..._crash_at_every_step` (`fakes.CrashMatrix`). In
+again), `..._reboot_makes_file_again`, `..._crash_at_every_step` (`fakes.CrashMatrix`),
+`..._crash_then_rollback` (at every point, with and without a restart in between), `..._name_taken_meanwhile`
+(another program takes the name between the removal and the new file), `..._command` (the whole command as
+the other modules name it: `sudo bluevm-host setup-looking-glass`). In
 `tests/test_bluevm_hostrun.py`: `systemd-tmpfiles` with any other argument is refused (`--remove`, `--clean`, a
-second file, `--prefix=/`, no file).
+second file, `--prefix=/`, no file). In
+`tests/test_bluevm_tooltranscripts.py`: 18 recorded answers of the real tool (`tmpfiles-shared-memory.json`).
 
 ### 11.3 Fakes (L3's section of `tests/bluevm_fakes.py`)
 
 - `FakeTmpfiles`, registered as `SIMULATORS["systemd-tmpfiles"]`: reads the given file; handles exactly `f` and
   `t`; creates or corrects; exit 65 for an unknown user or group without creating the file; refuses anything
-  that is not a regular file; every other argument or line type is an error of the test.
+  that is not a regular file; every other argument or line type is an error of the test. Its answers are those of
+  the real tool, recorded as root in a Fedora 45 VM [F: 4.8].
 - `reference_host()`: `/dev/shm` with mode 1777, the user `qemu`, the group `wheel`, and `systemd-tmpfiles` in its
   fixed list of installed tools, because the step and check #15 look for it.
 - `FakeNSS` gets `user_by_name()` and maps `qemu` and `wheel` to the ids of the test process, so ownership
@@ -1826,9 +1846,9 @@ date.
 | # | Question | How | If it fails |
 |---|---|---|---|
 | HL-1 | A container has shown that B7 builds with the commands of section 8.2, except that two parts without an effect were still in them (section 8.2), and that its window opens with a title bar on GNOME Shell 51.2 without a graphics card. Is that also true on the owner's own desktop, with exactly these commands, GNOME Shell 51.0 and the driver of the integrated GPU? | L0: the owner runs the commands and the window test, and keeps their output | O-L1 again; section 20 holds what B8 needs. The one-line source change for nettle 4.0 [F: 1.9] helps only when `nettle3.10` is the problem |
-| HL-2 | Does `setup-looking-glass` give the owner, mode and label of section 6.5, at once and after a restart? Is the journal free of tmpfiles errors? | `ls -lZ /dev/shm/looking-glass`; `journalctl -b -t systemd-tmpfiles` | rollback; back to section 6 |
+| HL-2 | Does `setup-looking-glass` give the owner, mode and label of section 6.5, at once and after a restart? Does no line of the journal name the file? The two lines of section 6.1 did this in a Fedora 45 VM [F: 4.8]; the command itself and this PC are open | part K of FASE4 section 14: `ls -lZ /dev/shm/looking-glass`; `journalctl -b -t systemd-tmpfiles`, which is never empty: Fedora has two "Duplicate line" messages of its own there [F: 4.9] | rollback; back to section 6 |
 | HL-3 | Does a VM start with the prepared file, without an SELinux denial, and does the file then have 32 MiB and the same owner, mode and label? | start; `ls -lZ`; `sudo ausearch -m AVC -ts recent` | rollback; the VM then starts as before Phase 5 |
-| HL-4 | Does `hostinspect.holders()` see QEMU and the client as users of the file, and is the command then refused? | run it while the VM runs | harmless (section 6.3); correct the check |
+| HL-4 | Does `hostinspect.holders()` see QEMU and the client as users of the file, and is the command then refused? | with the prepared file it says "Nothing to do.", so first `rollback`; then start the VM, for which QEMU makes the file, and run the command while it runs | harmless (section 6.3); correct the check |
 | HL-5 | Before finalisation: does the Setup tab say "Windows sends its picture to the VM screen", does the window then show the display of the NVIDIA card, and at once when Looking Glass already runs in Windows? Does ScrLk+V switch to the emulated display and back? How often does Windows answer without sending a picture? After finalisation: are the desktop, the sign-in and the lock screen visible? | steps `lg-client`, `test-display`. The words in the Setup tab count together with a look at the window, never the window alone. Open and close the VM screen ten times and note each `no-picture` | Restore Setup Display. When `no-picture` comes often: correct its text (section 4.7) |
 | HL-6 | Which rates does Windows offer on the second cable, and does the display stay when the monitor shows Fedora? | Advanced display; then switch the monitor's input | a dummy plug that lists 1080p at 144 Hz (O-L7) |
 | HL-7 | What does the client write with the real program in Windows, which the trial did not have? Behaviour at: Windows shutdown, restart, Force Off, closing the window, Connect in the console, closing blueVM, logging out of Fedora. Does the screen open by itself after Start, Run and `virsh start`, once? | do each, keep the logs | correct section 4.6; L9 |
@@ -1891,7 +1911,7 @@ container can try.
 | A next step or a warning is cut off or hidden in a dialog | blueVM's own dialog shows every text completely (section 7.3); the stand-ins of the tests refuse a text that the owner would not see (section 11.4) |
 | Windows hangs, or asks for the BitLocker key, and nobody can see it [F: 7.8] | "Shut Down...", "Force Off..." and "Restore Setup Display..." need no picture; the confirmation of "Finalize..." says it before. O-L10 |
 | The VM's display server accepts the client and says nothing, so no window ever opens [F: 2.9] | after 15 seconds blueVM ends the client and says what to do (`spice-silent`), but only when the log ends at the line about the connection. Every other client is left alone |
-| systemd or the policy handles the `t` line differently as root or at boot | HL-2. The start gate shows a wrong label before a start |
+| systemd or the policy handles the `t` line differently as root or at boot | A Fedora 45 VM did not [F: 4.8]; HL-2 looks at the reference PC. The start gate shows a wrong label before a start |
 | Another account, a program or a guide from the web makes the file first, or adds its own tmpfiles line | states `foreign`, `bad-label` and `no-qemu`; the command replaces the file; the refusal `other-tmpfiles-entry` |
 | `/usr/local` on a separate disk is mounted too late at boot | the gate says `missing`; running the command again repairs it. Not the case on the reference PC [F: 8.1] |
 | The VM starts before the file was prepared | the gate warns at every start, with the command; QEMU's own file gets no picture [F: 4.3]; the VM screen says what to do |
@@ -2127,7 +2147,8 @@ were not checked again. Besides that:
 
 - Nothing was run as root, with a real Windows, with a VM of libvirt or on the owner's desktop. HL-1 is
   answered for a container only; HL-2 to HL-19 are open, among them the label written as root and at boot
-  (HL-2) and whether `hostinspect.holders()` sees QEMU (HL-4).
+  (HL-2; later the same day a Fedora 45 VM has shown it, [F: 4.8]) and whether `hostinspect.holders()` sees
+  QEMU (HL-4).
 - The trial had no graphics card and no Windows. Its pictures came from Looking Glass's own program for Linux
   and from a test sender, the processor drew them, and SELinux took no part. Which lines the real program for
   Windows causes, and how often it answers without a picture, is not known.

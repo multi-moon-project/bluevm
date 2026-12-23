@@ -2558,6 +2558,7 @@ def test_bluevm_txn_abandon_manual_removal(hosts):
         "remove-vfio",
         "install-hooks",
         "remove-hooks",
+        "setup-looking-glass",
     }
     for operation, command in txn.MANUAL_REMOVAL.items():
         env = hosts(prepare=_with_hook)

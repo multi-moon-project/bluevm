@@ -189,6 +189,7 @@ virtinst/bluevm/hostinspect.py
 virtinst/bluevm/hostrun.py
 virtinst/bluevm/hostwrite.py
 virtinst/bluevm/hugepagecmd.py
+virtinst/bluevm/lgsetup.py
 virtinst/bluevm/lookingglass.py
 virtinst/bluevm/plan.py
 virtinst/bluevm/profile.py

@@ -67,9 +67,17 @@ _TOOL_USES = {
     "modprobe": ("kmod", ("setup-vfio",)),
     "restorecon": (
         "policycoreutils",
-        ("setup-iommu", "setup-vfio", "remove-vfio", "install-hooks", "remove-hooks"),
+        (
+            "setup-iommu",
+            "setup-vfio",
+            "remove-vfio",
+            "install-hooks",
+            "remove-hooks",
+            "setup-looking-glass",
+        ),
     ),
     "systemctl": ("systemd", ("install-hooks",)),
+    "systemd-tmpfiles": ("systemd", ("setup-looking-glass",)),
     "rpm": ("rpm", ("setup-iommu", "setup-vfio", "remove-vfio")),
 }
 

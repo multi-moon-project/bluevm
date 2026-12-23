@@ -244,7 +244,7 @@ def _left_out(hostfs, modules):
     found = _config_files(DRACUT_DIRS, hostfs.listdir)
     left_out = {}
     for path in [DRACUT_FILE, *(found[name] for name in sorted(found))]:
-        for value in _OMIT_DRIVERS_RE.findall(_config_text(hostfs, path) or ""):
+        for value in _OMIT_DRIVERS_RE.findall(config_text(hostfs, path) or ""):
             for word in value.strip("\"'").replace("\\\n", "").split():
                 if any(_omits(word, each) for each in modules):
                     left_out.setdefault(path, {})[word] = True
@@ -694,7 +694,7 @@ def _mentions(text):
     return text.replace("\\\n", "").replace("\\", "").count("vfio")
 
 
-def _config_text(hostfs, path):
+def config_text(hostfs, path):
     """The text of a configuration file, "" for a link to nothing, None when it cannot be read"""
     try:
         st = hostfs.lstat(hostfs.resolve(path))
@@ -720,7 +720,7 @@ def other_settings(env, entries=None):
     hostfs = env.hostfs
     settings, unreadable = [], []
     for path in _modprobe_files(hostfs.listdir):
-        text = _config_text(hostfs, path)
+        text = config_text(hostfs, path)
         if text is None:
             unreadable.append(path)
         else:
@@ -3474,7 +3474,7 @@ class _Host:
             return True
         hostfs = self.env.hostfs
         paths = {DRACUT_FILE, *_config_files(DRACUT_DIRS, hostfs.listdir).values()}
-        if any("vfio" in (_config_text(hostfs, path) or "") for path in paths - {DRACUT_CONF}):
+        if any("vfio" in (config_text(hostfs, path) or "") for path in paths - {DRACUT_CONF}):
             return True
         paths = [
             "/sys/bus/pci/devices/%s/driver_override" % (each.address,) for each in slot.states

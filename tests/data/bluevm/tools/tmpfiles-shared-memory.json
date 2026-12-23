@@ -1,0 +1,467 @@
+{
+ "tool": "systemd-262-3.fc45.x86_64",
+ "about": "The shared memory file of Looking Glass, prepared by root with selinux-policy-45.23-1.fc45. Its owner is left out, because every file of a test belongs to who runs the test: qemu:wheel wherever a call leaves a regular file, and what it was before otherwise.",
+ "recorded": "23 December 2026 in a disposable Fedora 45 VM",
+ "cases": [
+  {
+   "name": "no file yet",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "reads": true
+  },
+  {
+   "name": "the new file of root that setup-looking-glass makes",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "regular file",
+     "mode": "600",
+     "size": 0,
+     "links": 1,
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "reads": true
+  },
+  {
+   "name": "a second time",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "regular file",
+     "mode": "660",
+     "size": 0,
+     "links": 1,
+     "label": "system_u:object_r:svirt_image_t:s0"
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "reads": true
+  },
+  {
+   "name": "a user that does not exist",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 nosuchuser wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "exit": 65,
+   "stderr": "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Failed to resolve user 'nosuchuser': Unknown user\n",
+   "reads": {
+    "error": "/usr/bin/systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf exited with status 65: /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Failed to resolve user 'nosuchuser': Unknown user"
+   }
+  },
+  {
+   "name": "a group that does not exist",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu nosuchgroup -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "exit": 65,
+   "stderr": "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Failed to resolve group 'nosuchgroup': Unknown group\n",
+   "reads": {
+    "error": "/usr/bin/systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf exited with status 65: /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Failed to resolve group 'nosuchgroup': Unknown group"
+   }
+  },
+  {
+   "name": "a label that the policy does not know",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:nosuchtype_t:s0"
+     ]
+    }
+   },
+   "exit": 73,
+   "stderr": "Failed to set extended attribute security.selinux=system_u:object_r:nosuchtype_t:s0 on '/dev/shm/looking-glass': Invalid argument\n",
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "unconfined_u:object_r:user_tmp_t:s0"
+   },
+   "reads": {
+    "error": "/usr/bin/systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf exited with status 73: Failed to set extended attribute security.selinux=system_u:object_r:nosuchtype_t:s0 on '/dev/shm/looking-glass': Invalid argument"
+   }
+  },
+  {
+   "name": "the lines are gone",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "exit": 1,
+   "stderr": "Failed to read '/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf': No such file or directory\n",
+   "reads": {
+    "error": "/usr/bin/systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf exited with status 1: Failed to read '/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf': No such file or directory"
+   }
+  },
+  {
+   "name": "a file of another user, with content",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "regular file",
+     "mode": "644",
+     "size": 7,
+     "links": 1,
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 7,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass makes a new, empty file first"
+  },
+  {
+   "name": "the file that QEMU makes by itself",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "regular file",
+     "mode": "644",
+     "size": 0,
+     "links": 1,
+     "label": "unconfined_u:object_r:svirt_tmpfs_t:s0"
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass makes a new, empty file first"
+  },
+  {
+   "name": "a second name of another file",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "regular file",
+     "mode": "644",
+     "size": 2,
+     "links": 2,
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 2,
+    "links": 2,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass makes a new, empty file first"
+  },
+  {
+   "name": "a link to a file",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "symbolic link",
+     "mode": "777",
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "exit": 73,
+   "stderr": "/dev/shm/looking-glass exists and is not a regular file.\n",
+   "leaves": {
+    "type": "symbolic link",
+    "mode": "777",
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass is refused: this is no regular file"
+  },
+  {
+   "name": "a directory",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "directory",
+     "mode": "755",
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "exit": 73,
+   "stderr": "/dev/shm/looking-glass exists and is not a regular file.\n",
+   "leaves": {
+    "type": "directory",
+    "mode": "755",
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass is refused: this is no regular file"
+  },
+  {
+   "name": "a named pipe",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "fifo",
+     "mode": "644",
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "exit": 73,
+   "stderr": "/dev/shm/looking-glass exists and is not a regular file.\n",
+   "leaves": {
+    "type": "fifo",
+    "mode": "644",
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass is refused: this is no regular file"
+  },
+  {
+   "name": "a socket",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    },
+    "shm": {
+     "type": "socket",
+     "mode": "755",
+     "label": "unconfined_u:object_r:user_tmp_t:s0"
+    }
+   },
+   "exit": 73,
+   "stderr": "/dev/shm/looking-glass exists and is not a regular file.\n",
+   "leaves": {
+    "type": "socket",
+    "mode": "755",
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass is refused: this is no regular file"
+  },
+  {
+   "name": "a mode that is no number",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "f /dev/shm/looking-glass 09 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "exit": 65,
+   "stderr": "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Invalid mode '09'.\n",
+   "why": "setup-looking-glass runs it only with its own lines"
+  },
+  {
+   "name": "a wrong line before the good ones",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "garbage",
+      "f /dev/shm/looking-glass 0660 qemu wheel -",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "exit": 65,
+   "stderr": "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf:5: Syntax error.\n",
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass runs it only with its own lines"
+  },
+  {
+   "name": "only the line with the label, and no file",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0"
+     ]
+    }
+   },
+   "why": "setup-looking-glass runs it only with its own lines"
+  },
+  {
+   "name": "the line with the label first",
+   "call": "systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+   "host": {
+    "files": {
+     "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf": [
+      "# Managed by bluevm-host. To undo setup-looking-glass, see \"bluevm-host history\".",
+      "# bluevm-format: 1",
+      "# The shared memory file of Looking Glass. QEMU (the owner) and the",
+      "# administrators of this computer (the group wheel) may open it.",
+      "t /dev/shm/looking-glass - - - - security.selinux=system_u:object_r:svirt_image_t:s0",
+      "f /dev/shm/looking-glass 0660 qemu wheel -"
+     ]
+    }
+   },
+   "leaves": {
+    "type": "regular file",
+    "mode": "660",
+    "size": 0,
+    "links": 1,
+    "label": "system_u:object_r:svirt_image_t:s0"
+   },
+   "why": "setup-looking-glass runs it only with its own lines"
+  }
+ ]
+}

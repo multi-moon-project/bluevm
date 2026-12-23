@@ -4676,7 +4676,9 @@ def test_bluevm_ui_fix_commands(monkeypatch):
         _offer("setup-iommu"),
         _offer("setup-vfio", "gpu-binding:0000:0a:00.1"),
     ]
-    assert {result.action for result in results} == set(hostclient.GUI_ACTIONS)
+    # The owner starts setup-looking-glass, no check
+    offered = set(hostclient.GUI_ACTIONS) - {"setup-looking-glass"}
+    assert {result.action for result in results} == offered
     described = {}
     for result in results:
         monkeypatch.setitem(hostclient.GUI_ACTIONS, result.action, True)

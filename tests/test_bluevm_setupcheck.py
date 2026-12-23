@@ -39,7 +39,8 @@ CHECK_IDS = [
     "libvirt-service",
     "tools",
 ]
-TOOLS = ["grubby", "dracut", "lsinitrd", "modprobe", "restorecon", "systemctl", "rpm"]
+TOOLS = ["grubby", "dracut", "lsinitrd", "modprobe", "restorecon", "systemctl"]
+TOOLS += ["systemd-tmpfiles", "rpm"]
 KVER = fakes.SysfsBuilder.KERNELS[-1]
 ENTRY = "/boot/loader/entries/%s-%s.conf" % (fakes.MACHINE_ID, KVER)
 
@@ -1888,7 +1889,7 @@ def test_bluevm_setupcheck_tools(tmp_path):
         "Install the packages with 'sudo dnf install %s'; for a package that is installed "
         "already, use 'reinstall' instead of 'install'."
     )
-    every = "setup-iommu, setup-vfio, remove-vfio, install-hooks, remove-hooks"
+    every = "setup-iommu, setup-vfio, remove-vfio, install-hooks, remove-hooks, setup-looking-glass"
     lines = {
         "grubby": ("grubby", "setup-iommu, setup-vfio"),
         "dracut": ("dracut", "setup-vfio, remove-vfio"),
@@ -1896,6 +1897,7 @@ def test_bluevm_setupcheck_tools(tmp_path):
         "modprobe": ("kmod", "setup-vfio"),
         "restorecon": ("policycoreutils", every),
         "systemctl": ("systemd", "install-hooks"),
+        "systemd-tmpfiles": ("systemd", "setup-looking-glass"),
         # Every command with a KernelArgsStep or an InitramfsStep locks the
         # rpm database (section 5.1)
         "rpm": ("rpm", "setup-iommu, setup-vfio, remove-vfio"),

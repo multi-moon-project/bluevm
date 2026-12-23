@@ -246,6 +246,7 @@ def test_bluevm_hostrun_tools():
         "rpm",
         "virtqemud",
         "libvirtd",
+        "systemd-tmpfiles",
     }
     forbidden = {
         "setenforce",
@@ -475,9 +476,13 @@ def test_bluevm_hostrun_template_timeouts(tmp_path):
             return fakes.command_result(argv)
 
     runner = Recording(env)
-    for name in sorted(hostrun.TOOLS):
+    for name in sorted(hostrun.TOOLS - {"systemd-tmpfiles"}):
         runner.run([hostrun.resolve_tool(env, name), "--version"])
     runner.run([hostrun.HOOK_PATH, "--self-test"])
+    # The only command line that this tool gets
+    env.active_step = "test"
+    argv = [hostrun.resolve_tool(env, "systemd-tmpfiles"), "--create", hostrun.TMPFILES_CONF]
+    runner.run(argv, mutating=True)
     assert seen == {
         "dracut": 900,
         "lsinitrd": 120,
@@ -489,9 +494,59 @@ def test_bluevm_hostrun_template_timeouts(tmp_path):
         "restorecon": hostrun.DEFAULT_TIMEOUT,
         "virtqemud": hostrun.DEFAULT_TIMEOUT,
         "libvirtd": hostrun.DEFAULT_TIMEOUT,
+        "systemd-tmpfiles": hostrun.DEFAULT_TIMEOUT,
     }
     runner.run([hostrun.resolve_tool(env, "dracut"), "--version"], timeout=5)
     assert seen["dracut"] == 5
+
+
+def test_bluevm_hostrun_tmpfiles_arguments(tmp_path):
+    # systemd-tmpfiles can make, relabel and delete any path: it runs with
+    # one pair of arguments only, as a change inside a step
+    env, _builder = _tool_env(tmp_path, "systemd-tmpfiles")
+    calls = []
+
+    class Recording(hostrun.Runner):
+        def _execute(self, argv, input_bytes, timeout):
+            calls.append(argv)
+            return fakes.command_result(argv)
+
+    runner = Recording(env)
+    tool, conf = hostrun.resolve_tool(env, "systemd-tmpfiles"), hostrun.TMPFILES_CONF
+    assert conf == "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf"
+    refused = [
+        [],
+        ["--version"],
+        ["--create"],
+        ["--create", "/etc/tmpfiles.d/other.conf"],
+        ["--create", conf, conf],
+        ["--create", conf, "/etc/tmpfiles.d/other.conf"],
+        ["--create", "--prefix=/", conf],
+        ["--create", conf, "--prefix=/"],
+        ["--prefix=/", "--create"],
+        ["--create", "--remove", conf],
+        ["--remove", conf],
+        ["--clean", conf],
+        ["--purge", conf],
+        ["--create", conf + "/"],
+        ["--create", os.path.dirname(conf) + "/./" + os.path.basename(conf)],
+        [conf],
+    ]
+    env.active_step = "test"
+    for arguments in refused:
+        for mutating in (True, False):
+            with pytest.raises(hostrun.ToolMissing, match="its arguments are not allowed"):
+                runner.run([tool, *arguments], mutating=mutating)
+    # It always is a change
+    with pytest.raises(hostrun.ToolMissing, match="its arguments are not allowed"):
+        runner.run([tool, "--create", conf])
+    env.active_step = None
+    with pytest.raises(hostrun.HostChangeOutsideStep):
+        runner.run([tool, "--create", conf], mutating=True)
+    assert not calls
+    env.active_step = "test"
+    runner.run([tool, "--create", conf], mutating=True)
+    assert calls == [[tool, "--create", conf]]
 
 
 def test_bluevm_hostrun_template_tripwire(tmp_path):
@@ -956,6 +1011,7 @@ def test_bluevm_hostrun_tripwire_matrix_entries():
         "HostEnv on root /",
         "SystemNSS",
         "SystemNSS.user_by_uid on the class",
+        "SystemNSS.user_by_name on the class",
         "SystemNSS.group on the class",
         "SelinuxfsAccess access",
         "SelinuxfsAccess create",

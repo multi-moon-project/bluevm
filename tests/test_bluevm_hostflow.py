@@ -39,7 +39,16 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcli, hostrun, profile, provisioning, txn, vfio, wizard
+from virtinst.bluevm import (
+    hostcli,
+    hostrun,
+    lgshm,
+    profile,
+    provisioning,
+    txn,
+    vfio,
+    wizard,
+)
 from virtinst.bluevm.hostcheck import CheckResult
 from virtinst.bluevm.hostfs import HostFS
 
@@ -483,6 +492,43 @@ def test_bluevm_hostflow_configured(path):
     assert host.tree() == _reference(path / "other", fresh=False).tree()
 
 
+def _shared_memory(host):
+    """
+    (True when the shared memory file of Looking Glass is as blueVM's lines
+    for systemd say, its size), as a normal user sees it
+    """
+    facts = lgshm.read_shm_facts(host.env(user=True).hostfs)
+    return lgshm.is_prepared(facts, os.getuid(), os.getgid()), facts.size
+
+
+def test_bluevm_hostflow_looking_glass(path):
+    # The shared memory file is there at once and after every restart, also
+    # when a VM has used it, and the way back leads to the very same host. No
+    # check asks for it, because nobody needs Looking Glass.
+    host = _reference(path, fresh=False)
+    start = host.tree()
+    assert host.check().problems() == []
+    host.run("setup-looking-glass", "--yes")
+    assert _shared_memory(host) == (True, 0)
+    fakes.SharedMemory(host.env()).grow(1 << 20)
+    for size in (1 << 20, 0):
+        assert _shared_memory(host) == (True, size)
+        changed = host.tree()
+        for user in (False, True):
+            code, out, _err = fakes.assert_read_only(
+                host.env(user=user), ["setup-looking-glass", DRY]
+            )
+            assert (code, "Nothing to do." in out) == (0, True)
+        assert "Nothing to do." in host.run("setup-looking-glass", "--yes")
+        assert host.check().problems() == []
+        assert host.tree() == changed
+        host.reboot()
+    host.run("rollback", "--last", "--yes")
+    assert host.tree() == start
+    host.reboot()
+    assert host.tree() == start
+
+
 ########################
 # The read-only matrix #
 ########################
@@ -506,6 +552,7 @@ READ_ONLY = {
     "remove-vfio": [(DRY,)],
     "rollback": [("TXID", DRY), ("--last", DRY), ("TXID", "--abandon", DRY)],
     "setup-iommu": [(DRY,), ("--iommu-pt", DRY)],
+    "setup-looking-glass": [(DRY,)],
     "setup-vfio": [(DRY,), ("--gpu", RTX, DRY)],
 }
 # The exit statuses (of root, of a user) that are not 0. Only root can read
@@ -1542,6 +1589,40 @@ def _part_i(pc):
     pc.gate()
 
 
+def _part_k(pc):
+    """The shared memory file of Looking Glass. Only the real QEMU opens it by itself."""
+    # 1
+    outs = [pc.run("setup-looking-glass", "--dry-run", user=user) for user in (False, True)]
+    plans = [re.findall(r"^Plan: .*$", out, re.MULTILINE) for out in outs]
+    assert len(plans[0]) == 1
+    assert plans[0] == plans[1]
+    out = pc.run("setup-looking-glass", answer="y")
+    assert plans[0][0] in out
+    _says(out, "No restart is needed.")
+    assert _shared_memory(pc) == (True, 0)
+    _says(pc.run("setup-looking-glass", answer="y"), "Nothing to do.")
+
+    # 2
+    pc.reboot()
+    assert _shared_memory(pc) == (True, 0)
+
+    # 3
+    [size] = re.findall(r"\(([0-9]+) for 32 MiB\)", _checklist())
+    assert pc.vms.start(VM) is None
+    fakes.SharedMemory(pc.env()).grow(int(size))
+    pc.build.process(4243, "qemu-system-x86", opened=[lgshm.SHM_PATH])
+    assert _shared_memory(pc) == (True, 32 << 20)
+
+    # 4
+    out = pc.run("rollback", pc.newest("setup-looking-glass"), answer="y")
+    _says(out, "It disappears at the next restart.")
+    assert _shared_memory(pc) == (True, 32 << 20)
+    pc.build.remove("/proc/4243")
+    pc.reboot()
+    assert not os.path.lexists(pc.local(lgshm.SHM_PATH))
+    pc.gate()
+
+
 def _commands():
     """The commands of blueVM that section 14 gives, as Host.typed has them"""
     spans = [span.replace("; echo $?", "") for span in re.findall("`([^`\n]+)`", _checklist())]
@@ -1560,6 +1641,7 @@ def test_bluevm_hostflow_checklist(path):
     _part_e8(pc, start)
     _part_i(pc)
     _part_h(pc, start)
+    _part_k(pc)
     commands = _commands()
     assert {"sudo bluevm-host setup-vfio", "sudo %s --self-test" % HOOK} <= commands
     assert commands - pc.typed == set()

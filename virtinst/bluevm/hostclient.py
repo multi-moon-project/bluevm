@@ -83,6 +83,7 @@ SUBCOMMAND_ARGS = {
     "remove-vfio": {},
     "rollback": {"TXID": hostcli.txid_arg, "--last": None, "--abandon": None},
     "setup-iommu": {"--iommu-pt": None},
+    "setup-looking-glass": {},
     "setup-vfio": {"--gpu": hostcli.bdf_arg},
 }
 # These commands need exactly one of the arguments
@@ -94,11 +95,13 @@ _UNPRIVILEGED_READS = (["check", "--setup-only"], ["history"], ["hugepages", "st
 
 # CheckResult.action -> True when the GUI may offer to run that command.
 # setup-vfio waits until the way back from a host without a display has been
-# tried on real hardware (H-9, SEC-21).
+# tried on real hardware (H-9, SEC-21). No check offers setup-looking-glass:
+# the owner starts it in a terminal (FASE5 section 6).
 GUI_ACTIONS = {
     "install-hooks": True,
     "rollback": True,
     "setup-iommu": True,
+    "setup-looking-glass": False,
     "setup-vfio": False,
 }
 

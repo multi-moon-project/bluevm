@@ -650,14 +650,23 @@ SIMULATORS["rpm"] = FakeRpm
 
 
 class FakeNSS:
-    """env.nss: users {uid: (name, gid)} and groups {name: (gid, members)}"""
+    """
+    env.nss: users {uid: (name, gid)}, groups {name: (gid, members)} and
+    names {user name: (uid, gid)}. The user qemu and the group wheel have the
+    ids of the test: so a file can belong to them without root.
+    """
 
-    def __init__(self, users=None, groups=None):
+    def __init__(self, users=None, groups=None, names=None):
         self.users = dict(users or {1000: ("user", 1000)})
-        self.groups = dict(groups or {"libvirt": (980, []), "kvm": (36, ["qemu"])})
+        wheel = (os.getgid(), [])
+        self.groups = dict(groups or {"libvirt": (980, []), "kvm": (36, ["qemu"]), "wheel": wheel})
+        self.names = dict({"qemu": (os.getuid(), os.getgid())} if names is None else names)
 
     def user_by_uid(self, uid):
         return self.users.get(uid)
+
+    def user_by_name(self, name):
+        return self.names.get(name)
 
     def group(self, name):
         entry = self.groups.get(name)
@@ -1114,7 +1123,7 @@ def fake_env_fields(root, euid=0):
     signals = FakeSignals()
     return {
         "root": root,
-        "hostfs": HostFS(root, deny=deny),
+        "hostfs": HostFS(root, deny=deny, getxattr=FakeXattrs(types.SimpleNamespace(root=root))),
         "runner": None,
         "nss": FakeNSS(),
         "selinux_access": allow_all_access,
@@ -1817,11 +1826,13 @@ class SysfsBuilder:
         self.mkdir("/etc/libvirt", 0o700)
         self.mkdir("/etc/modprobe.d")
         self.mkdir("/etc/dracut.conf.d")
+        self.mkdir("/usr/local/lib")
         self.mkdir("/var/lib")
         self.mkdir("/var/log")
+        self.mkdir("/dev/shm", 0o1777)
         for name in ("grubby", "dracut", "lsinitrd", "modprobe", "systemctl", "restorecon"):
             self.tool(name)
-        for name in ("rpm", "virtqemud"):
+        for name in ("rpm", "virtqemud", "systemd-tmpfiles"):
             self.tool(name)
         self.rpm_lock_file()
         # PCI: the GPU slot shares group 1 with the dummy host bridge and the GPP bridge
@@ -2105,6 +2116,7 @@ HOST_DEFAULTS += [
     ("HostEnv on root /", _host_env_on_host_root),
     ("SystemNSS", lambda _tmp_path: hostrun.SystemNSS),
     ("SystemNSS.user_by_uid on the class", _nss_on_class(lambda nss: nss.user_by_uid(0))),
+    ("SystemNSS.user_by_name on the class", _nss_on_class(lambda nss: nss.user_by_name("root"))),
     ("SystemNSS.group on the class", _nss_on_class(lambda nss: nss.group("root"))),
     ("SelinuxfsAccess access", _selinux_access),
     ("SelinuxfsAccess create", _selinux_create),
@@ -2746,6 +2758,7 @@ class FakeRestorecon:
         ("/etc/libvirt/hooks", "virt_hook_t"),
         ("/etc/libvirt/hooks/*", "virt_hook_t"),
         ("/boot/*", "boot_t"),
+        ("/usr/local/lib/tmpfiles.d*", "lib_t"),
         ("/var/lib/bluevm*", "var_lib_t"),
         ("/run/bluevm*", "var_run_t"),
         ("/usr/bin/*", "bin_t"),
@@ -2830,8 +2843,9 @@ class FakeRestorecon:
 
 class FakeXattrs:
     """
-    The getxattr() of the fake SELinuxLabeler: the labels that
-    FakeRestorecon gave, and ENODATA for a file it never labelled
+    The getxattr() of the fake SELinuxLabeler and HostFS: the labels that
+    FakeRestorecon gave, those and the ACL of SharedMemory, and ENODATA for
+    everything else
     """
 
     def __init__(self, env):
@@ -2839,12 +2853,16 @@ class FakeXattrs:
         self.state = _FakeState(env, "restorecon", FakeRestorecon.DEFAULT)
 
     def __call__(self, path, name, follow_symlinks=True):
-        assert (name, follow_symlinks) == ("security.selinux", False)
+        assert not follow_symlinks
         hostpath = "/" + os.path.relpath(path, self.env.root)
-        label = self.state.load()["labels"].get(hostpath)
-        if label is None:
+        if hostpath == SharedMemory.PATH:
+            value = SharedMemory(self.env).attribute(name)
+        else:
+            assert name == "security.selinux", hostpath
+            value = self.state.load()["labels"].get(hostpath)
+        if value is None:
             raise OSError(errno.ENODATA, os.strerror(errno.ENODATA), path)
-        return label.encode("ascii") + b"\0"
+        return value.encode("ascii") + b"\0"
 
 
 SIMULATORS["restorecon"] = FakeRestorecon
@@ -4525,12 +4543,14 @@ class B550(SysfsBuilder):
         self.mkdir("/etc/libvirt", 0o700)
         self.mkdir("/etc/modprobe.d")
         self.mkdir("/etc/dracut.conf.d")
+        self.mkdir("/usr/local/lib")
         self.mkdir("/var/lib")
         self.mkdir("/var/log")
         self.mkdir("/var/tmp", 0o1777)
+        self.mkdir("/dev/shm", 0o1777)
         for name in ("grubby", "dracut", "lsinitrd", "modprobe", "systemctl", "restorecon"):
             self.tool(name)
-        for name in ("rpm", "virtqemud"):
+        for name in ("rpm", "virtqemud", "systemd-tmpfiles"):
             self.tool(name)
         self.rpm_lock_file()
         self._b550_devices()
@@ -4790,3 +4810,173 @@ class RecordingPopen:
                 process.kill()
         for process in self.processes:
             process.wait(10)
+
+
+#################################
+# Slice L3: setup-looking-glass #
+#################################
+
+
+class SharedMemory:
+    """
+    /dev/shm/looking-glass on the fake host of ``env``. What a file of the
+    test cannot have, an SELinux label and an ACL, is in the state, together
+    with the time of the last change of the file: that says that it still is
+    the same one, also in a copy of the fake root. Any other file has the
+    label that Fedora gave to one of root, and no ACL.
+    """
+
+    PATH = "/dev/shm/looking-glass"
+    LABEL = "unconfined_u:object_r:user_tmp_t:s0"
+    # The time of the last change of a file from put()
+    MTIME = SysfsBuilder.KERNEL_MTIME
+
+    def __init__(self, env):
+        self.root = env.root
+        self.local = os.path.join(env.root, self.PATH[1:])
+        self.state = _FakeState(env, "shm", {"label": self.LABEL, "acl": None, "mtime": None})
+
+    def _load(self):
+        data = self.state.load()
+        changed = os.lstat(self.local).st_mtime_ns
+        return data if data["mtime"] == changed else dict(self.state.default, mtime=changed)
+
+    def set(self, **values):
+        """Give the file that is there another ``label`` or ``acl``, None for none"""
+        self.state.save(dict(self._load(), **values))
+
+    def attribute(self, name):
+        if name == "system.posix_acl_access":
+            return self._load()["acl"]
+        assert name == "security.selinux", name
+        enabled = os.path.exists(os.path.join(self.root, "sys/fs/selinux/enforce"))
+        return self._load()["label"] if enabled else None
+
+    def put(self, content=b"", mode=0o644, **values):
+        """A file that somebody else made earlier; ``values`` as for set()"""
+        self.state.save(self.state.default)
+        if os.path.lexists(self.local):
+            os.unlink(self.local)
+        with open(self.local, "wb") as f:
+            f.write(content)
+        os.chmod(self.local, mode)
+        os.utime(self.local, (self.MTIME, self.MTIME))
+        self.set(**values)
+
+    def grow(self, size):
+        """What QEMU does at the start of a VM; the label stays"""
+        st = os.lstat(self.local)
+        os.truncate(self.local, size)
+        os.utime(self.local, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+class FakeTmpfiles:
+    """
+    "systemd-tmpfiles --create FILE" for the file of blueVM as root, with the
+    answers of systemd 262 in the trial on Fedora 45. It knows the lines f and
+    t about SharedMemory; anything else is an error of the test. As the real
+    one, it runs the good lines beside a wrong one, f before t.
+    """
+
+    # The types that the policy of the fake host has for such a file
+    TYPES = ("svirt_image_t", "svirt_tmpfs_t", "tmpfs_t", "user_tmp_t")
+
+    def __init__(self, env):
+        self.env = env
+        self.shm = SharedMemory(env)
+
+    def _line(self, fields):
+        """What the line with these ``fields`` does, or ValueError with what is wrong"""
+        if len(fields) < 2:
+            raise ValueError("Syntax error.")
+        kind, path, mode, user, group, _age = (fields + ["-"] * 4)[:6]
+        assert path == SharedMemory.PATH, fields
+        if kind == "t":
+            name, label = fields[6].split("=", 1)
+            assert name == "security.selinux", fields
+            return kind, label
+        assert kind == "f", fields
+        found = self.env.nss.user_by_name(user), self.env.nss.group(group)
+        for name, value, entry in (("user", user, found[0]), ("group", group, found[1])):
+            if entry is None:
+                unknown = (name, value, name)
+                raise ValueError("Failed to resolve %s '%s': Unknown %s" % unknown)
+        if not re.fullmatch("[0-7]+", mode):
+            raise ValueError("Invalid mode '%s'." % mode)
+        return kind, (int(mode, 8), found[0][0], found[1][0])
+
+    def _make(self, mode, uid, gid):
+        """The line f"""
+        local = self.shm.local
+        if not os.path.lexists(local):
+            os.close(os.open(local, os.O_CREAT | os.O_EXCL, 0o600))
+        elif not stat.S_ISREG(os.lstat(local).st_mode):
+            return "%s exists and is not a regular file.\n" % SharedMemory.PATH
+        os.chown(local, uid, gid)
+        os.chmod(local, mode)
+        return ""
+
+    def _set_label(self, label):
+        """The line t, also for what the line f left alone"""
+        if not os.path.lexists(self.shm.local):
+            return ""
+        if label.split(":")[2] not in self.TYPES:
+            text = (
+                "Failed to set extended attribute security.selinux=%s on '%s': Invalid argument\n"
+            )
+            return text % (label, SharedMemory.PATH)
+        self.shm.set(label=label)
+        return ""
+
+    def __call__(self, argv, _input_bytes):
+        assert argv[1:] == ["--create", hostrun.TMPFILES_CONF], argv
+        text = _root_text(self.env, argv[2])
+        if text is None:
+            error = "Failed to read '%s': No such file or directory\n" % argv[2]
+            return command_result(argv, 1, "", error)
+        lines, wrong = {}, ""
+        for number, line in enumerate(text.splitlines(), 1):
+            if line and not line.startswith("#"):
+                try:
+                    kind, values = self._line(line.split())
+                    lines[kind] = values
+                except ValueError as e:
+                    wrong += "%s:%d: %s\n" % (argv[2], number, e)
+        failed = self._make(*lines["f"]) if "f" in lines else ""
+        failed += self._set_label(lines["t"]) if "t" in lines else ""
+        return command_result(argv, 65 if wrong else 73 if failed else 0, "", wrong + failed)
+
+
+SIMULATORS["systemd-tmpfiles"] = FakeTmpfiles
+
+STEP_SAMPLES["shared-memory"] = {
+    "kind": "shared-memory",
+    "status": "applied",
+    "derived": True,
+    "before": {"exists": False},
+    "after": {
+        "exists": True,
+        "ftype": "file",
+        "mode": 0o660,
+        "uid": 107,
+        "gid": 10,
+        "size": 0,
+        "label": "system_u:object_r:svirt_image_t:s0",
+        "links": 1,
+        "acl": False,
+    },
+}
+
+
+def _reboot_shared_memory(builder, _now):
+    """REBOOT_RULES: /dev/shm is empty, and systemd runs the lines of blueVM when they are there"""
+    if not os.path.isdir(builder.local("/dev/shm")):
+        return
+    for name in os.listdir(builder.local("/dev/shm")):
+        builder.remove("/dev/shm/" + name)
+    if os.path.exists(builder.local(hostrun.TMPFILES_CONF)):
+        env = types.SimpleNamespace(root=builder.root, nss=getattr(builder.env, "nss", FakeNSS()))
+        FakeTmpfiles(env)(["systemd-tmpfiles", "--create", hostrun.TMPFILES_CONF], None)
+
+
+REBOOT_RULES.append(_reboot_shared_memory)

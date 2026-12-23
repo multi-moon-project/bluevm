@@ -30,6 +30,10 @@ from ..logger import log
 from . import hostrun
 from .hostfs import HostFS, tripwire_armed
 
+# The shared memory file of Looking Glass, lgshm.SHM_PATH. HostWriter has two
+# methods for this one path.
+SHARED_MEMORY = "/dev/shm/looking-glass"
+
 # (pattern, operations): the host paths that HostWriter may change. A
 # pattern is matched one path component at a time with fnmatchcase(), so
 # "*" never crosses "/"; "**" is only allowed as the last component and
@@ -53,6 +57,13 @@ WRITE_ALLOWLIST = (
     ("/boot/initramfs-*.img", {"write", "remove"}),
     # Leftovers of dracut
     ("/boot/initramfs-*.img.tmp", {"remove"}),
+    # The lines with which systemd makes SHARED_MEMORY
+    ("/usr/local/lib/tmpfiles.d", {"mkdir", "rmdir"}),
+    ("/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf", {"write", "remove"}),
+    ("/usr/local/lib/tmpfiles.d/.bluevm-bluevm-looking-glass.conf.*.tmp", {"remove"}),
+    # In a directory where everybody may make files: no step for a file or a
+    # directory gets there
+    (SHARED_MEMORY, {"make-shared-memory", "remove-shared-memory"}),
     ("/var/lib/bluevm", {"mkdir"}),
     ("/var/lib/bluevm/**", {"write", "remove", "mkdir", "rmdir"}),
     ("/run/bluevm", {"mkdir"}),
@@ -257,6 +268,29 @@ def open_trusted_dir(env, hostpath):
     return directory
 
 
+def open_sticky_dir(env, hostpath):
+    """
+    open_trusted_dir() for a directory where every user may make files, such
+    as /dev/shm. It has to be sticky: then only root and the owner of a file
+    can take its name away.
+    """
+    above = open_trusted_dir(env, os.path.dirname(hostpath))
+    try:
+        directory = _open_component(os.path.basename(hostpath), above, hostpath)
+    finally:
+        os.close(above)
+    try:
+        st = os.fstat(directory)
+        if st.st_uid != env.trusted_uid:
+            raise _unsafe(hostpath, _("it belongs to user %(uid)d.") % {"uid": st.st_uid})
+        if not st.st_mode & stat.S_ISVTX:
+            raise _unsafe(hostpath, _("every user can remove the files of others there."))
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory
+
+
 #############
 # FileState #
 #############
@@ -398,7 +432,8 @@ class HostWriter:
     ``faults`` is the tests' FaultPlan, None means the one of ``env``. Each
     fault point fires right before its action with the target host path:
     open-parent, st-dev, create-temp, write, fsync, chown, chmod, rename,
-    fsync-dir, freeze, thaw, label and verify. thawed fires after a thaw.
+    fsync-dir, freeze, thaw, label and verify, and for SHARED_MEMORY unlink
+    and create. thawed fires after a thaw.
     """
 
     def __init__(self, env, faults=None):
@@ -994,6 +1029,56 @@ class HostWriter:
             raise
         log.debug("Removed the directory %s", path)
         return True
+
+    # The shared memory file
+
+    @contextlib.contextmanager
+    def _shared_memory_dir(self, path):
+        """An open descriptor of the directory of SHARED_MEMORY, the target ``path``"""
+        self._point("open-parent", path)
+        directory = open_sticky_dir(self.env, os.path.dirname(path))
+        try:
+            yield directory
+        finally:
+            os.close(directory)
+
+    def _unlink_shared_memory(self, directory, path):
+        """Take the name of the regular file ``path`` away, when there is one"""
+        name = os.path.basename(path)
+        self._check_target(directory, name, path)
+        self._point("unlink", path)
+        with _os_errors(path), contextlib.suppress(FileNotFoundError):
+            os.unlink(name, dir_fd=directory)
+
+    def make_shared_memory(self):
+        """
+        Put a new, empty file with the mode 0600 at SHARED_MEMORY and return
+        its (device, inode). A regular file that is there goes, whoever made
+        it, without a look at its content. A program that has it open keeps
+        it and does not get the new one.
+        """
+        path = self._authorize(SHARED_MEMORY, "make-shared-memory")
+        with self._shared_memory_dir(path) as directory:
+            self._unlink_shared_memory(directory, path)
+            self._point("create", path)
+            with _os_errors(path):
+                fd = os.open(os.path.basename(path), _TEMP_FLAGS, 0o600, dir_fd=directory)
+            try:
+                st = os.fstat(fd)
+            finally:
+                os.close(fd)
+        log.debug("Made %s", path)
+        return st.st_dev, st.st_ino
+
+    def remove_shared_memory(self):
+        """
+        Remove the regular file SHARED_MEMORY, when there is one. A program
+        that has it open keeps it.
+        """
+        path = self._authorize(SHARED_MEMORY, "remove-shared-memory")
+        with self._shared_memory_dir(path) as directory:
+            self._unlink_shared_memory(directory, path)
+        log.debug("Removed %s", path)
 
 
 def boot_read_only(hostfs):

@@ -51,6 +51,7 @@ CHANGES = [
     ["remove-vfio"],
     ["install-hooks"],
     ["remove-hooks"],
+    ["setup-looking-glass"],
     ["hugepages", "alloc", "--profile", "default"],
     ["hugepages", "alloc", "--profile", "balanced", "--page-size", "1G"],
     ["hugepages", "alloc", "--page-size", "2M", "--gib", "8"],
@@ -380,7 +381,7 @@ def test_bluevm_hostclient_agrees_with_parser():
             else:
                 with pytest.raises(ValueError):
                     _argv(words, True, digest=DIGEST)
-    assert (built, refused) == (22, 8)
+    assert (built, refused) == (23, 8)
 
 
 def _parser_options(parser, words=()):
@@ -1131,6 +1132,7 @@ def test_bluevm_hostclient_gui_actions():
         "install-hooks": True,
         "rollback": True,
         "setup-iommu": True,
+        "setup-looking-glass": False,
         "setup-vfio": False,
     }
     assert set(hostclient.GUI_ACTIONS) < set(hostcli.SUBCOMMANDS)
@@ -1304,7 +1306,8 @@ def test_bluevm_hostclient_offered_actions(tmp_path, opt_in):  # pylint: disable
     fakes.run_cli(env, ["install-hooks", "--yes"], expect_crash=True)
     env = fakes.recover(env.faults.frozen)
     seen |= offered(env)
-    assert seen == set(hostclient.GUI_ACTIONS)
+    # The owner starts setup-looking-glass, no check
+    assert seen == set(hostclient.GUI_ACTIONS) - {"setup-looking-glass"}
 
     # Its rollback, as the page offers it: the journal has the transaction
     [entry] = hostclient.read_history(_user_view(env.root))

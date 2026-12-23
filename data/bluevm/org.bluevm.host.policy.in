@@ -93,6 +93,17 @@
     <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
     <annotate key="org.freedesktop.policykit.exec.argv1">hugepages</annotate>
   </action>
+  <action id="org.bluevm.host.setup-looking-glass">
+    <description>Prepare the shared memory file of Looking Glass</description>
+    <message>Authentication is required to prepare the shared memory file through which Looking Glass shows the picture of a virtual machine</message>
+    <defaults>
+      <allow_any>no</allow_any>
+      <allow_inactive>no</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">@BINDIR@/bluevm-host</annotate>
+    <annotate key="org.freedesktop.policykit.exec.argv1">setup-looking-glass</annotate>
+  </action>
   <action id="org.bluevm.host.rollback">
     <description>Undo a host change made by blueVM</description>
     <message>Authentication is required to undo a host change made by blueVM</message>

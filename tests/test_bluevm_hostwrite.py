@@ -35,6 +35,8 @@ HOOKS = "/etc/libvirt/hooks"
 QEMU_D = HOOKS + "/qemu.d"
 HOOK = QEMU_D + "/bluevm"
 IMAGE = "/boot/initramfs-6.18.1-300.fc45.x86_64.img"
+TMPFILES = "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf"
+SHM = "/dev/shm/looking-glass"
 TXDIR = "/var/lib/bluevm/transactions/20261221T101500Z-test-files-0001"
 BACKUP = TXDIR + "/backup/0-0.bin"
 
@@ -163,6 +165,17 @@ def _umask(mask):
         ("/var/lib/bluevmx", set()),
         ("/run/bluevm", {"mkdir"}),
         ("/run/bluevm/setup.lock", {"write", "remove", "mkdir"}),
+        ("/usr/local/lib", set()),
+        ("/usr/local/lib/tmpfiles.d", {"mkdir", "rmdir"}),
+        (TMPFILES, {"write", "remove"}),
+        ("/usr/local/lib/tmpfiles.d/other.conf", set()),
+        ("/usr/local/lib/tmpfiles.d/.bluevm-bluevm-looking-glass.conf.00000001.tmp", {"remove"}),
+        ("/etc/tmpfiles.d/bluevm-looking-glass.conf", set()),
+        ("/usr/lib/tmpfiles.d/bluevm-looking-glass.conf", set()),
+        ("/dev/shm", set()),
+        (SHM, {"make-shared-memory", "remove-shared-memory"}),
+        (SHM + "/x", set()),
+        ("/dev/shm/other", set()),
         ("/", set()),
         ("//etc/modprobe.d/bluevm-vfio.conf", {"write", "remove"}),
     ],
@@ -173,10 +186,16 @@ def test_bluevm_hostwrite_allowed_operations(path, wanted):
 
 def test_bluevm_hostwrite_allowlist_is_fixed():
     # Each entry was reviewed; a new one needs a look at section 5.2 first
-    assert len(hostwrite.WRITE_ALLOWLIST) == 17
+    assert len(hostwrite.WRITE_ALLOWLIST) == 21
+    special = {"make-shared-memory", "remove-shared-memory"}
     for pattern, operations in hostwrite.WRITE_ALLOWLIST:
         assert pattern == hostwrite.normalize(pattern)
-        assert operations <= {"write", "remove", "mkdir", "rmdir"}
+        # The two methods for one path in a directory where everybody may
+        # make files, and no other operation there
+        if operations & special or pattern.startswith("/dev"):
+            assert (pattern, operations) == (SHM, special)
+        else:
+            assert operations <= {"write", "remove", "mkdir", "rmdir"}
         assert "**" not in pattern[:-2]
         # Only the store may hold names that blueVM did not choose
         assert not pattern.endswith("**") or hostwrite.is_store_path(pattern)

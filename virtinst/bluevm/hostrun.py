@@ -60,9 +60,13 @@ TOOLS = frozenset(
         "rpm",
         "virtqemud",
         "libvirtd",
+        "systemd-tmpfiles",
     ]
 )
 HOOK_PATH = "/etc/libvirt/hooks/qemu.d/bluevm"
+# The only file that systemd-tmpfiles gets. With another one, or with other
+# options, it could make, relabel or delete any path.
+TMPFILES_CONF = "/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf"
 # Seconds per command kind (the basename of argv[0], "hook" for the hook)
 TIMEOUTS = {"dracut": 900, "lsinitrd": 120, "systemctl": 150, "grubby": 60, "hook": 30}
 DEFAULT_TIMEOUT = 60
@@ -433,7 +437,12 @@ class Runner:
             raise ToolMissing(_("Refusing to run an invalid command line: %r") % (argv,))
         name = os.path.basename(argv[0])
         if name in TOOLS and argv[0] == resolve_tool(self.env, name):
-            pass
+            exact = mutating and argv[1:] == ["--create", TMPFILES_CONF]
+            if name == "systemd-tmpfiles" and not exact:
+                raise ToolMissing(
+                    _("Refusing to run %(command)s: its arguments are not allowed.")
+                    % {"command": printable(" ".join(argv))}
+                )
         elif not mutating and argv[1:] == ["--self-test"] and argv[0] == resolve_hook(self.env):
             pass
         else:
@@ -726,6 +735,18 @@ class SystemNSS:
         except KeyError:
             return None
         return entry.pw_name, entry.pw_gid
+
+    @staticmethod
+    def user_by_name(name):
+        """(uid, primary gid) of the user ``name``, or None"""
+        _nss_tripwire()
+        import pwd
+
+        try:
+            entry = pwd.getpwnam(name)
+        except KeyError:
+            return None
+        return entry.pw_uid, entry.pw_gid
 
     @staticmethod
     def group(name):

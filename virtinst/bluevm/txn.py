@@ -101,6 +101,11 @@ OPERATION_CHANGE_IDS = {
     "remove-vfio": _VFIO_IDS,
     "install-hooks": _HOOK_IDS + ("service-reload",),
     "remove-hooks": _HOOK_IDS,
+    "setup-looking-glass": (
+        "dir:/usr/local/lib/tmpfiles.d",
+        "file:/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf",
+        "shared-memory:/dev/shm/looking-glass",
+    ),
 }
 # These run beside an open or invalid record that they do not overlap
 EMERGENCY_EXITS = ("remove-hooks", "remove-vfio")
@@ -114,6 +119,7 @@ STEP_KINDS = {
     "initramfs": "virtinst.bluevm.vfio:InitramfsStep",
     "kernel-args": "virtinst.bluevm.bootargs:KernelArgsStep",
     "service-reload": "virtinst.bluevm.hooks:ServiceReloadStep",
+    "shared-memory": "virtinst.bluevm.lgsetup:SharedMemoryStep",
 }
 # Steps of these kinds change kernel arguments or initramfs images: a
 # package manager and a shutdown must wait for them (section 5.1)
@@ -155,6 +161,9 @@ MANUAL_REMOVAL = {
     "remove-vfio": _REMOVE_VFIO,
     "install-hooks": _REMOVE_HOOK,
     "remove-hooks": _REMOVE_HOOK,
+    "setup-looking-glass": (
+        "sudo rm -f /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf /dev/shm/looking-glass"
+    ),
 }
 
 
@@ -1965,10 +1974,13 @@ def container_refusal(env):
 def _gets_label(env, change):
     """
     True when the engine labels what ``change`` is about: not what goes or
-    stays. dracut labels an image itself, but when it fails, the engine puts
-    the backup back.
+    stays, and no shared memory file, whose label systemd sets. dracut
+    labels an image itself, but when it fails, the engine puts the backup
+    back.
     """
     undo = change.params.get("undo")
+    if change.kind == "shared-memory":
+        return False
     if undo == "done" and change.target.startswith("/"):
         # An undo looks at the label of what is back already
         return env.hostfs.exists(change.target)

@@ -42,6 +42,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import types
 
 import pytest
@@ -49,7 +50,7 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import bootargs, hooks, hostclient, hostinspect, hostrun, vfio
+from virtinst.bluevm import bootargs, hooks, hostclient, hostinspect, hostrun, lgshm, vfio
 
 DESIGN = os.path.join(utils.TOPDIR, "docs", "rancangan", "FASE4-BLUEVM-HOST.md")
 TOOLS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "bluevm", "tools")
@@ -174,6 +175,15 @@ def _restored(env, path):
     env.labeler.restore(path)
 
 
+def _prepared(env, path):
+    """What setup-looking-glass thinks of the shared memory file after the call"""
+    env.active_step = "test"
+    tool = hostrun.resolve_tool(env, "systemd-tmpfiles")
+    env.runner.run([tool, "--create", path], mutating=True)
+    facts = lgshm.read_shm_facts(env.hostfs)
+    return lgshm.is_prepared(facts, os.getuid(), os.getgid())
+
+
 def _enabled(env, unit):
     return hostinspect.service_state(env, unit)[0]
 
@@ -283,6 +293,7 @@ READERS = (
     (r"systemctl is-active (\S+)", _active),
     (r"systemctl show -p ActiveState (\S+)", _private(hooks, "active_state")),
     (r"systemctl try-reload-or-restart (\S+)", lambda env, unit: _Reload([unit]).read(env)),
+    (r"systemd-tmpfiles --create (\S+)", _prepared),
     (r"(?:virtqemud|libvirtd) --version", _version),
     (r"bluevm --self-test", _self_test),
 )
@@ -357,6 +368,35 @@ def _write_image(builder, path, image, listing):
     builder.write(path, found.to_bytes(), mode=0o600)
 
 
+# The types of files, in the words of "stat"
+FILE_TYPES = {
+    "regular file": stat.S_IFREG,
+    "symbolic link": stat.S_IFLNK,
+    "directory": stat.S_IFDIR,
+    "fifo": stat.S_IFIFO,
+    "socket": stat.S_IFSOCK,
+}
+
+
+def _put_shared_memory(env, found):
+    """Put ``found``, in the form of _shared_memory(), at /dev/shm/looking-glass"""
+    shm = fakes.SharedMemory(env)
+    kind, mode = FILE_TYPES[found["type"]], int(found["mode"], 8)
+    if kind == stat.S_IFREG:
+        shm.put(b"x" * found["size"], mode)
+        for number in range(1, found["links"]):
+            os.link(shm.local, "%s-%d" % (shm.local, number))
+    elif kind == stat.S_IFLNK:
+        os.symlink("target", shm.local)
+    elif kind == stat.S_IFDIR:
+        os.mkdir(shm.local)
+        os.chmod(shm.local, mode)
+    else:
+        os.mknod(shm.local, kind)
+        os.chmod(shm.local, mode)
+    shm.set(label=found["label"])
+
+
 def _host(path, case):
     """
     The reference PC with what "host" says of the computer of a case:
@@ -372,6 +412,7 @@ def _host(path, case):
                   there, or {"files": {path: text}, "cut": true} with the
                   files whose text the answer shows, where the end of one
                   that is "cut" is missing
+      shm         what was at /dev/shm/looking-glass, see _shared_memory()
     What a case has recorded of an image or the boot entries is there too.
     """
     host = dict(case.get("host", {}))
@@ -404,6 +445,8 @@ def _host(path, case):
         fakes.FakeDracut(env).script(host.pop("dracut"))
     if "image" in host:
         _write_image(builder, argv[-1], host.pop("image"), _answer(case)[1])
+    if "shm" in host:
+        _put_shared_memory(env, host.pop("shm"))
     if argv[1:] == ["--info=ALL"]:
         _write_entries(builder, _answer(case)[1])
     assert not host, "unknown: %s" % sorted(host)
@@ -433,6 +476,22 @@ def _built_files(env, argv, before):
     if os.path.exists(env.root + fakes.FakeDracut.WORKDIR):
         found.append("work directory")
     return found
+
+
+def _shared_memory(env):
+    """
+    What is at /dev/shm/looking-glass, None without anything. The owner is
+    not in it, because every file of a test belongs to who runs the test.
+    """
+    shm = fakes.SharedMemory(env)
+    if not os.path.lexists(shm.local):
+        return None
+    st = os.lstat(shm.local)
+    [kind] = [name for name, kind in FILE_TYPES.items() if kind == stat.S_IFMT(st.st_mode)]
+    found = {"type": kind, "mode": "%o" % stat.S_IMODE(st.st_mode)}
+    if kind == "regular file":
+        found.update(size=st.st_size, links=st.st_nlink)
+    return dict(found, label=shm.attribute("security.selinux"))
 
 
 class Replay:
@@ -465,6 +524,8 @@ class Replay:
             self.leaves = _built_files(self.env, argv, before)
         elif self.tool == "restorecon" and len(argv) == 2 and not answer.returncode:
             self.leaves = self.env.labeler.context(argv[-1])
+        elif self.tool == "systemd-tmpfiles":
+            self.leaves = _shared_memory(self.env)
         recorded = fakes.command_result(argv, *self.recorded)
         if error is not None:
             raise error(recorded)
@@ -638,6 +699,7 @@ def test_bluevm_tooltranscripts_complete(tmp_path):
         ["rollback", "--last", "--yes"],
         ["setup-vfio", "--yes"],
         ["install-hooks", "--yes"],
+        ["setup-looking-glass", "--yes"],
         ["check"],
     ):
         env = fakes.b550_env(tmp_path, **seams)
