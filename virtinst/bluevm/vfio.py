@@ -1193,14 +1193,16 @@ class InitramfsStep(txn.Step):
     def _agrees(self, env, image):
         """True when dracut would build ``image`` from the restored files as it is now"""
         facts = image_facts(env, image)
-        if not facts.readable:
-            return False
-        forced = self._forced_before(env)
-        if self.before_sha256 is not None and forced:
+        # Without the ids it does not matter what loads vfio-pci first: a
+        # dracut file of the user can do that too
+        if self.before_sha256 is None or self._forced_before(env):
             return not image_problems(facts, image, self.before_sha256)
-        sha256 = _sha256(facts.config) if facts.config else None
-        replaced = facts.config and facts.replacing
-        return sha256 == self.before_sha256 and not replaced and facts.forces_vfio == forced
+        return (
+            facts.readable
+            and _sha256(facts.config) == self.before_sha256
+            and not facts.replacing
+            and not facts.forces_vfio
+        )
 
     @staticmethod
     def _is_added(kernel):
@@ -1367,10 +1369,13 @@ class InitramfsStep(txn.Step):
             )
             notes += host_driver_notes() if self.config_created else [text]
         plain = self._plain_kernels()
-        recorded = [each for each in self.kernels if each.kver in plain and each.before is not None]
-        if any(self._undo_action(env, each) == _REBUILD for each in recorded):
-            notes.append(_("No boot entry is left without early binding."))
-        return notes
+        built = {each.kver for each in self._queued_after(env) + self._later}
+        for kernel in self.kernels:
+            if kernel.kver in plain and kernel.before is not None:
+                if self._undo_action(env, kernel) == _REBUILD:
+                    built.add(kernel.kver)
+        text = _("%(kver)s is no fallback any more: its image gets early binding too.")
+        return notes + [text % {"kver": kver} for kver in sorted(plain & built)]
 
     def undo(self, env, txdir):
         self._waited = 0
@@ -1487,7 +1492,7 @@ class InitramfsStep(txn.Step):
         """
         now = env.clock()
         since = self._created() - LEFTOVER_AGE_SECONDS
-        images = {kernel.image for kernel in self.kernels if kernel.before is not None}
+        images = {kernel.image for kernel in self.kernels}
         for image in self._images(env):
             found = find_leftover(env, image)
             if found is None:

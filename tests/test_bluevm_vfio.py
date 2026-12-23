@@ -426,6 +426,11 @@ def test_bluevm_vfio_softdeps(hosts):
         host.build.rebind(RTX, driver, module)
         assert host.read(MODPROBE_CONF) == CONFIG
         assert not [change for change in _changes(host.plan("setup-vfio")) if "file:" in change[0]]
+    # An alias line of an old guide makes modprobe name vfio-pci too, which
+    # cannot come before itself
+    host = hosts(prepare=_modprobe_says("nouveau", "vfio-pci"))
+    host.run(*SETUP)
+    assert host.read(MODPROBE_CONF) == CONFIG
 
 
 def test_bluevm_vfio_no_native_driver(hosts):
@@ -441,6 +446,13 @@ def test_bluevm_vfio_no_native_driver(hosts):
     text = host.read(MODPROBE_CONF).decode()
     assert "options vfio-pci ids=10de:228b,10de:2482\n" in text
     assert re.findall("softdep .*", text) == ["softdep nouveau pre: vfio-pci"]
+    # The display function need not have a driver now
+    [restart] = [
+        note
+        for note in hosts(prepare=lambda build: build.rebind(RTX, None)).plan("setup-vfio")["notes"]
+        if note.startswith("Restart to bind ")
+    ]
+    assert " Until then the GPU stays with its host driver and " in restart
 
 
 def test_bluevm_vfio_plan(hosts):
@@ -486,6 +498,7 @@ def test_bluevm_vfio_size_text(hosts):
     size = getattr(vfio, "_size_text")
     assert size(173700000) == "165.7 MiB"
     assert size(GIB - 1) == "1024.0 MiB"
+    assert size(GIB) == "1.0 GiB"
     assert size(5 * GIB // 2) == "2.5 GiB"
     host = hosts(kernels=(NEW,))
     [line] = [note for note in host.plan("setup-vfio")["notes"] if note.startswith("Back up")]
@@ -530,6 +543,18 @@ def _monitor(status, address=IGPU, card="card0"):
         if address == RTX:
             build.remove("/sys/class/drm/card1-DP-1")
         build.drm_connector(card, "HDMI-A-1", status, address)
+
+    return prepare
+
+
+def _other_display(devpath):
+    """The monitor is on a card at ``devpath``, which is no PCI device of the inventory"""
+
+    def prepare(build):
+        build.remove("/sys/class/drm/card0-HDMI-A-1")
+        build.devpaths["other"] = devpath
+        build.drm_connector("card2", "Virtual-1", "connected", "other")
+        build.symlink("/sys/class/drm/card2", devpath + "/drm/card2")
 
     return prepare
 
@@ -619,6 +644,16 @@ REFUSALS = {
     ),
     "display-on-card": (_monitor("connected", RTX, "card1"), "no-host-display", "No monitor"),
     "display-unbound": (_igpu_driver(None), "no-host-display", "No monitor"),
+    "display-no-pci": (
+        _other_display("/sys/devices/platform/simple-framebuffer.0"),
+        "no-host-display",
+        "No monitor",
+    ),
+    "display-gone": (
+        _other_display("/sys/devices/pci0000:00/0000:00:1f.0"),
+        "no-host-display",
+        "No monitor",
+    ),
     "display-on-vfio": (_igpu_driver("vfio-pci", "vfio_pci"), "no-host-display", "No monitor"),
     "backend": (_write("/run/ostree-booted", ""), "backend", r"ostree.*\n.*boot-backend"),
     "no-kernel": (_no_kernel, "backend", "no installed kernel was found"),
@@ -727,7 +762,8 @@ def test_bluevm_vfio_config_unreadable(hosts):
     plan = host.user([MODPROBE_CONF]).plan("setup-vfio", wanted=REFUSED)
     assert _codes(plan) == ["foreign-file"]
     assert MODPROBE_CONF + " cannot be read: " in _texts(plan)
-    assert _changes(host.plan("setup-vfio"))[0] == ("file:" + MODPROBE_CONF, "update")
+    for each in (plan, host.plan("setup-vfio")):
+        assert _changes(each)[0] == ("file:" + MODPROBE_CONF, "update")
     host.run(*SETUP)
     assert stat.S_IMODE(os.lstat(host.path(MODPROBE_CONF)).st_mode) == 0o644
     assert _codes(host.user().plan("setup-vfio")) == []
@@ -784,6 +820,34 @@ def test_bluevm_vfio_builtin_unnamed(hosts):
     assert _codes(plan) == ["builtin-driver"]
     assert "The driver serial of 0000:01:00.2 is built into the kernel" in _texts(plan)
 
+    # That is no reason against vfio-pci itself
+    def bound(build):
+        build.rebind(RTX, "vfio-pci", None)
+        _modprobe_says()(build)
+
+    assert _codes(hosts(prepare=bound).plan("setup-vfio")) == []
+
+
+def test_bluevm_vfio_function_vanishes(hosts, monkeypatch):
+    # A function that is gone when blueVM looks at it has no ids
+    done = _set_up(hosts)
+    look = hostinspect.function_state
+    monkeypatch.setattr(
+        hostinspect,
+        "function_state",
+        lambda hostfs, address: None if str(address) == AUDIO else look(hostfs, address),
+    )
+    host = hosts()
+    plan = host.plan("setup-vfio", wanted=REFUSED)
+    assert _codes(plan) == ["bad-tool-output"]
+    assert "0000:01:00.1: sysfs shows no valid ids for it." in _texts(plan)
+    # The check says nothing about it
+    assert RTX in host.binding()["detail"]
+    assert AUDIO not in host.binding()["detail"]
+    # But a card that is gone completely is not on vfio-pci
+    monkeypatch.setattr(hostinspect, "function_state", lambda _hostfs, _address: None)
+    assert _titles(done) == [("error", BOUND)]
+
 
 def test_bluevm_vfio_modprobe_fails(hosts, monkeypatch):
     # Only status 1 without a name means that no module fits
@@ -829,9 +893,26 @@ def test_bluevm_vfio_gpu_argument(hosts):
         "The NVIDIA GPUs are: 0000:01:00.0, 0000:05:00.0"
     )
     assert plan["changes"] == []
+    host.build.remove("/sys/bus/pci/devices/" + second)
+    host.build.remove("/sys/bus/pci/devices/" + RTX)
+    plan = host.plan("setup-vfio", "--gpu", RTX, wanted=REFUSED)
+    assert _texts(plan) == "0000:01:00.0 is not an NVIDIA GPU of this computer.\nNone"
     code, _out, err = fakes.run_cli(host.env, ["setup-vfio", "--gpu", "01:00", "--dry-run"])
     assert code == hostcli.EXIT_USAGE
     assert "01:00" in err
+
+
+def test_bluevm_vfio_group_peers(hosts):
+    # Every device that blocks the IOMMU group is named, also one of which
+    # sysfs shows nothing else. One without a driver does not block it.
+    def prepare(build):
+        _shared_group(build)
+        build.pci("0000:04:00.1", 0xFFFE, 0x0004, 0x020000, group=1)
+        build.mkdir("/sys/kernel/iommu_groups/1/devices/0000:04:00.2")
+
+    plan = hosts(prepare=prepare).plan("setup-vfio", wanted=REFUSED)
+    names = "0000:04:00.0 (r8169), 0000:04:00.2 (unknown)"
+    assert "The IOMMU group of the GPU is not usable, because of: %s\n" % names in _texts(plan)
 
 
 def test_bluevm_vfio_several_refusals(hosts):
@@ -1037,6 +1118,8 @@ def test_bluevm_vfio_foreign_file(hosts, directory, name):
         assert '%s, line 2: "options vfio-pci %s"' % (path, FOREIGN) in _texts(plan)
         assert "vfio-pci takes such devices from this computer at the next start" in _texts(plan)
         assert "Remove these lines, or these arguments" in _texts(plan)
+        # No device of this host has these ids
+        assert "Here that would be" not in _texts(plan)
         assert len(plan["changes"]) == 4
     host.run(*SETUP, wanted=REFUSED)
     assert host.tree() == before
@@ -1058,6 +1141,7 @@ CONFIG_LINES = [
     # A backslash joins two lines, and is dropped before any other character
     ("options \\\n  vfio-pci \\\n ids=8086:1533\noptions snd x=1\n", [(1, ["8086:1533"])]),
     ("options snd x=1\noptions vfio\\-pci ids=8086:1533\n", [(2, ["8086:1533"])]),
+    ("options snd \\\n x=1\noptions vfio-pci ids=8086:1533\n", [(3, ["8086:1533"])]),
     ("install vfio-pci /bin/true\n", [(1, None)]),
     ("install vfio_pci /sbin/modprobe --ignore-install vfio-pci ids=1:2\n", [(1, None)]),
     ("options vfio-pci ids=1:1 ids=2:2\n", [(1, ["0001:0001"]), (1, ["0002:0002"])]),
@@ -1067,7 +1151,7 @@ CONFIG_LINES = [
     ("options vfio-pci-core ids=8086:1533\noptions vfio ids=8086:1533\n", []),
     ("softdep nouveau pre: vfio-pci\nblacklist nouveau\ninstall nouveau /bin/true\n", []),
     ("alias pci:v00008086d00001533* vfio-pci\n", []),
-    ("softdep vfio-pci pre: vfio\nblacklist vfio-pci x\n", []),
+    ("softdep vfio-pci pre: vfio\nblacklist vfio-pci x\nremove vfio-pci /bin/true ids=1:2\n", []),
     ("options vfio-pci\n\ninstall vfio-pci\n", []),
     ("options vfio-pci xids=8086:1533\n", []),
     ("", []),
@@ -1104,14 +1188,18 @@ def test_bluevm_vfio_foreign_file_masked(hosts):
     host.build.write("/usr/lib/modprobe.d/vfio.conf", "# the packaged one\n")
     plan = host.plan("setup-vfio", wanted=REFUSED)
     assert "/etc/modprobe.d/vfio.conf, line 1" in _texts(plan)
-    # Only names that end in .conf count, and blueVM's own file is not foreign
+    # Only names that end in .conf count, but no hidden ones, and blueVM's
+    # own file is not foreign
     host = hosts(prepare=_write("/etc/modprobe.d/vfio.conf.rpmsave", foreign))
+    host.build.write("/etc/modprobe.d/.vfio.conf", foreign)
     host.build.write("/usr/lib/modprobe.d/bluevm-vfio.conf", foreign)
     assert _codes(host.plan("setup-vfio")) == []
 
 
-def test_bluevm_vfio_foreign_file_device(hosts, monkeypatch):
-    # A link to the real /dev/null: modprobe reads nothing there
+@pytest.mark.parametrize("ftype", [stat.S_IFCHR, stat.S_IFIFO])
+def test_bluevm_vfio_foreign_file_device(hosts, monkeypatch, ftype):
+    # A link to the real /dev/null: modprobe reads nothing there. A FIFO is
+    # not opened, because blueVM could wait for ever.
     path = "/etc/modprobe.d/vfio.conf"
     host = hosts(prepare=_write(path, "options vfio-pci " + FOREIGN + "\n"))
     hostfs = host.env.hostfs
@@ -1119,9 +1207,9 @@ def test_bluevm_vfio_foreign_file_device(hosts, monkeypatch):
     monkeypatch.setattr(
         hostfs,
         "lstat",
-        lambda each: os.stat_result((stat.S_IFCHR | 0o666, *found[1:])),
+        lambda each: os.stat_result((ftype | 0o666, *found[1:])),
     )
-    assert vfio.other_settings(host.env) == ([], [])
+    assert vfio.other_settings(host.env) == ([], [] if ftype == stat.S_IFCHR else [path])
 
 
 def _grub_line(args):
@@ -1156,12 +1244,28 @@ def test_bluevm_vfio_foreign_argument(hosts, name, arg):
     assert ("foreign-vfio-ids" in _codes(user)) == (name != "entry")
 
 
+def test_bluevm_vfio_foreign_entry_names(hosts):
+    # grubby need not print a title, or a kernel
+    vmlinuz, args = "/boot/vmlinuz-" + NEW, ["vfio-pci." + FOREIGN]
+    entries = [
+        hostinspect.BootEntry(0, vmlinuz, args, None, "Fedora", None),
+        hostinspect.BootEntry(1, vmlinuz, args, None, None, None),
+        hostinspect.BootEntry(2, None, args, None, None, None),
+        hostinspect.BootEntry(3, vmlinuz, None, None, "No arguments", None),
+    ]
+    settings, _unreadable = vfio.other_settings(hosts().env, entries)
+    names = ["Fedora", vmlinuz, "2"]
+    assert [each.place for each in settings] == ['the boot entry "%s"' % name for name in names]
+
+
 def test_bluevm_vfio_foreign_own_ids(hosts):
     # Also the ids that blueVM would set, and all places are named at once
     def prepare(build):
         build.write("/etc/modprobe.d/vfio.conf", "options vfio-pci ids=10de:2482,10de:228b\n")
         build.write("/run/modprobe.d/x.conf", "install vfio-pci /bin/true\n")
         build.write("/etc/kernel/cmdline", "ro vfio-pci.ids=10de:2482\n")
+        # A device whose ids nobody can read is none of them
+        build.write(build.devpaths[IGPU] + "/device", "x\n")
 
     plan = hosts(prepare=prepare).plan("setup-vfio", wanted=REFUSED)
     assert _codes(plan) == ["foreign-vfio-ids"]
@@ -1218,11 +1322,15 @@ def test_bluevm_vfio_foreign_unreadable(hosts):
     assert _codes(host.plan("setup-vfio")) == []
     assert host.user([path]).plan("setup-vfio")["notes"][-1].endswith(" in " + path)
     host = hosts()
-    host.build.remove("/etc/kernel/cmdline")
-    assert vfio.other_settings(host.env) == ([], [])
-    host.build.mkdir("/etc/kernel/cmdline")
     # A quote that never ends
     host.build.grub_defaults(GRUB_CMDLINE_LINUX='"rhgb quiet')
+    assert vfio.other_settings(host.env) == ([], ["/etc/default/grub"])
+    # These two need not be there
+    host.build.remove("/etc/kernel/cmdline")
+    host.build.remove("/etc/default/grub")
+    assert vfio.other_settings(host.env) == ([], [])
+    host.build.grub_defaults(GRUB_CMDLINE_LINUX='"rhgb quiet')
+    host.build.mkdir("/etc/kernel/cmdline")
     host.build.remove("/proc/cmdline")
     paths = ["/proc/cmdline", "/etc/kernel/cmdline", "/etc/default/grub"]
     assert vfio.other_settings(host.env) == ([], paths)
@@ -1524,6 +1632,19 @@ def test_bluevm_vfio_image_own_ids(hosts):
     facts = vfio.image_facts(host.env, _image(NEW))
     assert [setting.text for setting in facts.settings] == [text.strip()]
     assert facts.replacing == []
+    # Also beside a command, without ids, that somebody put into blueVM's file
+    host.build.write(MODPROBE_CONF, CONFIG + b"install vfio-pci /usr/local/bin/override\n")
+    _put_image(host.build, NEW, fakes.FakeDracut(host.env).build(NEW)[0].to_bytes())
+    facts = vfio.image_facts(host.env, _image(NEW))
+    assert facts.replacing == []
+    assert vfio.image_problems(facts, "IMAGE", hashlib.sha256(CONFIG).hexdigest()) == [
+        "IMAGE holds another version of %s." % MODPROBE_CONF
+    ]
+
+
+def _lsinitrd_calls(host):
+    """The arguments of every lsinitrd call since env.runner.calls was cleared"""
+    return [argv[1:] for argv in host.env.runner.calls if argv[0].endswith("/lsinitrd")]
 
 
 def test_bluevm_vfio_image_calls(hosts):
@@ -1539,7 +1660,7 @@ def test_bluevm_vfio_image_calls(hosts):
         host.env.runner.calls.clear()
         facts = vfio.image_facts(host.env, _image(NEW))
         assert facts.settings == []
-        return [argv[1:-1] for argv in host.env.runner.calls if argv[0].endswith("/lsinitrd")]
+        return [args[:-1] for args in _lsinitrd_calls(host)]
 
     paths = [MODPROBE_CONF, vfio.FORCE_DRIVERS_CONF]
     assert calls() == [["-f", path] for path in paths] + [[], ["-f", "*/modprobe.d/*.conf"]]
@@ -1547,6 +1668,12 @@ def test_bluevm_vfio_image_calls(hosts):
     host.build.write("/etc/modprobe.d/vfio.conf", "# vfio\n")
     _put_image(host.build, NEW, fakes.FakeDracut(host.env).build(NEW)[0].to_bytes())
     assert len(calls()) == 4 + 13
+    # The check looks into each of the three images once
+    host = _set_up(hosts)
+    host.env.runner.calls.clear()
+    host.checks()
+    asked = [tuple(args) for args in _lsinitrd_calls(host)]
+    assert len(asked) == len(set(asked)) == 3 * 4
 
 
 def test_bluevm_vfio_image_doubts(hosts, monkeypatch):
@@ -1733,6 +1860,15 @@ def test_bluevm_vfio_fallback_none(hosts):
     assert NONE_LEFT in result["result"]["messages"]
     assert _fallbacks(host, result["result"]["txid"]) == (None, None)
     assert NONE_LEFT in host.run("setup-vfio", "--yes")
+    # The only kernel is built, also when a removed one still runs
+    host = hosts(kernels=(NEW,), rescue=False)
+    host.build.running_kernel(OLD)
+    assert _planned(host.plan("setup-vfio")) == [NEW]
+    # Nor can a second one be the way back without an image
+    host = hosts(rescue=False, prepare=_no_image)
+    plan = host.plan("setup-vfio")
+    assert plan["warnings"] == [NONE_LEFT]
+    assert _planned(plan) == [NEW, OLD]
 
 
 def test_bluevm_vfio_fallback_running(hosts):
@@ -1746,6 +1882,9 @@ def test_bluevm_vfio_fallback_running(hosts):
             assert _keeps(kept) in plan["notes"]
     # An unknown running kernel excludes nothing
     host.build.write("/proc/sys/kernel/osrelease", "-not a version\n")
+    assert vfio.running_kernel(host.env.hostfs) is None
+    assert _planned(host.plan("setup-vfio")) == [NEW, OLD]
+    host.build.remove("/proc/sys/kernel/osrelease")
     assert _planned(host.plan("setup-vfio")) == [NEW, OLD]
     # A kernel without an image cannot be the way back
     host.build.running_kernel(NEW)
@@ -1940,6 +2079,8 @@ def test_bluevm_vfio_fallback_default(hosts, rescue):
         image, _errors = fakes.FakeDracut(host.env).build("rescue")
         host.build.write(RESCUE_IMAGE, image.to_bytes(), mode=0o600)
         assert _codes(host.plan("setup-vfio")) == []
+        host.build.remove(RESCUE_IMAGE)
+        assert _codes(host.plan("setup-vfio", wanted=REFUSED)) == ["fallback-default"]
 
 
 def test_bluevm_vfio_fallback_default_newest(hosts):
@@ -1979,6 +2120,8 @@ def test_bluevm_vfio_default_unknown(hosts, rescue):
             "Check 'sudo grubby --default-index' and 'sudo grubby --info=ALL', then run setup-vfio "
             "again. " + _set_default()
         )
+        # Not that the rescue kernel has no boot entry: nobody knows that now
+        assert plan["warnings"] == []
         host.run(*SETUP, wanted=REFUSED)
         assert host.tree() == before
         user = host.user().plan("setup-vfio")
@@ -2017,6 +2160,13 @@ def test_bluevm_vfio_default_not_installed(hosts):
     assert _codes(plan) == ["default-entry-unknown"]
     assert "starts /boot/vmlinuz-%s, which is no installed kernel." % NEW in _texts(plan)
     assert _set_default(OLD) in _texts(plan)
+    # An entry that starts something else than a kernel
+    for kernel in (None, ""):
+        snapshot = vfio.inspect_setup(host.env)
+        snapshot.boot.entries[snapshot.boot.default_index].kernel = kernel
+        refusals = vfio.plan_setup_vfio(snapshot).refusals
+        assert [refusal.code for refusal in refusals] == ["default-entry-unknown"]
+        assert "The default boot entry starts no kernel, " in refusals[0].message
 
 
 #########
@@ -2072,9 +2222,15 @@ def test_bluevm_vfio_apply(hosts):
     assert host.read(DRACUT_CONF) is None
 
 
-def test_bluevm_vfio_apply_skips(hosts):
+def _lstat_as_other(lstat, path):
+    """What ``lstat`` says about ``path``, but with another owner"""
+    found = lstat(path)
+    return os.stat_result((*found[:4], found.st_uid + 1, *found[5:]))
+
+
+def test_bluevm_vfio_apply_skips(hosts, monkeypatch):
     # Images that hold the configuration already are left alone, also when a
-    # file is missing or has another mode
+    # file is missing or has another mode or owner
     host = hosts()
     host.run(*SETUP)
     for path in (MODPROBE_CONF, DRACUT_CONF):
@@ -2092,6 +2248,14 @@ def test_bluevm_vfio_apply_skips(hosts):
     assert _changes(host.plan("setup-vfio"))[0] == ("file:" + MODPROBE_CONF, "update")
     host.run(*SETUP)
     assert stat.S_IMODE(os.lstat(host.path(MODPROBE_CONF)).st_mode) == 0o644
+    assert not [each for each in _changes(host.plan("setup-vfio")) if each[0].startswith("file:")]
+    lstat = host.env.hostfs.lstat
+    monkeypatch.setattr(
+        host.env.hostfs,
+        "lstat",
+        lambda path: _lstat_as_other(lstat, path) if path == DRACUT_CONF else lstat(path),
+    )
+    assert _changes(host.plan("setup-vfio"))[0] == ("file:" + DRACUT_CONF, "update")
 
 
 def test_bluevm_vfio_apply_one_image(hosts):
@@ -2117,6 +2281,17 @@ def test_bluevm_vfio_apply_one_image(hosts):
         assert host.read(MODPROBE_CONF) == CONFIG
 
 
+def test_bluevm_vfio_apply_bound(hosts):
+    # vfio-pci has the whole card already, so nothing has to be bound
+    host = hosts()
+    host.run(*SETUP)
+    host.reboot()
+    host.build.write(_image(OLD), _plain(OLD), mode=0o600)
+    assert not [note for note in host.plan("setup-vfio")["notes"] if "Restart to bind" in note]
+    assert host.json(*SETUP)["result"]["messages"][:2] == [UNCHANGED, MONITOR]
+    assert host.configured(OLD, NEW)
+
+
 def test_bluevm_vfio_apply_foreign_config(hosts):
     # Files of an earlier blueVM version or another card are replaced, and
     # come back
@@ -2128,6 +2303,7 @@ def test_bluevm_vfio_apply_foreign_config(hosts):
         ("file:" + MODPROBE_CONF, "update"),
         ("file:" + DRACUT_CONF, "create"),
     ]
+    assert "-options vfio-pci ids=10de:1111\n" in plan["changes"][0]["diff"]
     txid = host.apply(*SETUP)
     step = host.record(txid)["steps"][2]
     assert step["before_sha256"] == getattr(vfio, "_sha256")(old)
@@ -2151,6 +2327,13 @@ def test_bluevm_vfio_cancel(hosts):
         assert result["state"] == "failed-restored"
         assert host.built() == built
         assert host.tree() == before
+    # Or between two backups, each of which can take seconds
+    host = hosts()
+    host.env.faults = _Hook("write", _cancels(host), path="*/initramfs/%s.img" % OLD)
+    host.run(*SETUP, wanted=RESTORED)
+    written = [each["path"] for each in host.env.faults.passed if each["point"] == "write"]
+    assert not [path for path in written if path.endswith("/initramfs/%s.img" % NEW)]
+    assert host.tree() == before
 
 
 # What the failure of dracut for the second kernel says
@@ -2205,8 +2388,9 @@ def test_bluevm_vfio_dracut_output(hosts, monkeypatch):
     # warning, except the one that a healthy run prints without a journal
     noise = "dracut[E]: No '/dev/log' or 'logger' included for syslog logging"
     said = {
-        OLD: "dracut-install: ERROR: installing 'iscsi'\n" + noise + "\n",
-        NEW: noise + "\n",
+        OLD: "\ndracut-install: ERROR: installing 'iscsi'\n" + noise + "\n\n",
+        NEW: noise + "\ndracut[W]: No KEYMAP configured\n",
+        NEWER: noise + "\n",
     }
 
     class Talking(fakes.FakeDracut):
@@ -2215,21 +2399,23 @@ def test_bluevm_vfio_dracut_output(hosts, monkeypatch):
             return fakes.command_result(argv, 0, result.stdout, said[argv[3]])
 
     monkeypatch.setitem(fakes.SIMULATORS, "dracut", Talking)
-    host = hosts()
+    host = hosts(kernels=(OLD, NEW, NEWER))
     result = host.json(*SETUP)["result"]
     warning = (
         "dracut built %s but could not install everything: dracut-install: ERROR: installing "
         "'iscsi'" % _image(OLD)
     )
-    assert warning in result["messages"]
+    assert [line for line in result["messages"] if "dracut built" in line] == [warning]
     assert not [line for line in result["messages"] if "/dev/log" in line]
     kernels = host.record(result["txid"])["steps"][2]["kernels"]
-    assert [kernel["output"] for kernel in kernels] == [
-        "dracut-install: ERROR: installing 'iscsi'",
-        None,
-    ]
+    assert {kernel["kver"]: kernel["output"] for kernel in kernels} == {
+        OLD: "dracut-install: ERROR: installing 'iscsi'",
+        NEW: "dracut[W]: No KEYMAP configured",
+        NEWER: None,
+    }
     lines = host.run("history", result["txid"])
     assert "%s: dracut wrote: dracut-install: ERROR: installing 'iscsi'" % OLD in lines
+    assert NEWER + ":" not in [line.strip() for line in lines.splitlines()]
     # Of a long output the end is kept
     said[OLD] = "a" * 700 + "\ndracut[E]: the reason\n"
     host = hosts()
@@ -2238,6 +2424,7 @@ def test_bluevm_vfio_dracut_output(hosts, monkeypatch):
     assert output.startswith("...aaa")
     assert output.endswith("aaa; dracut[E]: the reason")
     assert len(output) == 603
+    assert getattr(vfio, "_one_line")(["a" * 598, ""]) == "a" * 598 + "; "
 
 
 def _after_dracut(points, kver, count=4):
@@ -2277,18 +2464,22 @@ def test_bluevm_vfio_image_on_disk(hosts):
     assert not host.configured(OLD, NEW, NEWER)
 
 
-def test_bluevm_vfio_no_new_image(hosts, monkeypatch):
-    # dracut says that all is well, but there is no image
+@pytest.mark.parametrize("deletes", [True, False])
+def test_bluevm_vfio_no_new_image(hosts, monkeypatch, deletes):
+    # dracut says that all is well, but there is no image, or the old one
     class Lying(fakes.FakeDracut):
         def __call__(self, argv, input_bytes):
-            os.unlink(os.path.join(self.env.root, argv[2].lstrip("/")))
+            if deletes:
+                os.unlink(os.path.join(self.env.root, argv[2].lstrip("/")))
             return fakes.command_result(argv)
 
     monkeypatch.setitem(fakes.SIMULATORS, "dracut", Lying)
     host = hosts()
     before = host.tree()
     result = host.json(*SETUP, wanted=RESTORED)["result"]
-    assert "dracut made no %s." % _image(OLD) in " ".join(result["messages"])
+    text = "dracut made no %s." if deletes else "%s does not hold " + MODPROBE_CONF
+    assert text % _image(OLD) in " ".join(result["messages"])
+    assert "dracut wrote" not in " ".join(result["messages"])
     assert host.tree() == before
 
 
@@ -2440,6 +2631,13 @@ def test_bluevm_vfio_undo_waits_first(hosts):
     assert clock.slept == [1] * 30
     assert host.images(txid)[NEWER] == "undone"
     assert not host.configured(OLD, NEW, NEWER)
+    # grubby writes boot entries, no images
+    host = hosts()
+    txid = host.apply(*SETUP)
+    grubby = _write("/proc/4242/comm", "grubby\n")
+    host.env.faults = _Hook(UNDO_IMAGES, lambda: grubby(host.build))
+    host.run("rollback", txid, "--yes")
+    assert host.env.monotonic.slept == []
 
 
 def test_bluevm_vfio_undo_waits_once(hosts):
@@ -2468,6 +2666,41 @@ def test_bluevm_vfio_undo_waits_once(hosts):
     assert host.images(txid) == {OLDEST: "undo-failed", OLD: "undo-failed", NEW: "undone"}
     assert not host.configured(NEW)
     assert host.configured(OLDEST, OLD)
+
+
+@pytest.mark.parametrize("start", [UNDO_IMAGES, "undo:2:after-undo-all"])
+def test_bluevm_vfio_undo_gives_up(hosts, start):
+    # The builder ends just after the undo stopped waiting for it: that is
+    # no reason to say nothing about it, nor to say it for every image
+    host = hosts()
+    txid = host.apply(*SETUP)
+    restored = start != UNDO_IMAGES
+    waiting = {NEWER, NEWEST} if restored else {OLD, NEW}
+    for kver in (NEWER, NEWEST) if restored else ():
+        _update(host, kver)
+
+    class Ends(fakes.FaultPlan):
+        saves = None
+
+        def hit(self, point, path, env):
+            if point == start:
+                _busy_builder(host)
+                self.saves = 0
+            elif self.saves is not None and point == "rename" and path.endswith("/record.json"):
+                self.saves += 1
+                if self.saves == (2 if restored else 1):
+                    host.build.remove("/proc/4242")
+            super().hit(point, path, env)
+
+    host.env.faults = Ends()
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert " ".join(result["messages"]).count(BUSY % txid) == 1
+    failed = {kver for kver, status in host.images(txid).items() if status == "undo-failed"}
+    assert failed == waiting
+    assert host.configured(*waiting)
+    host.env.faults = fakes.FaultPlan()
+    host.run("rollback", txid, "--yes")
+    assert not host.configured(OLD, NEW, *waiting)
 
 
 def test_bluevm_vfio_undo_busy_late(hosts):
@@ -2574,22 +2807,24 @@ def test_bluevm_vfio_verify_skipped(hosts):
 
 
 def test_bluevm_vfio_verify_cancel(hosts):
-    # Ctrl-C ends the wait of the verification, not that of the undo
+    # Ctrl-C ends the wait of the verification, and a second one not that
+    # of the undo
     host = hosts()
     before = host.tree()
-    clock = host.env.monotonic
+    clock, phases = host.env.monotonic, []
 
     def sleep(duration):
         clock.sleep(duration)
-        if len(clock.slept) == 5:
+        phases.append(host.env.phase)
+        if len(phases) in (5, 10):
             host.env.cancel = signal.SIGTERM
-        if len(clock.slept) == 25:
+        if len(phases) == 25:
             host.build.remove("/proc/4242")
 
     host.env.sleep = sleep
     host.env.faults = _Hook("runner:after", _starts_dracut(host), 2, DRACUT)
     host.run(*SETUP, wanted=RESTORED)
-    assert len(clock.slept) == 25
+    assert phases == ["apply"] * 5 + ["undo"] * 20
     assert host.tree() == before
 
 
@@ -2688,22 +2923,29 @@ def test_bluevm_vfio_sweep_nothing_to_do(hosts):
 def test_bluevm_vfio_undo_leftovers(hosts):
     # Rule 6: the temp image of blueVM's own call goes whatever its age. Of
     # those of others the undo removes what is newer than the change and old
-    # enough, and names the rest.
+    # enough, for the kernels in the record, and names the rest. A kernel
+    # whose image has to be built again is in the record by then.
     host = hosts(kernels=(OLDEST, OLD, NEW))
     txid = host.apply(*SETUP)
+    _update(host, NEWEST)
     now = host.env.clock.next + datetime.timedelta(hours=1)
     host.env.clock.hold(now)
     host.build.leftover(OLDEST, 61, now)
+    host.build.leftover(NEWEST, 61, now)
     host.build.leftover(OLD, 59, now)
-    # Older than the change, minus a minute
-    host.build.leftover(NEW, 2 * 3600, now)
+    created = datetime.datetime.fromisoformat(host.record(txid)["created"])
+    host.build.leftover(NEW, (now - created).total_seconds() + 60, now)
+    host.build.kernel(NEWER)
+    _put_image(host.build, NEWER, _plain(NEWER))
+    host.build.leftover(NEWER, 61, now)
     result = host.json("rollback", txid, "--yes")["result"]
     assert host.read(_image(OLDEST) + ".tmp") is None
-    for kver in (OLD, NEW):
+    for kver in (OLD, NEW, NEWER):
         line = "%s.tmp was left by another dracut run; remove it with: %s"
         assert line % (_image(kver), _removes_leftover(kver)) in result["messages"]
         assert host.read(_image(kver) + ".tmp") is not None
-    assert not [line for line in result["messages"] if OLDEST in line]
+    assert not [line for line in result["messages"] if OLDEST in line or NEWEST in line]
+    assert not host.configured(OLDEST, OLD, NEW, NEWER, NEWEST)
 
 
 def test_bluevm_vfio_own_leftover(hosts):
@@ -2742,13 +2984,13 @@ def _busy_after(host, seconds):
 def test_bluevm_vfio_no_image_before(hosts):
     # A kernel without an image gets one; dracut builds it under its own
     # name, so an interrupted build leaves a part of it there, which the
-    # undo removes (rule 4)
-    for modes, status in (((), None), ((None, "timeout-copy"), 6), ((None, "killed"), 6)):
-        host = hosts(prepare=lambda build: build.remove(_image(NEW)))
+    # undo removes (rule 4), or nothing at all, which needs no label
+    for mode in (None, "timeout-copy", "killed", "before"):
+        host = hosts(selinux="enforcing", prepare=lambda build: build.remove(_image(NEW)))
         before = host.tree()
-        host.dracut(*modes)
-        result = host.json(*SETUP, wanted=status or 0)["result"]
-        if status is None:
+        host.dracut(None, mode)
+        result = host.json(*SETUP, wanted=RESTORED if mode else 0)["result"]
+        if mode is None:
             assert host.images(result["txid"]) == {OLD: "applied", NEW: "applied"}
             assert host.configured(OLD, NEW)
             preview = host.run("rollback", "--last", "--dry-run")
@@ -2929,11 +3171,13 @@ def _update(host, kver=NEWER):
 
 def _preview(host, *argv):
     """The changes of a rollback --dry-run as {target: (action, params, summary)}"""
-    plan = host.plan("rollback", *(argv or ("--last",)))
-    return {
+    changes = host.plan("rollback", *(argv or ("--last",)))["changes"]
+    found = {
         change["target"]: (change["action"], change["params"], change["summary"])
-        for change in plan["changes"]
+        for change in changes
     }
+    assert len(found) == len(changes)
+    return found
 
 
 def test_bluevm_vfio_added_after_setup(hosts):
@@ -3022,12 +3266,70 @@ def test_bluevm_vfio_added_after_fails(hosts):
     assert _preview(host, txid)[_image(NEWER)][2].endswith("(installed after the change)")
     # An image that was gone after a failed rename is not there for a backup
     host.dracut("rename")
-    host.run("rollback", txid, "--yes", wanted=INCOMPLETE)
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert "dracut could not build %s: " % _image(NEWER) in " ".join(result["messages"])
     assert host.read(_image(NEWER)) is None
     assert host.read(_image(NEWER) + ".tmp") is None
     host.run("rollback", txid, "--yes")
     assert not host.configured(OLD, NEW, NEWER)
     assert host.images(txid)[NEWER] == "undone"
+
+
+def test_bluevm_vfio_added_after_lost_backup(hosts):
+    # One image cannot come back. The files are back all the same, so that
+    # of the added kernel is built.
+    host = hosts()
+    txid = host.apply(*SETUP)
+    _update(host)
+    host.build.remove(txn.TxStore.txdir(txid) + "/initramfs/%s.img" % NEW)
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert host.images(txid) == {OLD: "undone", NEW: "undo-failed", NEWER: "undone"}
+    assert not host.configured(OLD, NEWER)
+    assert result["manual_steps"] == [
+        "sudo dracut --force %s %s" % (_image(NEW), NEW),
+        "sudo bluevm-host rollback " + txid,
+    ]
+
+
+@pytest.mark.parametrize("command", ["setup-vfio", "remove-vfio"])
+def test_bluevm_vfio_added_after_incomplete(hosts, monkeypatch, command):
+    # dracut says nothing, but the image that it built is not good: nobody
+    # can read it, or it cannot bind the GPU. That is no success, and the
+    # next rollback builds it again.
+    host = hosts()
+    host.run(*SETUP)
+    txid = host.apply(*REMOVE) if command == "remove-vfio" else fakes.txid_dirs(host.env.root)[0]
+    _update(host)
+    if command == "remove-vfio":
+        host.dracut("module")
+        problem = "does not hold"
+    else:
+        problem = "lsinitrd cannot read"
+
+        class Damaging(fakes.FakeDracut):
+            def __call__(self, argv, input_bytes):
+                result = super().__call__(argv, input_bytes)
+                host.build.write(argv[2], b"damaged", mode=0o600)
+                return result
+
+        monkeypatch.setitem(host.env.runner.handlers, "dracut", Damaging(host.env))
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert problem in " ".join(result["messages"])
+    assert host.images(txid)[NEWER] == "undo-failed"
+    monkeypatch.setitem(host.env.runner.handlers, "dracut", fakes.FakeDracut(host.env))
+    host.run("rollback", txid, "--yes")
+    assert host.configured(OLD, NEW, NEWER) == (command == "remove-vfio")
+
+
+def test_bluevm_vfio_added_after_no_image(hosts):
+    # A new kernel whose image nobody has built has nothing to take back
+    host = hosts()
+    txid = host.apply(*SETUP)
+    host.build.kernel(NEWER, image=False)
+    assert _image(NEWER) not in _preview(host, txid)
+    host.run("rollback", txid, "--yes")
+    assert host.images(txid) == {OLD: "undone", NEW: "undone"}
+    assert host.read(_image(NEWER)) is None
 
 
 def test_bluevm_vfio_crash_added_after(hosts):
@@ -3145,18 +3447,37 @@ def test_bluevm_vfio_crash_then_unreadable(hosts):
         assert failed.tree() == before
 
 
-def test_bluevm_vfio_crash_keeps_plain(hosts):
+ANOTHER_VERSION = fakes.FakeImage(
+    OLD, {MODPROBE_CONF: "# another version\n", vfio.FORCE_DRIVERS_CONF: FORCED}
+).to_bytes()
+
+
+@pytest.mark.parametrize("name", ["plain", "version", "added"])
+def test_bluevm_vfio_crash_keeps_plain(hosts, name):
     # No record says why one image had no early binding before remove-vfio,
-    # which stopped before it came to that image: it stays as it is
+    # which stopped before it came to that image: it stays as it is. That
+    # is no reason to keep one with another version of the configuration,
+    # nor that of a kernel which is new, although its date is an old one.
     host = hosts(prepare=lambda build: _by_hand(build, [NEW]))
+    if name == "version":
+        _put_image(host.build, OLD, ANOTHER_VERSION)
     before = host.tree()
     host = _crash(host, REMOVE, "write", path="*/initramfs/%s.img" % OLD)
     [txid] = fakes.txid_dirs(host.env.root)
     assert host.images(txid) == {OLD: "pending", NEW: "pending"}
+    if name == "added":
+        host.build.kernel(NEWER)
+        _put_image(host.build, NEWER, _plain(NEWER))
     host.env.runner.calls.clear()
     host.run("rollback", txid, "--yes")
-    assert host.built() == []
-    assert host.tree() == before
+    assert host.built() == {"plain": [], "version": [OLD], "added": [NEWER]}[name]
+    if name == "plain":
+        assert host.tree() == before
+    elif name == "version":
+        assert host.configured(OLD, NEW)
+    else:
+        assert host.configured(NEW, NEWER)
+        assert host.read(_image(OLD)) == _plain(OLD)
 
 
 def test_bluevm_vfio_crash_then_built_at_once(hosts):
@@ -3209,12 +3530,61 @@ def test_bluevm_vfio_rebuilt_by_others(hosts):
         text = "Rebuild %s for %s (built again since the change)" % (_image(kver), kver)
         assert preview[_image(kver)] == ("update", {"undo": "rebuild"}, text)
     host.env.runner.calls.clear()
+    # No dracut call of blueVM has begun when the files are back
+    building = []
+    host.env.faults = _Hook(
+        "undo:2:after-undo-all",
+        lambda: building.extend(
+            kernel["building"] for kernel in host.record(txid)["steps"][-1]["kernels"]
+        ),
+    )
     host.run("rollback", txid, "--yes")
+    assert building == [False] * 3
     assert host.built() == [OLD]
     assert not host.configured(OLDEST, OLD, NEW)
     assert host.read(_image(NEW)) == _plain(NEW)
     assert host.read(_image(OLDEST)) == _plain("another")
     assert host.images(txid) == {OLDEST: "undone", OLD: "undone", NEW: "undone"}
+
+
+def test_bluevm_vfio_undo_preview_again(hosts):
+    # The preview after a crash in the middle of an undo: one image is back,
+    # the other one is not. The change had no reason to touch the third one.
+    host = hosts(kernels=(OLDEST, OLD, NEW))
+    host.run(*SETUP)
+    for kver in (OLD, NEW):
+        _put_image(host.build, kver, _plain(kver))
+    txid = host.apply(*SETUP)
+    assert host.images(txid) == {OLDEST: "skipped", OLD: "applied", NEW: "applied"}
+    host = _crash(host, ("rollback", txid, "--yes"), "rename", path=_image(OLD))
+    preview = _preview(host, txid)
+    assert _image(OLDEST) not in preview
+    assert preview[_image(OLD)][1]["undo"] == "restore"
+    text = "Already undone: %s" % _image(NEW)
+    assert preview[_image(NEW)] == ("ensure", {"undo": "done"}, text)
+
+
+@pytest.mark.parametrize("built", [False, True])
+def test_bluevm_vfio_undo_unexpected(hosts, built):
+    # An error that nobody thought of, and that has no text: it has a name,
+    # and the other image is taken back all the same
+    host = hosts()
+    txid = host.apply(*SETUP)
+    for kver in (OLD, NEW) if built else ():
+        host.build.write(_image(kver), host.read(_image(kver)) + b" ", mode=0o600)
+
+    def fails():
+        raise RuntimeError
+
+    point, path = ("runner:before", DRACUT) if built else ("open-parent", _image(NEW))
+    host.env.faults = _Hook(point, fails, path=path)
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert "RuntimeError" in " ".join(result["messages"])
+    failed, undone = (OLD, NEW) if built else (NEW, OLD)
+    assert host.images(txid) == {failed: "undo-failed", undone: "undone"}
+    assert (host.configured(failed), host.configured(undone)) == (True, False)
+    host.run("rollback", txid, "--yes")
+    assert not host.configured(OLD, NEW)
 
 
 def test_bluevm_vfio_kernels_removed(hosts):
@@ -3295,14 +3665,17 @@ def test_bluevm_vfio_undo_keeps_fallback(hosts):
         assert again.configured(OLD, NEW)
 
 
-def _setup_removed(hosts):
+def _setup_removed(hosts, image=True, **kwargs):
     """
     A host without a rescue entry after setup-vfio, which left the image of
-    OLD alone, and remove-vfio; with the transaction id of that
+    OLD alone, and remove-vfio; with the transaction id of that. Without
+    ``image`` somebody deleted that image in between.
     """
-    host = hosts(rescue=False)
+    host = hosts(rescue=False, **kwargs)
     host.run(*SETUP)
     host.reboot()
+    if not image:
+        host.build.remove(_image(OLD))
     txid = host.apply(*REMOVE)
     host.reboot()
     return host, txid
@@ -3343,27 +3716,29 @@ BUILT_IMAGES = {
     "command": _with_conf(OLD, "install vfio-pci /usr/sbin/vfio-bind"),
     "damaged": b"damaged",
 }
+NO_MORE = "%s is no fallback any more: its image gets early binding too."
 
 
-@pytest.mark.parametrize("backup", [True, False])
+@pytest.mark.parametrize("backup", ["there", "lost", "never"])
 @pytest.mark.parametrize("name", BUILT_IMAGES)
 def test_bluevm_vfio_undo_way_back_built(hosts, name, backup):
     # Here somebody's image of that kernel gives the card to vfio-pci, or
     # nobody can say. The backup has the one without early binding; when
-    # that is lost too, the preview says that no way back is left.
-    host, txid = _setup_removed(hosts)
+    # that is lost too, or there never was one, the preview says that this
+    # is no way back any more.
+    host, txid = _setup_removed(hosts, image=backup != "never")
     _put_image(host.build, OLD, BUILT_IMAGES[name])
-    if not backup:
+    if backup == "lost":
         host.build.remove(txn.TxStore.txdir(txid) + "/initramfs/%s.img" % OLD)
     undo = _preview(host, txid)[_image(OLD)][1]["undo"]
     notes = _notes(host, "rollback", txid)
     host.run("rollback", txid, "--yes")
-    if backup:
+    if backup == "there":
         assert (undo, notes) == ("restore", ["Restart required."])
         assert host.read(_image(OLD)) == _plain(OLD)
         assert host.configured(NEW)
     else:
-        assert (undo, notes) == ("rebuild", ["Restart required.", NONE_LEFT])
+        assert (undo, notes) == ("rebuild", ["Restart required.", NO_MORE % OLD])
         assert host.configured(OLD, NEW)
 
 
@@ -3390,8 +3765,10 @@ def test_bluevm_vfio_undo_way_back_earlier(hosts):
     assert _titles(host) == [("ok", BOUND), ("info", KERNEL_LEFT % OLD)]
 
 
-def test_bluevm_vfio_undo_way_back_recorded(hosts):
-    # Only the record of this setup-vfio names the kernel that it left alone
+@pytest.mark.parametrize("name", ["plain", "version", *BUILT_IMAGES])
+def test_bluevm_vfio_undo_way_back_recorded(hosts, name):
+    # Only the record of this setup-vfio names the kernel that it left
+    # alone. It has no backup of that image, which somebody built again.
     def prepare(build):
         _by_hand(build, [NEW])
 
@@ -3399,9 +3776,22 @@ def test_bluevm_vfio_undo_way_back_recorded(hosts):
     txid = host.apply(*SETUP)
     assert host.record(txid)["fallback"] == OLDEST
     assert host.images(txid) == {OLD: "applied", NEW: "skipped"}
-    _put_image(host.build, OLDEST, _plain("another"))
-    host.run("rollback", txid, "--yes")
-    assert host.read(_image(OLDEST)) == _plain("another")
+    images = dict(BUILT_IMAGES, plain=_plain("another"), version=ANOTHER_VERSION)
+    _put_image(host.build, OLDEST, images[name])
+    lost = NO_MORE % OLDEST
+    if name in ("plain", "damaged"):
+        # What lsinitrd cannot read is not blueVM's to replace
+        assert lost not in _notes(host, "rollback", txid)
+        host.run("rollback", txid, "--yes", wanted=0 if name == "plain" else INCOMPLETE)
+        assert host.read(_image(OLDEST)) == images[name]
+    else:
+        assert lost in _notes(host, "rollback", txid)
+        host.dracut("before")
+        host.run("rollback", txid, "--yes", wanted=INCOMPLETE)
+        # Now the record has that kernel too
+        assert lost in _notes(host, "rollback", txid)
+        host.run("rollback", txid, "--yes")
+        assert host.configured(OLDEST)
     assert host.read(_image(OLD)) == _plain(OLD)
     assert host.configured(NEW)
 
@@ -3424,6 +3814,22 @@ def test_bluevm_vfio_undo_way_back_all(hosts):
     assert _notes(host, "rollback", txid) == ["Restart required.", BACK_TO_HOST, MANAGED]
     host.run("rollback", txid, "--yes")
     assert not host.configured(OLDEST, OLD, NEW)
+
+
+def test_bluevm_vfio_crash_way_back_lost(hosts):
+    # Here somebody had given that image early binding before the change,
+    # which stopped before it came to it: this undo takes nothing away
+    host = hosts(rescue=False)
+    host.run(*SETUP)
+    host.reboot()
+    _by_somebody(host, OLD)
+    host = _crash(host, REMOVE, "write", path="*/initramfs/%s.img" % OLD)
+    [txid] = [each for each in fakes.txid_dirs(host.env.root) if "remove-vfio" in each]
+    assert _notes(host, "rollback", txid) == []
+    host.env.runner.calls.clear()
+    host.run("rollback", txid, "--yes")
+    assert host.built() == []
+    assert host.configured(OLD, NEW)
 
 
 def test_bluevm_vfio_crash_way_back(hosts):
@@ -3470,12 +3876,16 @@ def test_bluevm_vfio_undo_rerun(hosts):
     again = fakes.FakeImage.read(host.env, _image(NEW))
     again.modules = [*again.modules, "ext4"]
     _put_image(host.build, NEW, again.to_bytes())
+    # One that came with a new kernel, although its date is an old one
+    host.build.kernel(NEWER)
+    _put_image(host.build, NEWER, _plain(NEWER))
+    assert _notes(host, "rollback", txid) == ["Restart required.", NEUTRAL]
     host.env.runner.calls.clear()
     host.run("rollback", txid, "--yes")
     # That of NEW fits already, and the backup of OLDEST is byte for byte
     # what was there before, right or wrong
-    assert host.built() == [OLD]
-    assert host.configured(OLD, NEW)
+    assert host.built() == [OLD, NEWER]
+    assert host.configured(OLD, NEW, NEWER)
     assert host.read(_image(NEW)) == again.to_bytes()
     assert host.read(_image(OLDEST)) == _plain(OLDEST)
     assert host.read(MODPROBE_CONF) == CONFIG
@@ -3589,6 +3999,18 @@ def test_bluevm_vfio_added_after_removed(hosts):
     assert host.built() == []
     assert host.images(txid)[NEWER] == "gone"
 
+    # Or when that has failed: the next one has nothing to say about it
+    host = hosts()
+    txid = host.apply(*SETUP)
+    _update(host)
+    host.dracut("before")
+    host.run("rollback", txid, "--yes", wanted=INCOMPLETE)
+    assert host.images(txid)[NEWER] == "undo-failed"
+    host.build.remove("/boot/vmlinuz-" + NEWER)
+    assert _image(NEWER) not in _preview(host, txid)
+    host.run("rollback", txid, "--yes")
+    assert host.images(txid)[NEWER] == "gone"
+
 
 def test_bluevm_vfio_added_after_files_stay(hosts):
     # Without the restored files dracut would only build early binding
@@ -3610,16 +4032,26 @@ def test_bluevm_vfio_added_after_files_stay(hosts):
     host.env.faults = fakes.FaultPlan()
     host.run("rollback", txid, "--yes")
     assert not host.configured(OLD, NEW, NEWER)
+    # No image waits for them here
+    host = hosts()
+    txid = host.apply(*SETUP)
+    host.env.faults = fakes.FaultPlan().at("open-parent", 1, MODPROBE_CONF)
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert "The configuration files are not back" not in " ".join(result["messages"])
 
 
-def test_bluevm_vfio_undo_one_file(hosts):
+@pytest.mark.parametrize("configured", [False, True])
+def test_bluevm_vfio_undo_one_file(hosts, configured):
     # Before the change there was only the modprobe file. An image that is
     # built from it holds that file, but need not load vfio-pci first.
     host = hosts(prepare=_write(MODPROBE_CONF, CONFIG))
     txid = host.apply(*SETUP)
     _update(host)
-    # Built again by somebody else, the image does not fit the files
-    _put_image(host.build, OLD, _plain("another"))
+    # Built again by somebody else, the image does not fit the files, also
+    # when that was before the second file went
+    again = fakes.FakeImage.read(host.env, _image(OLD))
+    again.modules = [*again.modules, "ext4"]
+    _put_image(host.build, OLD, again.to_bytes() if configured else _plain("another"))
     host.env.runner.calls.clear()
     host.run("rollback", txid, "--yes")
     assert host.built() == [OLD]
@@ -3631,21 +4063,26 @@ def test_bluevm_vfio_undo_one_file(hosts):
     assert host.images(txid) == {OLD: "undone", NEW: "undone"}
 
 
-def test_bluevm_vfio_undo_one_file_foreign(hosts):
-    # The rollback could not build the image, and the user ran its command
-    # while a file with other ids was there, which is gone again
+@pytest.mark.parametrize("how", ["good", "foreign", "damaged"])
+def test_bluevm_vfio_undo_one_file_built(hosts, how):
+    # The rollback could not build the image, and the user ran its command,
+    # perhaps while a file with other ids was there, which is gone again
     host = hosts(prepare=_write(MODPROBE_CONF, CONFIG))
     txid = host.apply(*SETUP)
     _put_image(host.build, OLD, _plain("another"))
     host.dracut("before")
     result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
     assert result["manual_steps"][0] == "sudo dracut --force %s %s" % (_image(OLD), OLD)
-    _foreign("vfio.conf")(host)
+    if how == "foreign":
+        _foreign("vfio.conf")(host)
     _by_somebody(host, OLD)
-    host.build.remove("/etc/modprobe.d/vfio.conf")
+    if how == "foreign":
+        host.build.remove("/etc/modprobe.d/vfio.conf")
+    elif how == "damaged":
+        _put_image(host.build, OLD, b"damaged")
     host.env.runner.calls.clear()
     host.run("rollback", txid, "--yes")
-    assert host.built() == [OLD]
+    assert host.built() == ([] if how == "good" else [OLD])
     image = fakes.FakeImage.read(host.env, _image(OLD))
     assert image.files == {MODPROBE_CONF: CONFIG.decode()}
 
@@ -3674,6 +4111,10 @@ def test_bluevm_vfio_rebuild_falls_back(hosts):
     result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
     assert result["manual_steps"][0] == "sudo dracut --force %s %s" % (_image(NEW), NEW)
     assert host.read(_image(NEW)) == again.to_bytes()
+    # That call of dracut has ended, and the image still has its turn
+    kernel = host.record(txid)["steps"][-1]["kernels"][-1]
+    assert (kernel["kver"], kernel["building"], kernel["regenerate"]) == (NEW, False, True)
+    assert _preview(host, txid)[_image(NEW)][1] == {"undo": "rebuild"}
 
     # Beside another builder not even that is done
     host = hosts()
@@ -3688,6 +4129,21 @@ def test_bluevm_vfio_rebuild_falls_back(hosts):
     host.run("rollback", txid, "--yes")
     assert not host.configured(OLD, NEW)
     assert host.read(_image(NEW) + ".tmp") is None
+
+
+def test_bluevm_vfio_undo_none_before(hosts):
+    # The kernel had no image before the change. blueVM removes its own one,
+    # but not that of somebody else, which follows the files like any other.
+    host = hosts(prepare=_no_image)
+    txid = host.apply(*SETUP)
+    again = fakes.FakeImage.read(host.env, _image(OLD))
+    again.modules = [*again.modules, "ext4"]
+    assert _preview(host, txid)[_image(OLD)][1] == {"undo": "remove"}
+    _put_image(host.build, OLD, again.to_bytes())
+    assert _preview(host, txid)[_image(OLD)][1] == {"undo": "rebuild"}
+    host.run("rollback", txid, "--yes")
+    assert host.built() == [OLD, NEW, OLD]
+    assert not host.configured(OLD, NEW)
 
 
 def test_bluevm_vfio_undo_kernel_vanishes(hosts, monkeypatch):
@@ -3753,6 +4209,14 @@ def test_bluevm_vfio_image_not_a_file(hosts):
     assert "rollback %s --abandon'" % txid in plan["refusals"][0]["advice"]
     details = host.plan("rollback", txid, "--abandon")["changes"][0]["details"]
     assert "  sudo dracut --force %s %s" % (_image(NEW), NEW) in details
+
+    # The change stopped before it came to that image: nothing to replace
+    host = _crash(hosts(), SETUP, "write", path="*/initramfs/%s.img" % OLD)
+    [txid] = fakes.txid_dirs(host.env.root)
+    host.build.remove(_image(NEW))
+    host.build.symlink(_image(NEW), RESCUE_IMAGE)
+    host.run("rollback", txid, "--yes")
+    assert os.path.islink(host.path(_image(NEW)))
 
     host = hosts()
     host.build.remove(_image(NEW))
@@ -4072,10 +4536,35 @@ def test_bluevm_vfio_lost_backup(hosts):
     assert host.configured(OLD, NEW)
 
 
-def test_bluevm_vfio_lost_backup_building(hosts):
+@pytest.mark.parametrize("current", [True, False])
+def test_bluevm_vfio_lost_backup_one_file(hosts, current):
+    # Before the change there was only the modprobe file, perhaps that of
+    # another card. So the image of the change, which loads vfio-pci first,
+    # is not what the restored files give, and that of the user's command is.
+    text = CONFIG if current else CONFIG.replace(b"10de:2482", b"10de:2484")
+    host = hosts(prepare=_write(MODPROBE_CONF, text))
+    txid = host.apply(*SETUP)
+    backup = txn.TxStore.txdir(txid) + "/initramfs/%s.img" % OLD
+    host.build.write(backup, b"damaged", mode=0o600)
+    result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert result["manual_steps"][0] == "sudo dracut --force %s %s" % (_image(OLD), OLD)
+    _by_somebody(host, OLD)
+    host.env.runner.calls.clear()
+    host.run("rollback", txid, "--yes")
+    assert host.built() == []
+    assert host.images(txid) == {OLD: "undone", NEW: "undone"}
+
+
+@pytest.mark.parametrize("own", ["nothing", "ids", "force"])
+def test_bluevm_vfio_lost_backup_building(hosts, own):
     # Here the crash came before the record knew that dracut had ended. So
     # the image counts as blueVM's, until the user's command has built it.
+    # What files of the user put into that one is none of blueVM's business.
     host = _crash(hosts(), SETUP, "runner:after", path=DRACUT)
+    if own == "ids":
+        _foreign("vfio.conf")(host)
+    elif own == "force":
+        host.build.write("/etc/dracut.conf.d/mine.conf", 'force_drivers+=" vfio-pci "\n')
     [txid] = fakes.txid_dirs(host.env.root)
     backup = txn.TxStore.txdir(txid) + "/initramfs/%s.img" % OLD
     host.build.write(backup, b"damaged", mode=0o600)
@@ -4091,7 +4580,8 @@ def test_bluevm_vfio_lost_backup_building(hosts):
     host.run("rollback", txid, "--yes")
     assert host.built() == []
     assert host.images(txid)[OLD] == "undone"
-    assert not host.configured(OLD, NEW)
+    assert MODPROBE_CONF not in fakes.FakeImage.read(host.env, _image(OLD)).files
+    assert not host.configured(NEW)
 
 
 @pytest.mark.parametrize("command", ["setup-vfio", "remove-vfio"])
@@ -4108,15 +4598,18 @@ def test_bluevm_vfio_abandon(hosts, monkeypatch, command):
     host.build.mkdir("/var/tmp/dracut.dwO9tQp.old")
     host.build.write("/var/tmp/dracut.d123456", "")
     host.build.mkdir("/var/tmp/dracut.d654321", 0o700)
+    # Nor one that is gone when blueVM looks at it
+    host.build.mkdir("/var/tmp/dracut.dzzzzzz", 0o700)
     lstat = host.env.hostfs.lstat
 
-    def with_other_user(path):
-        found = lstat(path)
-        if path != "/var/tmp/dracut.d654321":
-            return found
-        return os.stat_result((*found[:4], found.st_uid + 1, *found[5:]))
+    def with_others(path):
+        if path == "/var/tmp/dracut.dzzzzzz":
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), path)
+        if path == "/var/tmp/dracut.d654321":
+            return _lstat_as_other(lstat, path)
+        return lstat(path)
 
-    monkeypatch.setattr(host.env.hostfs, "lstat", with_other_user)
+    monkeypatch.setattr(host.env.hostfs, "lstat", with_others)
     [txid] = fakes.txid_dirs(host.env.root)
     leftover = _image(NEW) + ".tmp"
     plan = host.plan("rollback", txid, "--abandon")
@@ -4130,7 +4623,16 @@ def test_bluevm_vfio_abandon(hosts, monkeypatch, command):
         "sudo cp -T %s %s && sudo restorecon %s" % (backup, _image(OLD), _image(OLD)),
         "pgrep -x dracut || sudo rm -rf /var/tmp/dracut.dwO9tQp",
     ]
-    assert "%s: applying" % NEW in details
+    # What each image is now, and what the record says about it
+    now = [txn.state_text(host.env.writer.state(_image(kver)).to_json()) for kver in (OLD, NEW)]
+    states = {}
+    for kver, status in ((OLD, "applied"), (NEW, "applying")):
+        at = details.index("%s: %s" % (kver, status)) + 1
+        states[kver] = [line.split(": ", 1) for line in details[at : at + 3]]
+    assert [state[0] for state in states.values()] == [["Now", text] for text in now]
+    assert states[OLD][2] == ["After the change", now[0]]
+    assert hashlib.sha256(_plain(OLD)).hexdigest() in states[OLD][1][1]
+    assert states[NEW][1:] == [["Before the change", now[1]], ["After the change", "not recorded"]]
     host.run("rollback", txid, "--abandon", "--yes")
     assert host.read(leftover) is not None
     assert host.read(MODPROBE_CONF) == CONFIG
@@ -4373,18 +4875,37 @@ def test_bluevm_vfio_remove_beside_others(hosts):
     host.run("rollback", invalid, "--abandon", "--yes")
     host.run(*REMOVE)
     assert not host.configured(OLD, NEW)
-    # Such a record counts also when the files and images look finished
-    for argv, prepare, operation in (
-        (SETUP, _by_hand, vfio.setup_vfio_operation()),
-        (REMOVE, None, vfio.remove_vfio_operation()),
-    ):
-        host = hosts(prepare=prepare)
+
+
+@pytest.mark.parametrize("argv", [SETUP, REMOVE])
+def test_bluevm_vfio_satisfied(hosts, argv):
+    # Only root can say that nothing is left to do. A record that is not
+    # finished counts also when the files and images look finished, and so
+    # does every refusal.
+    setup = argv == SETUP
+    operation = vfio.setup_vfio_operation() if setup else vfio.remove_vfio_operation()
+
+    def satisfied(host):
         args = types.SimpleNamespace(gpu=None)
-        assert operation.plan(operation.inspect(host.env, args), args).satisfied
-        assert host.run(*argv).startswith(NOTHING)
-        _invalid(host, "setup-vfio")
-        assert not operation.plan(operation.inspect(host.env, args), args).satisfied
-        assert _refused(host, argv) == ["record-invalid"]
+        return operation.plan(operation.inspect(host.env, args), args).satisfied
+
+    host = hosts(prepare=_by_hand if setup else None)
+    assert satisfied(host)
+    assert not satisfied(host.user())
+    plan = host.plan(argv[0])
+    assert (plan["backup_bytes"], plan["reboot_required"]) == (0, False)
+    assert host.run(*argv).startswith(NOTHING)
+    host.build.write("/proc/77/comm", "dracut\n")
+    assert not satisfied(host)
+    assert _refused(host, argv) == ["package-manager"]
+    host.build.remove("/proc/77")
+    _invalid(host, "setup-vfio")
+    assert not satisfied(host)
+    assert _refused(host, argv) == ["record-invalid"]
+    # A normal user does not see either that there is no image to look into
+    host = hosts(prepare=lambda build: [build.remove(_image(kver)) for kver in (OLD, NEW)])
+    assert satisfied(host) == (not setup)
+    assert not satisfied(host.user())
 
 
 @pytest.mark.parametrize("rollback_first", [True, False])
@@ -4498,9 +5019,19 @@ def test_bluevm_vfio_record_validation(hosts):
     more = _with(record, ("kernels",), record["steps"][-1]["kernels"] + [added.to_json()])
     assert "what was there before" in _why_invalid(more)
 
-    # What the engine writes on its way there and back
+    # What the engine writes on its way there and back, also while dracut
+    # builds the image of that kernel
+    building = _with(more, ("kernels", -1, "building"), True)
     for status in ("undoing", "undo-failed", "undone"):
         assert _why_invalid(_with(more, ("status",), status)) is None
+        assert _why_invalid(_with(building, ("status",), status)) is None
+    # Only the undo builds the image of a kernel without its "before", and
+    # an image that dracut may have replaced has a backup
+    unasked = _with(_with(building, ("status",), "undoing"), ("kernels", -1, "regenerate"), False)
+    assert "what its image was before" in _why_invalid(unasked)
+    lost = _with(_with(record, KERNEL + ("status",), "undo-failed"), KERNEL + ("backup",), None)
+    assert _why_invalid(lost) is None
+    assert "no backup" in _why_invalid(_with(lost, KERNEL + ("building",), True))
     fresh = vfio.KernelBuild(OLD)
     pending = _with(_with(record, ("kernels",), [fresh.to_json()]), ("others",), None)
     assert _why_invalid(_with(pending, ("status",), "pending")) is None
@@ -4848,6 +5379,13 @@ CAUSES = {
         DIAGNOSE,
         DIAGNOSE + TEST_IMAGE,
     ),
+    # Only GRUB passes BOOT_IMAGE=, and nothing else names the kernel
+    "other-boot-loader": (
+        lambda host: host.build.cmdline("initrd=/vmlinuz-0-rescue-1 ro quiet"),
+        UNKNOWN_CAUSE,
+        DIAGNOSE,
+        DIAGNOSE + TEST_IMAGE,
+    ),
     "foreign-earlier": (_foreign("a.conf"), UNKNOWN_CAUSE, DIAGNOSE, DIAGNOSE + TEST_IMAGE),
     "foreign-same": (
         _foreign("zz.conf", "options vfio-pci ids=10de:228B,10de:2482,8086:1533\n"),
@@ -4876,7 +5414,7 @@ def test_bluevm_vfio_binding_causes(hosts, name, driver):
         assert NO_RECORD not in lines
         assert lines[-1].startswith(NO_DETACH)
         if text is not None:
-            assert text in lines[-2]
+            assert lines[-2] == text if text.endswith(".") else text in lines[-2]
         elif each is host:
             assert lines[-2] == (
                 "%(image)s does not hold /etc/modprobe.d/bluevm-vfio.conf. %(image)s does not "
@@ -4885,6 +5423,17 @@ def test_bluevm_vfio_binding_causes(hosts, name, driver):
             )
         else:
             assert lines[-2] == UNKNOWN_CAUSE
+
+
+def test_bluevm_vfio_binding_running_unknown(hosts):
+    # Without the version of the running kernel nothing is said about it
+    host = _set_up(hosts, kernels=(NEW,), rescue=False)
+    host.build.write("/proc/sys/kernel/osrelease", "-not a version\n")
+    _take_away(host)
+    for each, advice in zip(host.both(), (DIAGNOSE, DIAGNOSE + TEST_IMAGE)):
+        item = each.binding()
+        assert item["detail"].splitlines()[-2] == UNKNOWN_CAUSE
+        assert item["advice"] == advice
 
 
 def _by_somebody(host, *kernels):
@@ -5098,6 +5647,11 @@ def test_bluevm_vfio_binding_first_cause(hosts):
     assert "vfio.conf, line 1" in host.binding()["detail"].splitlines()[-2]
     _add_argument(host, "module_blacklist=vfio_pci")
     assert host.binding()["detail"].splitlines()[-2] == BLACKLISTED
+    # A second line that names the same devices replaces nothing
+    host = _set_up(hosts)
+    _take_away(host)
+    _foreign("vfio.conf", "options vfio-pci ids=10de:228b,10de:2482\n")(host)
+    assert host.binding()["detail"].splitlines()[-2] == UNKNOWN_CAUSE
 
 
 def test_bluevm_vfio_binding_fallback_booted(hosts):
@@ -5262,19 +5816,19 @@ def test_bluevm_vfio_binding_unfinished(hosts, command):
     else:
         host = _crashed_remove(_set_up(hosts))
     [txid] = [txid for txid in fakes.txid_dirs(host.env.root) if command in txid]
-    # Other causes do not count now
+    # Other causes do not count now, nor does the record of another change
     _add_argument(host, "module_blacklist=vfio_pci")
     _foreign("vfio.conf")(host)
+    other = _invalid(host, "setup-iommu")
+    _write_journal(host)
     for each in host.both():
         [item] = each.checks()
         assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
-        problems = [
-            result
-            for result in each.checks("setup-transactions")
-            if result["status"] == "error" and txid in result["advice"]
-        ]
-        [problem] = problems
+        results = {result["title"]: result for result in each.checks("setup-transactions")}
+        [problem] = [result for title, result in results.items() if txid in title]
+        [second] = [result for title, result in results.items() if other in title]
         assert problem["detail"] in item["detail"]
+        assert second["detail"] not in item["detail"]
         assert item["action"] == problem["action"] == "rollback"
         first = (
             ""
@@ -5291,7 +5845,14 @@ def test_bluevm_vfio_binding_unfinished(hosts, command):
         assert _titles(each) == [("ok", BOUND)]
 
 
-def test_bluevm_vfio_binding_invalid(hosts):
+def _write_journal(host):
+    """What the next command that changes the host does first"""
+    store = txn.TxStore(host.env)
+    with store.lock():
+        store.reconcile()
+
+
+def test_bluevm_vfio_binding_invalid(hosts, monkeypatch):
     # R6-T-05: an unreadable record. A normal user knows it only after root
     # has written the journal again (R7-T-07).
     host = hosts()
@@ -5300,14 +5861,16 @@ def test_bluevm_vfio_binding_invalid(hosts):
     assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
     assert "sudo bluevm-host rollback %s --abandon" % txid in item["advice"]
     assert item["action"] is None
-    store = txn.TxStore(host.env)
-    with store.lock():
-        store.reconcile()
+    _write_journal(host)
     [item] = host.user().checks()
     assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
-    assert item["advice"].startswith("Run 'sudo bluevm-host check' first: ")
+    ask_root = "Run 'sudo bluevm-host check' first: it reads the record itself."
+    assert item["advice"].startswith(ask_root + " ")
     assert "sudo bluevm-host rollback %s --abandon" % txid in item["advice"]
     assert item["action"] is None
+    # When the journal changes between the two looks, this is all there is
+    monkeypatch.setattr(vfio.txncmd, "check_transactions", lambda _env, _conn: [])
+    assert host.user().binding()["advice"] == ask_root
 
 
 def test_bluevm_vfio_binding_journal_behind(hosts):
@@ -5445,32 +6008,62 @@ def test_bluevm_vfio_binding_default_with_image(hosts):
         assert ("warning", STAYS) not in _titles(host)
 
 
-@pytest.mark.parametrize("how", ["default-index", "info", "no-entry"])
-def test_bluevm_vfio_binding_default_unknown(hosts, how):
+@pytest.mark.parametrize(
+    ("how", "reason"),
+    [
+        ("default-index", ".*grubby --default-index.*"),
+        ("info", ".*grubby --info=ALL.*"),
+        ("no-entry", "the saved default entry names no boot entry"),
+    ],
+)
+def test_bluevm_vfio_binding_default_unknown(hosts, how, reason):
     # R6-H-02, R7-T-04: root says so in the two states where the next start
     # matters
+    start = "The default boot entry could not be read "
+    line = start + r"\(" + reason + r"\); check 'sudo grubby --default-index'\."
+
+    def told():
+        """Whether root is told, and a normal user"""
+        found = []
+        for each in host.both():
+            lines = [text for text in each.binding()["detail"].splitlines() if start in text]
+            found.append(bool(lines))
+            assert all(re.fullmatch(line, text) for text in lines), lines
+        return found
+
     host = hosts()
     host.run(*SETUP)
+    assert _titles(host)[0] == ("warning", PENDING)
+    assert told() == [False, False]
     if how == "no-entry":
         host.build.default_entry(NEWER)
     else:
         fakes.FakeGrubby(host.env).script(fail=[how])
-    line = r"The default boot entry could not be read \(.+\); check 'sudo grubby --default-index'\."
-
-    def told():
-        """Whether root is told, and a normal user"""
-        details = [each.binding()["detail"] for each in host.both()]
-        return [re.search("(?m)^" + line + "$", detail) is not None for detail in details]
-
     assert _titles(host)[0] == ("warning", PENDING)
     assert told() == [True, False]
     host.reboot()
-    assert _titles(host)[0] == ("ok", BOUND)
+    # Nor does anybody know then that the rescue entry is gone
+    assert _titles(host) == [("ok", BOUND), ("info", RESCUE_LEFT)]
     assert told() == [False, False]
     _take_away(host)
     assert _titles(host)[0] == ("error", NO_EFFECT % "nouveau")
     assert told() == [True, False]
     assert host.binding()["advice"] == DIAGNOSE
+
+
+def test_bluevm_vfio_binding_default_bare(hosts, monkeypatch):
+    # grubby need not print a kernel or arguments for the default entry
+    host = _set_up(hosts)
+    look = hostinspect.boot_snapshot
+
+    def without(env):
+        boot = look(env)
+        [entry] = [each for each in boot.entries if each.index == boot.default_index]
+        entry.kernel = entry.args = None
+        return boot
+
+    monkeypatch.setattr(hostinspect, "boot_snapshot", without)
+    assert _titles(host) == [("ok", BOUND), ("info", RESCUE_LEFT)]
 
 
 # The way back
@@ -5480,6 +6073,12 @@ NO_FALLBACK = {
     "rescue-image": (
         True,
         lambda host: host.build.remove(RESCUE_IMAGE),
+        "The rescue entry has no initramfs image any more.",
+        True,
+    ),
+    "rescue-kernel": (
+        True,
+        lambda host: host.build.remove("/boot/vmlinuz-0-rescue-" + fakes.MACHINE_ID),
         "The rescue entry has no initramfs image any more.",
         True,
     ),
@@ -5578,6 +6177,10 @@ def test_bluevm_vfio_binding_fallback_recorded(hosts):
     host.build.remove(txn.STATE_DIR)
     for each in host.both():
         assert _titles(each) == [("ok", BOUND), ("info", RESCUE_LEFT)]
+    # Then a rescue kernel without an image was never the fallback
+    host.build.remove(RESCUE_IMAGE)
+    for each in host.both():
+        assert each.checks()[-1]["detail"] == text
 
 
 KEEPS_DISPLAY = "When it is started, the display function of 0000:01:00.0 keeps its host driver."
@@ -5732,8 +6335,8 @@ def test_bluevm_vfio_binding_foreign_config(hosts):
         assert _titles(each) == [("error", BOUND)]
         item = each.binding()
         assert MODPROBE_CONF + " was not written by bluevm-host." in item["detail"]
-        assert item["advice"].startswith(advice)
         assert item["action"] is None
+    assert host.binding()["advice"] == advice
     assert host.user().binding()["advice"] == (
         advice + " 'sudo bluevm-host check' can read every file."
     )
@@ -5830,6 +6433,7 @@ def test_bluevm_vfio_binding_host_card(hosts):
     host.build.remove("/sys/class/drm/card1-DP-1")
     host.build.drm_connector("card1", "DP-1", "connected", RTX)
     assert [item["status"] for item in host.checks()] == ["error", "error"]
+
     # Nor with no monitor on any card, only the picture of the firmware
     host = hosts(prepare=two)
     host.build.remove("/sys/class/drm/card2-DP-1")
@@ -5985,28 +6589,35 @@ def test_bluevm_vfio_selinux(hosts):
     assert not host.configured(OLD, NEW)
 
 
-def test_bluevm_vfio_selinux_undo(hosts):
+@pytest.mark.parametrize("known", [True, False])
+def test_bluevm_vfio_selinux_interrupted(hosts, monkeypatch, known):
     # The undo puts the image back and is interrupted before its label is
-    # right: the next one corrects that, although the content is the old one
+    # right: the next one corrects that, although the content is the old
+    # one. Two labels that nobody can read are not equal for that.
     host = hosts(selinux="enforcing")
     before = host.tree()
     host.dracut(None, "sync")
     restorecon = "/usr/bin/restorecon " + _image(NEW)
-    host = _crash(host, SETUP, "runner:before", path=restorecon)
-    [txid] = fakes.txid_dirs(host.env.root)
-    assert host.read(_image(NEW)) == _plain(NEW)
-    fakes.FakeRestorecon.mislabel(host.env, _image(NEW))
-    host.run("rollback", txid, "--yes")
+    with monkeypatch.context() as patch:
+        if not known:
+            patch.setattr(type(host.env.labeler), "context", lambda _self, _path: None)
+        host = _crash(host, SETUP, "runner:before", path=restorecon)
+        [txid] = fakes.txid_dirs(host.env.root)
+        assert host.read(_image(NEW)) == _plain(NEW)
+        fakes.FakeRestorecon.mislabel(host.env, _image(NEW))
+        host.run("rollback", txid, "--yes")
     assert host.tree() == before
     label = fakes.FakeRestorecon.policy_label(_image(NEW))
     assert host.env.writer.state(_image(NEW)).context == label
 
+
+def test_bluevm_vfio_selinux_undo(hosts):
     # dracut failed before it touched the image: whatever label that has is
     # the one from before the change
     host = hosts(selinux="enforcing")
-    fakes.FakeRestorecon.mislabel(host.env, _image(NEW), sticky=True)
+    fakes.FakeRestorecon.mislabel(host.env, _image(NEW))
     wrong = host.env.writer.state(_image(NEW)).context
-    assert wrong != label
+    assert wrong != fakes.FakeRestorecon.policy_label(_image(NEW))
     host.dracut(None, "before")
     host.run(*SETUP, wanted=RESTORED)
     assert host.env.writer.state(_image(NEW)).context == wrong
@@ -6025,8 +6636,27 @@ def test_bluevm_vfio_selinux_undo(hosts):
     host.run(*SETUP)
     _put_image(host.build, OLD, _plain(OLD))
     txid = host.apply(*SETUP)
-    fakes.FakeRestorecon.mislabel(host.env, _image(NEW), sticky=True)
+    fakes.FakeRestorecon.mislabel(host.env, _image(NEW))
+    wrong = host.env.writer.state(_image(NEW)).context
     host.run("rollback", txid, "--yes")
+    assert host.env.writer.state(_image(NEW)).context == wrong
+
+    # So does one that somebody else built and that stays
+    host, txid = _setup_removed(hosts, selinux="enforcing")
+    _put_image(host.build, OLD, _plain("another"))
+    fakes.FakeRestorecon.mislabel(host.env, _image(OLD))
+    host.run("rollback", txid, "--yes")
+    assert host.read(_image(OLD)) == _plain("another")
+    assert host.env.writer.state(_image(OLD)).context == wrong
+
+
+def test_bluevm_vfio_no_selinux(hosts):
+    # Without SELinux there need not be a restorecon either
+    host = hosts(prepare=lambda build: build.remove("/usr/bin/restorecon"))
+    before = host.tree()
+    host.run(*SETUP)
+    host.run(*UNDO)
+    assert host.tree() == before
 
 
 #########################
