@@ -1937,6 +1937,7 @@ class _RandomHost:
     def undo(self, calm=False):
         txid, before = self.changes[-1]
         was = fakes.record_state(self.env.root, txid)
+        listed = fakes.journal_states(self.env).get(txid)
         now = fakes.host_tree(self.env.root)
         code = self._run(["rollback", txid, "--yes"], calm)
         state = fakes.record_state(self.env.root, txid)
@@ -1948,7 +1949,10 @@ class _RandomHost:
             assert fakes.host_tree(self.env.root) == before
             self.changes.pop()
         elif state == "applied":
-            assert code in (hostcli.EXIT_ERROR, fakes.CRASHED)
+            # After a crash between the two writes the journal is one state
+            # behind, and the first rollback only corrects it (S10-02)
+            corrected = (hostcli.EXIT_PLAN_CHANGED,) if listed in txn.OPEN_STATES else ()
+            assert code in (hostcli.EXIT_ERROR, fakes.CRASHED, *corrected)
             assert fakes.host_tree(self.env.root) == now
         else:
             assert state in txn.OPEN_STATES

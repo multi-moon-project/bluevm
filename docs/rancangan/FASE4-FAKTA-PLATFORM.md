@@ -1376,8 +1376,9 @@ the reloads also with 262-3)
 On 23 Dec 2026 two agents ran the finished `bluevm-host` and the application in Fedora 45 VMs with SELinux enforcing and
 Secure Boot on, one as the owner with the checklist of the design (section 14, parts A to F), one in the windows of
 virt-manager. The card was an emulated PCI device with two functions behind an emulated AMD IOMMU, and a script stood in for
-Windows. A second agent confirmed the findings about the application in another VM. This says nothing about the RTX, the
-monitor or GNOME.
+Windows. A second agent confirmed the findings about the application in another VM. Two more agents tried what can go
+wrong with `setup-vfio`: power cuts, a full and a read-only /boot, removed kernels and odd configuration files (F9.44 to
+F9.49). All this says nothing about the RTX, the monitor or GNOME.
 
 **F9.37 The rescue entry dies with the kernel it was made from.** (high; VM)
 - `/boot/vmlinuz-0-rescue-<machine-id>` is a copy of the kernel that was installed first, and its image works only with
@@ -1386,8 +1387,12 @@ monitor or GNOME.
   login, and Enter only repeats it.
 - With Fedora's limit of three kernels this comes with the third kernel update on a PC that has one kernel.
 - The version is in the header of the file, which every user can read (`file /boot/vmlinuz-0-rescue-*`).
+- A new one: remove `/boot/vmlinuz-0-rescue-*`, `/boot/initramfs-0-rescue-*.img` and the entry `*-0-rescue.conf`, then
+  `kernel-install add` for the running kernel. 51-dracut-rescue.install then makes the three files. Tried as root and with
+  sudo; 135 s on a busy PC, and the image of the running kernel is built again too. It needs no restart before it.
 - `module_blacklist=vfio_pci`, typed at the normal entry, works all the same.
-- Evidence: `owner.20261223-002225.txt` line 3938 to 3998; `screen2.png`, `screen3.png` of that run.
+- Evidence: `owner.20261223-002225.txt` line 3938 to 3998; `screen2.png`, `screen3.png` of that run;
+  `drills.20261222-214814.txt`, lines 9592 (drill K4) and 16564 (K6); `confirm-b.20261223-042040.txt` line 66.
 
 **F9.38 Interrupt remapping can be off although the IOMMU groups are there.** (high; VM, and the kernel source)
 - VFIO then refuses every device: "vfio_iommu_type1_attach_group: No interrupt remapping support" in the kernel log, and
@@ -1440,6 +1445,25 @@ monitor or GNOME.
 - Evidence for F9.39 to F9.43: the transcripts of both runs, kept outside this repository (`transcripts/owner.*`,
   `transcripts/gui*`).
 
+**F9.44 GRUB reads /boot without the journal.** (high for ext4; VM)
+- An fsync of a file and of its directory is durable in the journal of ext4. The kernel replays the journal after a power
+  cut; GRUB does not, and looks for the file where the directory and the inode on the disk still say.
+- With one kernel, a reset right after a rollback started the replaced image once more (drill J1). With two kernels the
+  default entry ended in a kernel panic, "VFS: Unable to mount root fs on unknown-block(0,0)", or waited without end at
+  the logo, at every start, until another entry was started once, because the kernel replays the journal then (J3, J4, J5):
+  the image that was copied second had got the inode and the first blocks of the one that was replaced first.
+- 40 s and 60 s after the rollback a reset did no harm (J2, J1b). But in another VM GRUB still saw the old file 47 s and
+  62 s after the rename, so no time is safe.
+- `fsfreeze -f /boot; fsfreeze -u /boot` after the same rollback, and a reset at once: the default entry starts (J6). On
+  ext4 `sync -f /boot`, a syncfs(), brings GRUB's view up to date at once as well, also with a reset right after it. xfs
+  writes only its log then, so it needs the freeze (known from its source, not tried).
+- grubby neither syncs nor freezes: `iommu=pt` was still there for one start after its rollback (J7).
+- dracut knows it. On a booted system it runs `sync` for the new image and then `fsfreeze` twice, unless the image is on
+  the root file system: "use fsfreeze only if we're not writing to /".
+- Evidence: `drills.20261222-214814.txt`, lines 3483 (J1), 3706 (J1b), 4868 (J3), 5264 (J4), 5552 (J5), 10576 (J6) and 16310
+  (J7); `drills.20261223-033553.txt` from line 63; `confirm-b.20261223-050514.txt`; /usr/bin/dracut:3566-3610.
+- Design: freeze and thaw /boot after each image and after each grubby call, before anything else is written there.
+
 **F9.45 What a change that is cut off leaves behind.** (high; VM, 63 trials with `setup-vfio`, `remove-vfio` and `rollback`)
 - Ctrl-C, SIGTERM, SIGQUIT and a closed terminal while dracut works: exit 6, and everything is as before. The same signals
   during a rollback do not stop it: it finishes.
@@ -1483,6 +1507,27 @@ monitor or GNOME.
 - Evidence for F9.45 to F9.47: the transcripts of the drills and of the agent that repeated them, kept outside this
   repository (`transcripts/drills*`, `transcripts/confirm*`).
 
+**F9.48 dracut leaves out what omit_drivers names, whatever needs it.** (high; VM)
+- With `omit_drivers+=" vfio "` in a file of /etc/dracut.conf.d an image got vfio-pci, vfio-pci-core, iommufd, irqbypass and
+  nouveau but not vfio, and dracut exited with 0. At the start vfio-pci failed with "Unknown symbol in module", and nouveau
+  took the card.
+- The line of vfio-pci in /lib/modules/<version>/modules.dep names what it needs: vfio-pci-core, vfio, iommufd and irqbypass
+  with kernel 7.2.11.
+- dracut turns every "-" of the list into "_" and takes each word as a regular expression for the whole name of a module.
+  A word that force_drivers, add_drivers or drivers names too is not left out.
+- Evidence: `confirm.20261223-042655.txt`; `drills.20261222-214814.txt` line 19074 (E3c); /usr/bin/dracut:2090-2102.
+- Design: look for all of these modules in the image, and name the file with the word.
+
+**F9.49 A full or read-only /boot.** (high; VM; the last point only from the kernel's source)
+- Root can use the blocks that ext4 reserves. A rollback worked with 61 MiB "available" in `df` (drill D3) and failed only
+  with 60 MiB left for root as well (D3c).
+- With /boot remounted read-only a rollback had removed both configuration files before it failed at the image, and the
+  commands that it printed could not work either (D4).
+- Since Linux 6.12 ext4 does not turn read-only after an error in a way that statvfs() shows; since 6.15 the mount options
+  have the word `emergency_ro` then.
+- Evidence: `drills.20261222-214814.txt`, lines 7417 (D3), 15318 (D3c) and 11954 (D4); fs/ext4/super.c of Linux.
+- Design: look before the first change, count what root can use, and read the mount options.
+
 ### What stays open
 
 - **Needs root or a restart on the reference PC:** its real boot entries, grubenv and grub.cfg, unified kernel images,
@@ -1493,9 +1538,9 @@ monitor or GNOME.
 - **Needs a desktop in daily use:** 12288 huge pages after long uptime with PSI, zram and oomd events; which program
   holds the nouveau node; GNOME's password dialog; a logout while the helper works.
 - **Not checked by anyone yet:** SELinux labels of the boot files after grubby; suspend while the inhibitor is held;
-  more than one NUMA node; ostree and a real run of sdubby; BIOS starts and /boot on btrfs; a power cut in the middle
-  of a grubby call; dracut's fsfreeze of /boot (only read); package scripts of a libvirt or selinux-policy update; a
-  guest that shuts itself down, and migration.
+  more than one NUMA node; ostree and a real run of sdubby; BIOS starts, and /boot on btrfs or xfs; a power cut in the
+  middle of a grubby call, and one of a real disk, which can lose more than the disk of a VM; package scripts of a
+  libvirt or selinux-policy update; a guest that shuts itself down, and migration.
 
 ---------------------------------------------------------------------------------------------------
 

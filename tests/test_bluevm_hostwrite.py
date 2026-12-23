@@ -15,14 +15,18 @@ every path component (section 5.2 of docs/rancangan/FASE4-BLUEVM-HOST.md).
 import contextlib
 import errno
 import hashlib
+import logging
 import os
+import signal
 import stat
+import threading
 import types
 
 import pytest
 
 from tests import bluevm_fakes as fakes
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
+from virtinst import log
 from virtinst.bluevm import hostrun, hostwrite, txn
 from virtinst.bluevm.hostwrite import FileState, HostWriteError
 
@@ -52,7 +56,13 @@ POINTS = (
     "verify",
 )
 # From here on the new file is in place
-RENAMED = ("fsync-dir", "label", "verify")
+RENAMED = ("fsync-dir", "freeze", "thaw", "thawed", "label", "verify")
+# A write below /boot ends on a file system without anything in its journal
+BOOT_POINTS = POINTS[:-2] + ("freeze", "thaw", "thawed") + POINTS[-2:]
+PATH_POINTS = [(path, point) for path in (VFIO, HOOK) for point in POINTS]
+PATH_POINTS += [(IMAGE, point) for point in BOOT_POINTS]
+ENTRIES = "/boot/loader/entries"
+FakeFilesystems = fakes.FakeFilesystems
 
 
 def _env(tmp_path, selinux="enforcing", **kwargs):
@@ -465,8 +475,7 @@ def _in_the_way(build):
 
 
 @pytest.mark.parametrize("copy", [False, True])
-@pytest.mark.parametrize("point", POINTS)
-@pytest.mark.parametrize("path", [VFIO, HOOK])
+@pytest.mark.parametrize(("path", "point"), PATH_POINTS)
 def test_bluevm_hostwrite_fault(tmp_path, path, point, copy):
     # An exception at any point: no temp file, and either the old file or
     # the new one, which the undo of the step replaces by the old one
@@ -484,6 +493,7 @@ def test_bluevm_hostwrite_fault(tmp_path, path, point, copy):
     done = point in RENAMED
     assert _read(build, path) == (NEW if done else OLD)
     assert _mode(build, path) == (0o755 if done else 0o600)
+    assert env.filesystems.frozen == set()
     build.write(BACKUP, OLD, 0o600)
     step.undo(env, TXDIR)
     assert step.verify_undone(env) == []
@@ -492,8 +502,7 @@ def test_bluevm_hostwrite_fault(tmp_path, path, point, copy):
 
 
 @pytest.mark.parametrize("copy", [False, True])
-@pytest.mark.parametrize("point", POINTS)
-@pytest.mark.parametrize("path", [VFIO, HOOK])
+@pytest.mark.parametrize(("path", "point"), PATH_POINTS)
 def test_bluevm_hostwrite_crash(tmp_path, path, point, copy):
     # A crash at any point: the undo in the frozen copy gives the old file
     # and removes the temp file that the crash left
@@ -1077,6 +1086,285 @@ def test_bluevm_hostwrite_sync(tmp_path, monkeypatch):
             env.writer.sync(path)
 
 
+##########################
+# Freeze and thaw /boot  #
+##########################
+
+FROZEN = [("freeze", "/boot"), ("thaw", "/boot")]
+
+
+def _points(env, action):
+    """The fault points that ``action`` passes, without those of commands"""
+    env.faults.record = True
+    env.faults.passed.clear()
+    action()
+    passed = [item for item in env.faults.passed if not item["point"].startswith("runner")]
+    return [(item["point"], item["path"]) for item in passed]
+
+
+def _boot_env(tmp_path, **kwargs):
+    env, build = _env(tmp_path, **kwargs)
+    build.mkdir(ENTRIES, 0o700)
+    build.write(IMAGE, OLD, 0o600)
+    build.write(BACKUP, NEW, 0o600)
+    return env, build
+
+
+def test_bluevm_hostwrite_boot_points(tmp_path):
+    # GRUB does not replay the journal: every image that blueVM puts in
+    # place or removes is followed by a freeze, before anything else is
+    # written. Nothing outside of /boot is.
+    env, build = _boot_env(tmp_path)
+    calls = env.filesystems.calls
+    for copy in (False, True):
+        calls.clear()
+        points = _points(env, lambda copy=copy: _change(env, IMAGE, copy))
+        assert points == [(point, IMAGE) for point in BOOT_POINTS]
+        assert calls == FROZEN
+    for path in (IMAGE, IMAGE + ".tmp"):
+        build.write(path, OLD)
+        calls.clear()
+        points = _points(env, lambda path=path: env.writer.remove(path))
+        assert points == [
+            (point, path) for point in ("open-parent", "fsync-dir", "freeze", "thaw", "thawed")
+        ]
+        assert calls == FROZEN
+    # A frozen /boot has the new file, not the temp file
+    seen = []
+    freeze = env.filesystems.freeze
+    env.filesystems.freeze = lambda fd: seen.append(_names(build, "/boot")) or freeze(fd)
+    env.writer.atomic_write(IMAGE, NEW, 0o600)
+    assert seen == [[os.path.basename(IMAGE), "loader"]]
+    # What was changed below /boot by another program
+    calls.clear()
+    env.active_step = None
+    points = _points(env, lambda: env.writer.settle(ENTRIES))
+    assert points == [(point, ENTRIES) for point in ("freeze", "thaw", "thawed")]
+    assert calls == [("freeze", ENTRIES), ("thaw", ENTRIES)]
+    env.active_step = "a step"
+    calls.clear()
+    build.write(IMAGE, OLD)
+    env.writer.sync(IMAGE)
+    for path in (VFIO, HOOK, BACKUP):
+        _change(env, path, True)
+        env.writer.remove(path)
+        build.write(BACKUP, NEW, 0o600)
+    assert calls == []
+
+
+BTRFS, EXT4 = FakeFilesystems.BTRFS, FakeFilesystems.EXT4
+
+
+@pytest.mark.parametrize(
+    ("table", "frozen"),
+    [
+        (FakeFilesystems.DEFAULT, True),
+        ({"/": (1, EXT4), "/boot": (2, EXT4)}, True),
+        ({"/": (1, BTRFS), "/boot": (2, FakeFilesystems.XFS)}, True),
+        # No file system of its own: a frozen "/" stops the computer
+        ({"/": (1, EXT4)}, False),
+        ({"/": (1, EXT4), "/boot": (1, EXT4)}, False),
+        ({"/": (1, BTRFS), "/etc": (2, EXT4), "/boot": (2, EXT4)}, False),
+        ({"/": (1, BTRFS), "/var": (2, EXT4), "/boot": (2, EXT4)}, False),
+        # Another subvolume of the same btrfs has a number of its own
+        ({"/": (1, BTRFS), "/boot": (2, BTRFS)}, False),
+        ({"/": (1, BTRFS), "/boot": (2, FakeFilesystems.VFAT)}, False),
+    ],
+)
+def test_bluevm_hostwrite_freezes_only(tmp_path, table, frozen):
+    env, build = _boot_env(tmp_path)
+    env.filesystems = fakes.FakeFilesystems(env.root, table)
+    env.writer.atomic_write(IMAGE, NEW, 0o600)
+    env.writer.settle(ENTRIES)
+    names = ("freeze", "thaw") if frozen else ("sync",)
+    assert env.filesystems.calls == [(name, path) for path in ("/boot", ENTRIES) for name in names]
+    assert _read(build, IMAGE) == NEW
+
+
+@pytest.mark.parametrize("number", [errno.EOPNOTSUPP, errno.EBUSY, errno.EPERM, errno.EIO])
+def test_bluevm_hostwrite_freeze_fails(tmp_path, caplog, number):
+    # Never a failed step: the change itself is on the disk
+    env, build = _boot_env(tmp_path)
+    caplog.set_level(logging.INFO, logger="virtinst")
+    env.filesystems.errors["freeze"] = [number]
+    points = _points(env, lambda: env.writer.atomic_write(IMAGE, NEW, 0o600))
+    assert points == [(point, IMAGE) for point in BOOT_POINTS if not point.startswith("thaw")]
+    assert env.filesystems.calls == [("freeze", "/boot"), ("sync", "/boot")]
+    assert "Could not freeze /boot: [Errno %d]" % number in caplog.text
+    assert _read(build, IMAGE) == NEW
+    env.filesystems.errors["sync"] = [errno.EIO]
+    env.writer.atomic_write(IMAGE, OLD, 0o600)
+    assert "Could not sync the file system of /boot: [Errno %d]" % errno.EIO in caplog.text
+    assert env.frozen is None
+
+
+def test_bluevm_hostwrite_frozen_by_others(tmp_path):
+    # Whoever has frozen it needs it frozen
+    env, _build = _boot_env(tmp_path)
+    env.filesystems.frozen.add(2)
+    env.writer.settle(ENTRIES)
+    assert env.filesystems.calls == [("freeze", ENTRIES), ("sync", ENTRIES)]
+    assert env.filesystems.frozen == {2}
+
+
+@pytest.mark.parametrize("errors", [[errno.EIO, None], [errno.EIO] * 9 + [None], [errno.EINVAL]])
+def test_bluevm_hostwrite_thaw_again(tmp_path, errors):
+    # EINVAL: somebody else has thawed it
+    env, build = _boot_env(tmp_path)
+    env.filesystems.errors["thaw"] = list(errors)
+    env.writer.atomic_write(IMAGE, NEW, 0o600)
+    assert env.filesystems.calls == FROZEN[:1] + FROZEN[1:] * len(errors)
+    assert env.frozen is None
+    assert _read(build, IMAGE) == NEW
+
+
+def test_bluevm_hostwrite_stays_frozen(tmp_path):
+    # The step fails, and nothing may write there again: such a write would
+    # wait for ever, and nobody would see the message
+    env, build = _boot_env(tmp_path)
+    env.filesystems.errors["thaw"] = [errno.EIO]
+    text = (
+        "/boot stays frozen, so no program can write there: Input/output error. Run 'sudo "
+        "fsfreeze -u /boot' before anything else."
+    )
+    assert hostwrite.thaw_commands(env) == []
+    with _refused("frozen", "/boot") as caught:
+        env.writer.settle(ENTRIES)
+    assert (str(caught.value), caught.value.errno) == (text, errno.EIO)
+    assert env.filesystems.calls == [("freeze", ENTRIES)] + [("thaw", ENTRIES)] * 10
+    assert hostwrite.thaw_commands(env) == ["sudo fsfreeze -u /boot"]
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == set()
+    before = fakes.tree_snapshot(build.local("/boot"))
+    for change in (
+        lambda: env.writer.atomic_write(IMAGE, NEW, 0o600),
+        lambda: env.writer.atomic_copy_in(BACKUP, IMAGE, 0o600),
+        lambda: env.writer.remove(IMAGE),
+        lambda: env.writer.remove_temp_files(IMAGE),
+        lambda: env.runner.run(["/usr/bin/restorecon", IMAGE], mutating=True),
+    ):
+        with _refused("frozen", "/boot"):
+            change()
+    assert fakes.tree_snapshot(build.local("/boot")) == before
+    assert env.writer.state(IMAGE).exists
+    env.labeler.enabled = lambda: False
+    env.writer.atomic_write(VFIO, NEW, 0o644)
+    assert _read(build, VFIO) == NEW
+
+
+@pytest.mark.parametrize("crash", [False, True])
+def test_bluevm_hostwrite_thaws_after_fault(tmp_path, crash):
+    env, _build = _boot_env(tmp_path)
+    env.faults.at("thaw", path=IMAGE, crash=crash)
+    with pytest.raises(fakes.SimulatedCrash if crash else fakes.FaultInjected):
+        env.writer.atomic_write(IMAGE, NEW, 0o600)
+    assert env.filesystems.calls == FROZEN
+    assert env.filesystems.frozen == set()
+    assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == set()
+
+
+def test_bluevm_hostwrite_freeze_undisturbed(tmp_path, monkeypatch):
+    # A signal waits until /boot is thawed (the fake checks the mask), an
+    # earlier mask comes back, and no log line is written in between: the
+    # log can be a pipe that nobody reads
+    env, _build = _boot_env(tmp_path)
+    calls = env.filesystems.calls
+    handled = []
+    old = signal.signal(signal.SIGUSR1, lambda *_args: handled.append(len(calls)))
+    freeze = env.filesystems.freeze
+
+    def interrupted(directory):
+        freeze(directory)
+        signal.pthread_kill(threading.get_ident(), signal.SIGUSR1)
+
+    monkeypatch.setattr(env.filesystems, "freeze", interrupted)
+    records = []
+
+    class _Handler(logging.Handler):
+        def emit(self, record):
+            records.append((record.getMessage(), set(env.filesystems.frozen)))
+
+    handler = _Handler()
+    log.addHandler(handler)
+    level = log.level
+    log.setLevel(logging.DEBUG)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR2])
+    try:
+        env.writer.settle(ENTRIES)
+        assert signal.pthread_sigmask(signal.SIG_BLOCK, ()) == mask | {signal.SIGUSR2}
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        log.setLevel(level)
+        log.removeHandler(handler)
+        signal.signal(signal.SIGUSR1, old)
+    assert handled == [2]
+    assert records == [("Froze and thawed /boot", set())]
+
+
+def test_bluevm_hostwrite_settle_unknown(tmp_path, caplog):
+    # What only makes the freeze impossible is no error of the change
+    env, build = _boot_env(tmp_path)
+    caplog.set_level(logging.INFO, logger="virtinst")
+    env.writer.settle("/boot/other")
+    build.mkdir(ENTRIES, 0o770)
+    env.writer.settle(ENTRIES)
+    assert env.filesystems.calls == []
+    assert "Could not settle /boot/other: /boot/other does not exist." in caplog.text
+    assert "Could not settle %s: %s is not safe to use" % (ENTRIES, ENTRIES) in caplog.text
+    # The mount point is not known without a look at all the others
+    build.mkdir("/var", 0o775)
+    env.writer.settle("/boot")
+    assert env.filesystems.calls == [("sync", "/boot")]
+    assert "The file system of /boot is not known: /var is not safe to use" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("mounts", "wanted"),
+    [
+        ([("/", "rw,relatime"), ("/boot", "rw,seclabel,relatime")], None),
+        ([("/", "rw,relatime"), ("/boot", "ro,seclabel,relatime")], "ro"),
+        # ext4 stops all writes after an error, and only this word says so
+        ([("/boot", "rw,seclabel,relatime,emergency_ro")], "emergency_ro"),
+        ([("/boot", "ro,emergency_ro")], "emergency_ro"),
+        # Without a mount of its own /boot is on the root file system
+        ([("/", "ro,relatime"), ("/boot/efi", "rw")], "ro"),
+        ([("/", "rw,relatime"), ("/boot/efi", "ro")], None),
+        ([("/", "ro,relatime"), ("/boot", "rw,relatime")], None),
+        # The last mount hides the others
+        ([("/boot", "ro"), ("/boot", "rw")], None),
+        ([("/boot", "rw"), ("/boot", "ro")], "ro"),
+        # Whole words only
+        ([("/boot", "rw,errors=remount-ro,prjquota")], None),
+        ([], None),
+    ],
+)
+def test_bluevm_hostwrite_boot_read_only(tmp_path, mounts, wanted):
+    env, build = _env(tmp_path)
+    build.mounts([("/dev/sda2", path, "ext4", options) for path, options in mounts])
+    assert hostwrite.boot_read_only(env.hostfs) == wanted
+    build.remove("/proc/mounts")
+    assert hostwrite.boot_read_only(env.hostfs) is None
+
+
+@pytest.mark.parametrize(
+    ("error", "wanted"),
+    [
+        (OSError(errno.EROFS, "any text"), errno.EROFS),
+        (OSError(errno.ENOSPC, "any text"), errno.ENOSPC),
+        (HostWriteError(IMAGE, "io", "any text", errno.ENOSPC), errno.ENOSPC),
+        (HostWriteError(IMAGE, "io", "any text", errno.EIO), None),
+        (OSError(errno.EIO, "Input/output error"), None),
+        (ValueError("no errno"), None),
+        # Of a program there is only the text
+        ("mv: cannot move 'a' to 'b': Read-only file system", errno.EROFS),
+        ("sed: couldn't flush <unknown>: No space left on device", errno.ENOSPC),
+        ("sed: couldn't open file: Permission denied", None),
+        ("", None),
+    ],
+)
+def test_bluevm_hostwrite_room_error(error, wanted):
+    assert hostwrite.room_error(error) == wanted
+
+
 ##########
 # Remove #
 ##########
@@ -1263,6 +1551,7 @@ def test_bluevm_hostwrite_tripwire(tmp_path):
         lambda: writer.state(VFIO),
         lambda: writer.read(VFIO),
         lambda: writer.list_dir("/etc"),
+        lambda: writer.settle("/boot"),
         lambda: labeler.context(VFIO),
     ):
         with fakes.expect_violations("HostAccessForbidden"), pytest.raises(

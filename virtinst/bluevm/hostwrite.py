@@ -22,6 +22,8 @@ import fnmatch
 import hashlib
 import os
 import re
+import shlex
+import signal
 import stat
 
 from ..logger import log
@@ -68,6 +70,15 @@ TEMP_PREFIX = ".bluevm-"
 TEMP_SUFFIX = ".tmp"
 _TEMP_NAME_RE = re.compile(re.escape(TEMP_PREFIX) + r"(.+)\.[0-9a-f]{8}" + re.escape(TEMP_SUFFIX))
 
+# GRUB reads this directory without the journal of its file system
+_BOOT = "/boot"
+# The computer stops when one of them is on a frozen file system
+_NEVER_FROZEN = ("/", "/etc", "/var")
+# The file systems to freeze, by their magic numbers: ext2 to ext4, and xfs
+_FREEZABLE = frozenset([0xEF53, 0x58465342])
+_THAW_TRIES = 10
+_THAW_PAUSE_SECONDS = 0.1
+
 READ_LIMIT = 16 << 20
 _CHUNK = 1 << 20
 
@@ -81,8 +92,8 @@ class HostWriteError(Exception):
     """
     A host file that could not be read or changed safely. ``reason`` is one
     of "not-allowed", "unsafe-path", "other-filesystem", "missing",
-    "changed", "too-large", "label", "verify" and "io"; ``errno`` is set
-    when a system call failed.
+    "changed", "too-large", "label", "verify", "frozen" and "io";
+    ``errno`` is set when a system call failed.
     """
 
     def __init__(self, hostpath, reason, message, number=None):
@@ -387,7 +398,7 @@ class HostWriter:
     ``faults`` is the tests' FaultPlan, None means the one of ``env``. Each
     fault point fires right before its action with the target host path:
     open-parent, st-dev, create-temp, write, fsync, chown, chmod, rename,
-    fsync-dir, label and verify.
+    fsync-dir, freeze, thaw, label and verify. thawed fires after a thaw.
     """
 
     def __init__(self, env, faults=None):
@@ -418,6 +429,9 @@ class HostWriter:
                 _("bluevm-host may not change %(path)s (%(operation)s).")
                 % {"path": hostrun.printable(path), "operation": operation},
             )
+        frozen = self.env.frozen
+        if frozen is not None and path.startswith(frozen.hostpath + "/"):
+            raise frozen
         if self.env.active_step is None and not is_store_path(path):
             raise hostrun.HostChangeOutsideStep(
                 "%s of %s would change the host outside a transaction step"
@@ -602,6 +616,118 @@ class HostWriter:
             with _os_errors(path):
                 os.fsync(directory)
 
+    def settle(self, hostpath):
+        """
+        Bring what another program changed below the directory ``hostpath``
+        to its final place on the disk, as the methods here do for a change
+        below /boot. After an fsync() a journal can still hold the new names
+        and blocks. The kernel replays it, but GRUB does not: after a power
+        cut GRUB would look for a replaced file in blocks that a later file
+        may have got. A freeze empties the journal; dracut does the same
+        after every image. It needs no active step, and it only fails when
+        the file system stays frozen.
+        """
+        self._tripwire()
+        path = normalize(hostpath)
+        try:
+            directory = open_trusted_dir(self.env, path)
+        except (HostWriteError, OSError) as e:
+            log.info("Could not settle %s: %s", path, e)
+            return
+        try:
+            self._settle(directory, path, path)
+        finally:
+            os.close(directory)
+
+    def _settle(self, directory, hostpath, path):
+        """settle() of the open ``directory``; ``path`` is what the fault points name"""
+        try:
+            mountpoint = self._own_mount(directory, hostpath)
+        except (HostWriteError, OSError) as e:
+            log.info("The file system of %s is not known: %s", hostpath, e)
+            mountpoint = None
+        if mountpoint is not None:
+            error = self._freeze_and_thaw(directory, mountpoint, path)
+            if error is None:
+                return
+            log.info("Could not freeze %s: %s", mountpoint, error)
+        try:
+            self.env.filesystems.sync(directory)
+        except OSError as e:
+            log.info("Could not sync the file system of %s: %s", hostpath, e)
+
+    def _own_mount(self, directory, hostpath):
+        """
+        Where the file system of the open ``directory`` at ``hostpath`` is
+        mounted, or None when it must not be frozen
+        """
+        identify = self.env.filesystems.identify
+        device, magic = identify(directory)
+        if magic not in _FREEZABLE:
+            return None
+        for path in _NEVER_FROZEN:
+            with self._directory(path) as other:
+                if identify(other)[0] == device:
+                    return None
+        while hostpath != "/":
+            parent = os.path.dirname(hostpath)
+            with self._directory(parent) as above:
+                if identify(above)[0] != device:
+                    return hostpath
+            hostpath = parent
+        return None
+
+    def _freeze_and_thaw(self, directory, mountpoint, path):
+        """
+        Returns the OSError when the file system could not be frozen; whoever
+        has frozen it before has to thaw it. Until the thaw every write there
+        waits, so nothing else happens in between: no signal, no log line.
+        """
+        self._point("freeze", path)
+        error = stuck = None
+        mask = signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
+        try:
+            try:
+                self.env.filesystems.freeze(directory)
+            except OSError as e:
+                error = e
+            if error is None:
+                self._point("thaw", path)
+        finally:
+            try:
+                if error is None:
+                    stuck = self._thaw(directory)
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        if stuck is not None:
+            names = {"path": mountpoint, "error": stuck.strerror or stuck}
+            names["command"] = _thaw_command(mountpoint)
+            text = _(
+                "%(path)s stays frozen, so no program can write there: %(error)s. Run "
+                "'%(command)s' before anything else."
+            )
+            self.env.frozen = HostWriteError(mountpoint, "frozen", text % names, stuck.errno)
+            raise self.env.frozen
+        if error is None:
+            log.debug("Froze and thawed %s", mountpoint)
+            self._point("thawed", path)
+        return error
+
+    def _thaw(self, directory):
+        """None, or the OSError when the file system stays frozen"""
+        for tries in range(_THAW_TRIES):
+            if tries:
+                self.env.sleep(_THAW_PAUSE_SECONDS)
+            try:
+                self.env.filesystems.thaw(directory)
+                return None
+            except OSError as e:
+                if e.errno == errno.EINVAL:
+                    # Somebody else has thawed it
+                    return None
+                error = e
+        return error
+
     def _replace(self, path, chunks, mode, label, owner):
         """Write ``chunks`` to a temp file, then rename it to ``path`` (section 5.2)"""
         owner = owner or (self.env.trusted_uid, self.env.trusted_gid)
@@ -642,6 +768,8 @@ class HostWriter:
                 os.fsync(target_dir)
                 if temp_dir != target_dir:
                     os.fsync(temp_dir)
+            if path.startswith(_BOOT + "/"):
+                self._settle(target_dir, parent, path)
         log.debug("Wrote %s (%04o)", path, mode)
         if label:
             self._label(path)
@@ -751,6 +879,8 @@ class HostWriter:
             self._point("fsync-dir", path)
             with _os_errors(path):
                 os.fsync(directory)
+            if path.startswith(_BOOT + "/"):
+                self._settle(directory, parent, path)
         log.debug("Removed %s", path)
 
     def temp_files(self, hostpath):
@@ -864,6 +994,60 @@ class HostWriter:
             raise
         log.debug("Removed the directory %s", path)
         return True
+
+
+def boot_read_only(hostfs):
+    """
+    The mount option that says why nothing can be written below /boot, or
+    None: "ro", or "emergency_ro", which ext4 has after an error and which
+    statvfs() does not tell
+    """
+    options = {}
+    for line in (hostfs.read_text("/proc/mounts") or "").splitlines():
+        fields = line.split(" ")
+        if len(fields) > 3:
+            # Of several mounts at one place the last one is in use
+            options[fields[1]] = fields[3].split(",")
+    found = options.get(_BOOT) or options.get("/") or []
+    return next((option for option in ("emergency_ro", "ro") if option in found), None)
+
+
+def read_only_advice(txid=None):
+    """What to do about a read-only /boot, also when the rollback of ``txid`` found it so"""
+    if txid is None:
+        return _(
+            "Restart the computer, then run the command again. If /boot is still read-only then, "
+            "look at its line in /etc/fstab."
+        )
+    return _(
+        "Restart the computer, then run 'sudo bluevm-host rollback %(txid)s' again. If /boot is "
+        "still read-only then, look at its line in /etc/fstab."
+    ) % {"txid": txid}
+
+
+# As the tools print them, which run in the C locale
+_ROOM_ERRORS = {errno.EROFS: "Read-only file system", errno.ENOSPC: "No space left on device"}
+
+
+def room_error(error):
+    """
+    EROFS or ENOSPC when ``error``, an exception or what a tool wrote, says
+    that a file system is read-only or full, else None
+    """
+    number = getattr(error, "errno", None)
+    if number in _ROOM_ERRORS:
+        return number
+    text = str(error)
+    return next((number for number, cause in _ROOM_ERRORS.items() if cause in text), None)
+
+
+def _thaw_command(mountpoint):
+    return "sudo fsfreeze -u " + shlex.quote(mountpoint)
+
+
+def thaw_commands(env):
+    """What has to run first when a file system stays frozen, as a list for manual_undo()"""
+    return [] if env.frozen is None else [_thaw_command(env.frozen.hostpath)]
 
 
 def _chunks(fd, path):

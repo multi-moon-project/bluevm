@@ -105,7 +105,7 @@ Menu saat PC menyala punya satu baris cadangan (entri) bernama rescue, artinya p
 
 Kalau baris `0-rescue` tidak ada, atau desktop tidak muncul, **jangan kerjakan langkah 5** dan kabari Claude. Dari layar yang macet, tahan tombol power sampai PC mati, lalu nyalakan lagi: entri yang biasa tidak berubah.
 
-Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedora) yang ketiga, entri rescue berhenti berfungsi. Selama RTX diserahkan ke VM, `check` memperingatkan Anda kalau itu terjadi. Ulangi juga langkah 3 setiap kali Anda akan menjalankan `setup-vfio` lagi.
+Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedora) yang ketiga, entri rescue berhenti berfungsi. Selama RTX diserahkan ke VM, `check` memperingatkan Anda kalau itu terjadi, dan menulis perintah untuk membuat entri rescue yang baru. Ulangi juga langkah 3 setiap kali Anda akan menjalankan `setup-vfio` lagi.
 
 ### Langkah 4: Foto petunjuk darurat ini
 

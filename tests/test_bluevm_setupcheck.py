@@ -2011,8 +2011,9 @@ def test_bluevm_setupcheck_texts(tmp_path, name, euid):
     fresh = name != "configured"
     env, _builder = _host(tmp_path, prepare, fresh=fresh, euid=euid, connect=connect)
     code, out, err = fakes.assert_read_only(env, ["check", "--json"])
-    # Only root can look into the images of a host with early binding
-    reads = name == "configured" and euid == 0
+    # Only root can look into the images, and only with lsinitrd: into the one
+    # of the rescue entry also on a host without early binding (drills-13)
+    reads = euid == 0 and name not in ("no-tools", "untrusted-tools")
     line = "Reading the boot images; this can take a minute.\n"
     assert err == (hostcli.PROGRESS_PREFIX + line if reads else "")
     obj = fakes.json_objects(out)[0]

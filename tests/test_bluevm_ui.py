@@ -6436,7 +6436,8 @@ def test_bluevm_ui_flow_vfio(monkeypatch, tmp_path):
     assert (shown.icon, shown.message) == ("dialog-warning", _READ_IT)
     assert shown.text.startswith(
         "Warning: lsinitrd cannot read %s.\n\n"
-        "Warning: No boot entry is left without early binding.\n\n" % rescue
+        "Warning: No boot entry is left without early binding. If the screen stays dark after a "
+        "start: " % rescue
     )
     ui.click("apply")
     ui.settle()

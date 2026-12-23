@@ -742,11 +742,12 @@ def test_bluevm_hostrun_hostenv_fields(tmp_path, capsys):
     for name, value in fields.items():
         assert getattr(env, name) is value
     assert set(hostrun.HOST_TOUCHING_FIELDS) < set(hostrun.FIELDS)
-    assert len(set(hostrun.FIELDS)) == len(hostrun.FIELDS) == 34
+    assert len(set(hostrun.FIELDS)) == len(hostrun.FIELDS) == 35
     assert "root" in hostrun.HOST_TOUCHING_FIELDS
     # Internal state starts empty
     assert (env.active_step, env.phase, env.cancel, env.inherit_fds) == (None, None, None, ())
     assert env.cancel_note is None
+    assert env.frozen is None
     assert not env.package_scan()
     assert env.faults is None
     # Without a command line nobody reads the progress
@@ -966,6 +967,11 @@ def test_bluevm_hostrun_tripwire_matrix_entries():
         "inhibitor",
         "connect",
         "disk_free",
+        "SystemFilesystems",
+        "SystemFilesystems.identify on the class",
+        "SystemFilesystems.freeze on the class",
+        "SystemFilesystems.thaw on the class",
+        "SystemFilesystems.sync on the class",
     ):
         assert name in names
 
@@ -974,6 +980,7 @@ def test_bluevm_hostrun_recorder_covers(tmp_path, monkeypatch):
     # The shim of the matrix refuses every kind of call that could reach
     # the host, before the real function runs. Stubs first all the same, so
     # that nothing here could reach the real host if the shim regressed.
+    import ctypes
     import grp
     import pwd
     import socket
@@ -993,6 +1000,8 @@ def test_bluevm_hostrun_recorder_covers(tmp_path, monkeypatch):
     for name in ("open", "openReadOnly", "openAuth"):
         monkeypatch.setattr(libvirt, name, stub)
     monkeypatch.setattr(cli, "getConnection", stub)
+    monkeypatch.setattr(fcntl, "ioctl", stub)
+    monkeypatch.setattr(ctypes, "CDLL", stub)
     path = tmp_path / "file"
     path.write_text("x")
     (tmp_path / "link").symlink_to("file")
@@ -1010,6 +1019,8 @@ def test_bluevm_hostrun_recorder_covers(tmp_path, monkeypatch):
         ("os.getxattr", lambda: os.getxattr(path, "user.bluevm")),
         ("os.access", lambda: os.access(path, os.R_OK)),
         ("os.chdir", lambda: os.chdir(cwd)),
+        ("fcntl.ioctl", lambda: fcntl.ioctl(0, 0)),
+        ("ctypes.CDLL", lambda: ctypes.CDLL(None)),
         ("pwd.getpwuid", lambda: pwd.getpwuid(0)),
         ("pwd.getpwnam", lambda: pwd.getpwnam("root")),
         ("grp.getgrgid", lambda: grp.getgrgid(0)),
@@ -1407,9 +1418,71 @@ def test_bluevm_hostrun_selinuxfs_access(tmp_path):
 
 def test_bluevm_hostrun_statvfs_free(tmp_path, monkeypatch):
     monkeypatch.setattr(hostrun, "tripwire_armed", lambda: False)
-    free, total = hostrun.statvfs_free(str(tmp_path), "/")
-    assert 0 <= free <= total
-    assert total > 0
+    space = hostrun.statvfs_free(str(tmp_path), "/")
+    assert 0 <= space.free <= space.total
+    assert space.total > 0
+    assert space.reserved >= 0
+
+    # Of 30 free blocks root alone can use 5, as on an ext4
+    def statvfs(path):
+        asked.append(path)
+        return types.SimpleNamespace(
+            f_bavail=25, f_bfree=free, f_blocks=100, f_bsize=1, f_frsize=4096
+        )
+
+    asked = []
+    monkeypatch.setattr(os, "statvfs", statvfs)
+    for free, reserved in ((30, 5), (25, 0), (24, 0)):
+        space = hostrun.statvfs_free("/fake", "/boot")
+        assert space == (25 * 4096, 100 * 4096, reserved * 4096)
+    assert asked == ["/fake/boot"] * 3
+    # A table of a test can leave the last one out
+    assert hostrun.DiskFree(1, 2) == (1, 2, 0)
+
+
+def test_bluevm_hostrun_filesystems(tmp_path, monkeypatch):
+    # No test may freeze a file system, so ioctl() only says what it gets,
+    # and syncfs() gets a descriptor that does not exist
+    monkeypatch.setattr(hostrun, "tripwire_armed", lambda: False)
+    calls = []
+    monkeypatch.setattr(fcntl, "ioctl", lambda *args: calls.append(args))
+    system = hostrun.SystemFilesystems()
+    system.freeze(1 << 20)
+    system.thaw(1 << 20)
+    # _IOWR('X', 119, int) and _IOWR('X', 120, int)
+    numbers = [3 << 30 | 4 << 16 | ord("X") << 8 | number for number in (119, 120)]
+    assert calls == [(1 << 20, number, 0) for number in numbers]
+    for call in (system.sync, system.identify):
+        with pytest.raises(OSError, match="Bad file descriptor") as caught:
+            call(1 << 20)
+        assert caught.value.errno == errno.EBADF
+    directories = [os.open(path, os.O_RDONLY) for path in (tmp_path, "/proc/self")]
+    try:
+        found = [system.identify(directory) for directory in directories]
+    finally:
+        for directory in directories:
+            os.close(directory)
+    assert [device for device, _magic in found] == [
+        os.stat(path).st_dev for path in (tmp_path, "/proc/self")
+    ]
+    # PROC_SUPER_MAGIC of linux/magic.h
+    assert found[1][1] == 0x9FA0
+    assert found[0][1] not in (0, 0x9FA0)
+
+
+def test_bluevm_hostrun_frozen(tmp_path):
+    # While a file system stays frozen no change starts: a program that
+    # writes there would never end
+    env, _builder = _tool_env(tmp_path, "grubby", "restorecon")
+    handler, calls = _recorder()
+    env.runner = fakes.FakeRunner(env, {"grubby": handler, "restorecon": handler})
+    env.active_step = "a step"
+    env.frozen = OSError("/boot stays frozen")
+    for argv in (["/usr/bin/grubby", "--update-kernel=ALL"], ["/usr/bin/restorecon", "/boot/x"]):
+        with pytest.raises(OSError, match="/boot stays frozen"):
+            env.runner.run(argv, mutating=True)
+        env.runner.run(argv)
+    assert len(calls) == 2
 
 
 ##############################

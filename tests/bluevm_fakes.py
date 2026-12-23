@@ -755,6 +755,101 @@ class FakeDiskFree:
         return self.table[best]
 
 
+class FakeFilesystems:
+    """
+    env.filesystems: which file system a directory of the fake root is on
+    comes from ``table``, {mount point: (device number, magic number)}. By
+    default /boot is an ext4 of its own, as on the reference PC. ``calls``
+    lists the calls that change something with their directories, ``frozen``
+    the devices that are frozen now. ``errors``, {name: [errno or None]},
+    is how the next calls end; the last one of a list stays.
+
+    GRUB reads /boot without the journal, so after a power cut it looks for
+    each file where it was at the last freeze: late() has those that were
+    replaced or removed since.
+    """
+
+    BTRFS, EXT4, VFAT, XFS = 0x9123683E, 0xEF53, 0x4D44, 0x58465342
+    DEFAULT = {"/": (1, BTRFS), "/boot": (2, EXT4), "/boot/efi": (3, VFAT)}
+
+    def __init__(self, root, table=None):
+        self.root = os.fspath(root)
+        self.table = dict(self.DEFAULT if table is None else table)
+        self.calls = []
+        self.frozen = set()
+        self.errors = {}
+        self._final = {}
+
+    def _read_by_grub(self):
+        """{host path: (inode, change time)} of the images and the boot entries"""
+        found = {}
+        for directory, end in (("/boot", ".img"), ("/boot/loader/entries", ".conf")):
+            local = self.root + directory
+            for name in os.listdir(local) if os.path.isdir(local) else ():
+                if name.endswith(end) and not name.startswith("."):
+                    st = os.lstat(local + "/" + name)
+                    found[directory + "/" + name] = (st.st_ino, st.st_ctime_ns)
+        return found
+
+    def all_final(self, late=()):
+        """
+        Everything is where GRUB looks for it, as after a start or after the
+        freeze of another program, but not the files ``late``
+        """
+        self._final = {**self._read_by_grub(), **dict.fromkeys(late, ())}
+
+    def late(self):
+        now = self._read_by_grub()
+        return sorted(path for path, found in self._final.items() if now.get(path) != found)
+
+    def _hostpath(self, directory):
+        path = os.path.relpath(os.readlink("/proc/self/fd/%d" % directory), self.root)
+        assert not path.startswith(".."), path
+        return os.path.normpath("/" + path)
+
+    def _record(self, name, directory):
+        """Note a call and return its device, or raise what the test wants"""
+        self.calls.append((name, self._hostpath(directory)))
+        errors = self.errors.get(name)
+        number = errors[0] if errors else None
+        if errors and len(errors) > 1:
+            del errors[0]
+        if number:
+            raise OSError(number, os.strerror(number))
+        return self.identify(directory)[0]
+
+    @staticmethod
+    def _need_signals_blocked(name):
+        """Every signal that can be blocked must be: one in between can leave /boot frozen"""
+        free = signal.valid_signals() - signal.pthread_sigmask(signal.SIG_BLOCK, ())
+        free -= {signal.SIGKILL, signal.SIGSTOP}
+        if free:
+            record_violation("signals", "%s while %s can arrive" % (name, sorted(free)))
+
+    def identify(self, directory):
+        path = self._hostpath(directory)
+        tops = [top for top in self.table if (path + "/").startswith(top.rstrip("/") + "/")]
+        return self.table[max(tops, key=len)]
+
+    def freeze(self, directory):
+        self._need_signals_blocked("freeze")
+        device = self._record("freeze", directory)
+        if device in self.frozen:
+            raise OSError(errno.EBUSY, os.strerror(errno.EBUSY))
+        self.frozen.add(device)
+        self.all_final()
+
+    def thaw(self, directory):
+        self._need_signals_blocked("thaw")
+        device = self._record("thaw", directory)
+        if device not in self.frozen:
+            raise OSError(errno.EINVAL, os.strerror(errno.EINVAL))
+        self.frozen.remove(device)
+
+    def sync(self, directory):
+        self._record("sync", directory)
+
+
 class FakeProcessSetup:
     """env.process_setup(): counts its calls"""
 
@@ -877,6 +972,29 @@ class FaultPlan:
                 self.frozen = freeze(env)
                 raise SimulatedCrash("%s %s" % (point, path))
             raise FaultInjected("%s %s" % (point, path))
+
+
+class GrubPlan(FaultPlan):
+    """
+    A FaultPlan that looks after GRUB, from a start of the computer on:
+    ``wrong`` lists the points at which a new file would come to /boot while
+    one that GRUB reads is late (FakeFilesystems.late()). The new one can
+    get its blocks, and after a power cut the computer would not start.
+    ``late`` are the files that are late already.
+    """
+
+    PROGRAMS = ("/usr/bin/dracut --force ", "/usr/bin/grubby --update-kernel=")
+
+    def __init__(self, env, late=()):
+        super().__init__(record=True)
+        self.wrong = []
+        env.filesystems.all_final(late)
+
+    def hit(self, point, path, env):
+        ours = point == "create-temp" and path.startswith("/boot/")
+        if ours or point == "runner:before" and path.startswith(self.PROGRAMS):
+            self.wrong += [(point, path, late) for late in env.filesystems.late()]
+        super().hit(point, path, env)
 
 
 def freeze(env):
@@ -1007,6 +1125,7 @@ def fake_env_fields(root, euid=0):
         "process_setup": FakeProcessSetup(),
         "connect": no_connection,
         "disk_free": FakeDiskFree(),
+        "filesystems": FakeFilesystems(root),
         "log_path": None,
         "environ": {},
         "code_dir": CODE_DIR,
@@ -1211,6 +1330,20 @@ REBOOT_BOOTTIME_STEP = 3600.0
 # The content of SysfsBuilder.tool() files: an interpreter that does not
 # exist, so a fake tool can never start (only FakeRunner "runs" it)
 FAKE_TOOL_SCRIPT = "#!/nonexistent/bluevm-fake-tool\n# fake %s\nexit 1\n"
+# A part of modules.dep of the kernel 7.2.11-300.fc45. iommufd_driver is
+# built in, and mlx5-vfio-pci is another driver.
+MODULES_DEP = """\
+kernel/drivers/vfio/pci/vfio-pci-core.ko.xz: kernel/drivers/vfio/vfio.ko.xz \
+kernel/drivers/iommu/iommufd/iommufd.ko.xz kernel/virt/lib/irqbypass.ko.xz
+kernel/drivers/vfio/pci/mlx5/mlx5-vfio-pci.ko.xz: kernel/drivers/vfio/pci/vfio-pci-core.ko.xz \
+kernel/drivers/net/ethernet/mellanox/mlx5/core/mlx5_core.ko.xz \
+kernel/drivers/net/ethernet/mellanox/mlxfw/mlxfw.ko.xz kernel/net/psample/psample.ko.xz \
+kernel/net/tls/tls.ko.xz kernel/drivers/vfio/vfio.ko.xz \
+kernel/drivers/iommu/iommufd/iommufd.ko.xz kernel/virt/lib/irqbypass.ko.xz
+kernel/drivers/vfio/pci/vfio-pci.ko.xz: kernel/drivers/vfio/pci/vfio-pci-core.ko.xz \
+kernel/drivers/vfio/vfio.ko.xz kernel/drivers/iommu/iommufd/iommufd.ko.xz \
+kernel/virt/lib/irqbypass.ko.xz
+"""
 # The tools that are symlinks on Fedora, with the program they lead to. That
 # program looks at argv[0] and does something else under its own name.
 TOOL_LINKS = {"restorecon": "setfiles", "modprobe": "kmod"}
@@ -1629,10 +1762,7 @@ class SysfsBuilder:
         if options is None:
             options = self.BOOT_ARGS + " "
         paths.append(self._boot_entry(kver, kver, options, " $tuned_initrd"))
-        self.write(
-            "/usr/lib/modules/%s/modules.dep" % kver,
-            "kernel/drivers/vfio/pci/vfio-pci.ko.xz: kernel/drivers/vfio/vfio.ko.xz\n",
-        )
+        self.write("/usr/lib/modules/%s/modules.dep" % kver, MODULES_DEP)
         self.write("/usr/lib/modules/%s/vmlinuz" % kver, b"\x7fELF fake kernel", mode=0o755)
         for path in paths:
             os.utime(self.local(path), (mtime, mtime), follow_symlinks=False)
@@ -1992,6 +2122,16 @@ HOST_DEFAULTS += [
     ("inhibitor", lambda _tmp_path: lambda: hostrun.LogindInhibitor("shutdown:sleep", "test")),
     ("connect", lambda _tmp_path: hostrun.connect_system),
     ("disk_free", lambda _tmp_path: lambda: hostrun.statvfs_free("/", "/")),
+    ("SystemFilesystems", lambda _tmp_path: hostrun.SystemFilesystems),
+]
+# On the class, like the lookups of SystemNSS. No descriptor has this
+# number, so not even a broken tripwire can freeze anything.
+HOST_DEFAULTS += [
+    (
+        "SystemFilesystems.%s on the class" % name,
+        lambda _tmp_path, name=name: lambda: getattr(hostrun.SystemFilesystems, name)(1 << 20),
+    )
+    for name in ("identify", "freeze", "thaw", "sync")
 ]
 
 
@@ -2005,6 +2145,8 @@ class HostAccessRecorder:
     """
 
     def __init__(self, patch):
+        import ctypes
+        import fcntl
         import grp
         import pwd
         import socket
@@ -2027,6 +2169,8 @@ class HostAccessRecorder:
             (os, "getxattr"),
             (os, "access"),
             (os, "chdir"),
+            (fcntl, "ioctl"),
+            (ctypes, "CDLL"),
             (socket, "socket"),
             (libvirt, "open"),
             (libvirt, "openReadOnly"),
@@ -2157,8 +2301,9 @@ class FakeGrubby:
     the entries except those that use $kernelopts, then /etc/kernel/cmdline.
     It leaves an empty GRUB_CMDLINE_LINUX alone, creates a missing
     /etc/kernel/cmdline from the last entry, and keeps only the first line
-    of an existing one. When a file cannot be written it says so, goes on
-    with the others and exits 0. No update changes the default entry.
+    of an existing one. When a file cannot be written, as each entry on a
+    read-only /boot, it says so, goes on with the others and exits 0. No
+    update changes the default entry.
     Without root, grubby sees no entries, and only a call that names a
     kernel exits 1.
 
@@ -2382,6 +2527,10 @@ class FakeGrubby:
 
     def _write_errors(self, hostpath, unwritable, write, *args):
         """Call ``write(*args)`` unless ``hostpath`` is unwritable; returns the text on stderr"""
+        mounts = self._read("/proc/mounts") or ""
+        if hostpath.startswith("/boot/") and re.search(r"(?m)^\S+ /boot \S+ ro\b", mounts):
+            temp = os.path.join(os.path.dirname(hostpath), "sedXXXXXX")
+            return "sed: couldn't open temporary file %s: Read-only file system\n" % temp
         if not any(fnmatch.fnmatchcase(hostpath, pattern) for pattern in unwritable):
             write(*args)
             return ""
@@ -3408,18 +3557,25 @@ def _listed(mode, count, size, name):
 class FakeImage:
     """
     A fake initramfs image: JSON with the kernel version, the text of the
-    configuration files, the paths of the modules and, when it has some,
-    {path: target} of links. A file that is only listed can have its size
-    in the place of the text. It holds NODES, or other devices as {path:
-    numbers}. The images that SysfsBuilder.kernel() and rescue() write hold
-    no configuration. An image that a killed cp cut off starts with CUT:
-    lsinitrd still finds its files, but exits 2.
+    configuration files, the paths of the modules below kernel/drivers and,
+    when it has some, {path: target} of links. A file that is only listed
+    can have its size in the place of the text. It holds NODES, or other
+    devices as {path: numbers}. The images that SysfsBuilder.kernel() and
+    rescue() write hold no configuration. An image that a killed cp cut off
+    starts with CUT: lsinitrd still finds its files, but exits 2.
     """
 
     CUT = b"cut off: "
     PLAIN = (b"fake initramfs", b"fake rescue")
     HOST_MODULES = ("gpu/drm/amd/amdgpu/amdgpu.ko.xz", "gpu/drm/nouveau/nouveau.ko.xz")
-    VFIO_MODULES = ("vfio/pci/vfio-pci-core.ko.xz", "vfio/pci/vfio-pci.ko.xz", "vfio/vfio.ko.xz")
+    # vfio-pci and what it needs
+    VFIO_MODULES = (
+        "vfio/pci/vfio-pci-core.ko.xz",
+        "vfio/pci/vfio-pci.ko.xz",
+        "vfio/vfio.ko.xz",
+        "iommu/iommufd/iommufd.ko.xz",
+        "../virt/lib/irqbypass.ko.xz",
+    )
     FORCED = "/etc/cmdline.d/20-force_drivers.conf"
     # What dracut makes in every image, except in a container
     NODES = {
@@ -3474,10 +3630,14 @@ class FakeImage:
     def has_module(self, name):
         return any(os.path.basename(path).split(".")[0] == name for path in self.modules)
 
+    def loads_vfio(self):
+        """True when vfio-pci starts from this image: without one of its modules it does not"""
+        return set(self.VFIO_MODULES) <= set(self.modules)
+
     def listing(self):
         """What lsinitrd prints about all that it holds, and the directories above that"""
         top = "/usr/lib/modules/%s/kernel/drivers/" % self.kver
-        sizes = {top + path: 40960 for path in self.modules}
+        sizes = {os.path.normpath(top + path): 40960 for path in self.modules}
         for path, text in self.files.items():
             sizes[path] = text if isinstance(text, int) else len(text.encode("utf-8"))
         found = {path[1:]: _listed("-rw-r--r--", 1, size, path[1:]) for path, size in sizes.items()}
@@ -3508,7 +3668,7 @@ class FakeDracut:
     FakeImage of the modprobe and dracut configuration in the fake root. An
     image that exists is written as <image>.tmp first and then renamed; a
     missing one is written under its own name. Every file gets the time of
-    env.clock().
+    env.clock(). A good run ends with a freeze of /boot.
 
     script() gives what the coming calls do, one item per call, None for a
     good run. "before" fails before anything is written, because /var/tmp is
@@ -3572,16 +3732,30 @@ class FakeDracut:
         os.utime(local, (now, now))
 
     def _settings(self, name):
-        """The words of every ``name``+="..." line of the dracut configuration"""
+        """The words of every ``name``="..." and ``name``+="..." of the dracut configuration"""
+        files = {}
+        for directory in ("/etc/dracut.conf.d", "/usr/lib/dracut/dracut.conf.d"):
+            local = self._local(directory)
+            for conf in os.listdir(local) if os.path.isdir(local) else []:
+                if conf.endswith(".conf"):
+                    files.setdefault(conf, directory + "/" + conf)
         words = []
-        directory = self._local("/etc/dracut.conf.d")
-        for conf in sorted(os.listdir(directory)) if os.path.isdir(directory) else []:
-            text = _root_text(self.env, "/etc/dracut.conf.d/" + conf)
-            for line in text.splitlines():
-                key, _sep, value = line.partition("+=")
-                if key == name:
-                    words += value.strip().strip('"').split()
+        for path in ["/etc/dracut.conf", *(files[conf] for conf in sorted(files))]:
+            text = (_root_text(self.env, path) or "").replace("\\\n", "")
+            for adds, value in re.findall(r"(?m)^%s(\+?)=[\"']?([^\"'\n]*)" % name, text):
+                words = (words if adds else []) + value.split()
         return words
+
+    def _omits(self, forced):
+        """What dracut leaves out: omit_drivers without the words that force_drivers has too"""
+        words = [word.replace("-", "_") for word in self._settings("omit_drivers")]
+        pattern = "|".join(word for word in words if word not in forced)
+
+        def omits(path):
+            name = os.path.basename(path).split(".")[0].replace("-", "_")
+            return bool(pattern) and re.fullmatch(pattern, name) is not None
+
+        return omits
 
     def build(self, kver, mode=None):
         """(FakeImage, stderr) of the image that dracut makes for ``kver`` now"""
@@ -3615,7 +3789,8 @@ class FakeDracut:
             errors += "dracut-install: ERROR: installing 'vfio_pci'\n" + failed % "vfio_pci"
         elif "vfio-pci" in forced or softdep:
             modules += FakeImage.VFIO_MODULES
-        return FakeImage(kver, files, modules), errors
+        omits = self._omits([name.replace("-", "_") for name in forced])
+        return FakeImage(kver, files, [each for each in modules if not omits(each)]), errors
 
     def __call__(self, argv, input_bytes):
         if len(argv) != 4 or argv[1] != "--force":
@@ -3664,6 +3839,7 @@ class FakeDracut:
             return command_result(argv, 1)
         if mode == "noise":
             errors += "dracut[E]: No '/dev/log' or 'logger' included for syslog logging\n"
+        self.env.filesystems.all_final()
         return command_result(argv, 0, "", errors)
 
 
@@ -3839,6 +4015,10 @@ def _booted_entry(builder):
     return dict(entries[index]) if entries else {}
 
 
+class DoesNotStart(AssertionError):
+    """The chosen boot entry ends in emergency mode"""
+
+
 def _next_boot(builder):
     """
     For SysfsBuilder._boot_state(): (text of /proc/cmdline, version of the
@@ -3851,13 +4031,15 @@ def _next_boot(builder):
     args = [arg for arg in entry["options"].split() if not arg.startswith("$")]
     kver = entry["kver"]
     if kver.startswith("0-rescue-"):
-        # The rescue kernel is a copy of the kernel that was installed first
-        times = {
-            name[len("vmlinuz-") :]: os.lstat(builder.local("/boot/" + name)).st_mtime
-            for name in os.listdir(builder.local("/boot"))
-            if name.startswith("vmlinuz-") and not name.startswith("vmlinuz-0-rescue-")
-        }
-        kver = min(times, key=lambda each: (times[each], each), default=builder.KERNELS[0])
+        # The rescue kernel is a copy of another one and needs the modules
+        # of that one: without them the start ends in emergency mode
+        with open(builder.local("/boot" + entry["linux"]), "rb") as f:
+            head = f.read()
+        text = head[0x200 + int.from_bytes(head[0x20E:0x210], "little") :]
+        kver = text.split(b" ")[0].decode()
+        modules = "/usr/lib/modules/%s/modules.dep" % kver
+        if not os.path.isfile(builder.local(modules)):
+            raise DoesNotStart("The rescue entry needs " + modules)
     return " ".join(["BOOT_IMAGE=(hd0,gpt2)" + entry["linux"], *args]), kver
 
 
@@ -3980,7 +4162,7 @@ def _reboot_drivers(builder, _now):
     early, late = set(), set()
     if usable:
         files = _modprobe_config(builder)
-        if image.has_module("vfio-pci") and (forced or _loads_first(image.files)):
+        if image.loads_vfio() and (forced or _loads_first(image.files)):
             # Once loaded, the module keeps its ids, also when it got none
             early = late = _last_ids(image.files, args)
         elif _loads_first(files):

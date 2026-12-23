@@ -3313,6 +3313,80 @@ def test_bluevm_bootargs_rollback_fails_with_an_edited_file(hosts):
     ]
 
 
+def _mounted(env, options):
+    line = ("/dev/sda2", "/boot", "ext4", options + ",relatime")
+    fakes.SysfsBuilder(env.root).mounts([line])
+
+
+READ_ONLY = (
+    "boot-read-only",
+    "/boot is mounted read-only, so the boot entries cannot be changed.",
+    "Restart the computer, then run the command again. If /boot is still read-only then, look at "
+    "its line in /etc/fstab.",
+)
+
+
+def test_bluevm_bootargs_undo_read_only(hosts):
+    # grubby would change the two files in /etc and leave the entries alone
+    env, _builder = hosts()
+    start = _files(env)
+    txid = _setup(env)
+    _mounted(env, "ro")
+    changed = _files(env)
+    plan = _json(env, "rollback", txid, "--dry-run", wanted=hostcli.EXIT_REFUSED)["plan"]
+    [refusal] = plan["refusals"]
+    assert (refusal["code"], refusal["message"], refusal["advice"]) == READ_ONLY
+    _run(env, "rollback", txid, "--yes", wanted=hostcli.EXIT_REFUSED)
+    assert _files(env) == changed
+    assert len(_updates(env)) == 2
+    copy_env = fakes.recover(fakes.freeze(env))
+    _mounted(env, "rw")
+    _run(env, "rollback", txid, "--yes")
+    assert _files(env) == start
+    # Somebody has undone it by hand, so only the record is left to close
+    _mounted(copy_env, "rw")
+    _grubby(copy_env, "--update-kernel=ALL", "--remove-args=" + ON)
+    _mounted(copy_env, "ro")
+    _run(copy_env, "rollback", txid, "--yes")
+    assert _record(copy_env, txid)["state"] == "rolled-back"
+
+
+@pytest.mark.parametrize("cause", ["ro", "full", "other"])
+def test_bluevm_bootargs_undo_no_room(hosts, cause):
+    # /boot was fine when the undo looked, and grubby only says it on stderr
+    class Trouble(fakes.FaultPlan):
+        def hit(self, point, path, env):
+            if point == "undo:0:undo" and cause == "ro":
+                _mounted(env, "ro")
+            super().hit(point, path, env)
+
+    env, _builder = hosts()
+    start = _args(env)
+    txid = _setup(env)
+    if cause == "full":
+        fakes.FakeGrubby(env).script(update_failures=[1])
+    if cause == "other":
+        fakes.FakeGrubby(env).script(unwritable=[ENTRIES + "/*"])
+    env.faults = Trouble()
+    out = _run(env, "rollback", txid, "--yes", wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+    undone = out.split("The previous state was not restored completely:\n")[1]
+    again = "run 'sudo bluevm-host rollback %s' again." % txid
+    text = {
+        "ro": "Restart the computer, then %s If /boot is still read-only then, look at its line in "
+        "/etc/fstab." % again,
+        "full": "Free some space in /boot and /etc, then " + again,
+    }.get(cause)
+    assert ("Read-only file system" in undone) == (cause == "ro")
+    assert ("No space left on device" in undone) == (cause == "full")
+    if text is None:
+        assert again not in undone
+    else:
+        assert undone.count(text) == 1
+    if cause == "ro":
+        _mounted(env, "rw")
+    _finish(env, out, start)
+
+
 def test_bluevm_bootargs_added_twice(hosts, monkeypatch):
     # Somebody else writes the same argument once more. The inverse call
     # drops one of them, and so does the command for the user.
@@ -3464,6 +3538,54 @@ def test_bluevm_bootargs_flush_fails(hosts, path):
     assert _files(env) == start
 
 
+def _watched(env, *argv, wanted=hostcli.EXIT_OK, late=()):
+    """
+    Run a command; grubby may not write boot entries while one from an
+    earlier call is not at the place where GRUB looks for it, and at the end
+    none is
+    """
+    env.faults = fakes.GrubPlan(env, late)
+    _run(env, *argv, wanted=wanted)
+    assert env.faults.wrong == []
+    assert env.filesystems.late() == []
+
+
+def test_bluevm_bootargs_boot_settled(hosts, monkeypatch):
+    # grubby does not freeze /boot like dracut, and the change has two calls
+    env, _builder = hosts()
+    start = _files(env)
+    _watched(env, *SETUP)
+    assert len(_updates(env)) == 2
+    _watched(env, "rollback", "--last", "--yes")
+    assert _files(env) == start
+    # Also when a call changed the entries and then hangs
+
+    def hang(_env):
+        raise hostrun.CommandTimeout(fakes.command_result(["grubby"], -15))
+
+    _script_updates(monkeypatch, {}, {"after": hang}, {}, {}, {}, {"after": hang})
+    env, _builder = hosts()
+    _watched(env, *SETUP, wanted=hostcli.EXIT_FAILED_RESTORED)
+    assert _files(env) == start
+    _watched(env, *SETUP)
+    _watched(env, "rollback", "--last", "--yes", wanted=hostcli.EXIT_RESTORE_INCOMPLETE)
+
+
+@pytest.mark.parametrize("argv", [SETUP, ("rollback", "--last", "--yes")])
+def test_bluevm_bootargs_boot_settled_killed(hosts, argv):
+    # A run that was killed when grubby had ended
+    env, _builder = hosts()
+    start = _files(env)
+    if argv != SETUP:
+        _setup(env)
+    env.faults = fakes.FaultPlan().at("runner:after", 1, "*grubby --update-kernel*", crash=True)
+    fakes.run_cli(env, argv, expect_crash=True)
+    env = fakes.recover(env.faults.frozen)
+    late = [_entry_path(name) for name in (*KERNELS, RESCUE)]
+    _watched(env, "rollback", "--last", "--yes", late=late)
+    assert _files(env) == start
+
+
 def test_bluevm_bootargs_old_last_entry(hosts):
     # grubby makes a missing /etc/kernel/cmdline from the last entry, and
     # that is the rescue entry, which can be from an earlier installation
@@ -3610,6 +3732,7 @@ def test_bluevm_bootargs_crash_matrix(hosts, name, run):
     matrix = fakes.CrashMatrix(lambda: _seeded_host(hosts, args), SETUP, OTHER_CHANGE)
     points = _matrix_points(matrix, run, whole=name == "add")
     paths = {(point.point, (point.path or "").split(" --args")[0]) for point in points}
+    assert {(name, ENTRIES) for name in ("freeze", "thaw", "thawed")} <= paths
     for when in ("runner:before", "runner:after"):
         assert any(key[0] == when and "grubby --update-kernel=ALL" in key[1] for key in paths)
         if run == "apply":

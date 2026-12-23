@@ -373,7 +373,9 @@ class Step:
     raises StepFailed, or any other exception, when it cannot do its job.
     verify_applied(), drift() and verify_undone() return problem texts,
     empty when all is well; drift() can return a Refusal for a problem that
-    needs an advice of its own. undo() must cope with a change that was made
+    needs an advice of its own. One that would stop the undo halfway, such
+    as a full disk, belongs there too: a rollback begins only when drift()
+    of every step is empty. undo() must cope with a change that was made
     halfway and with one that is already undone. What the user should know
     although it is no problem, such as what the self-test of the hook could
     not find out about the host, goes into ``messages``: the result stays a

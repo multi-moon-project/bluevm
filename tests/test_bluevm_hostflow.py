@@ -1425,15 +1425,20 @@ def _by_hand(pc, xml, *args):
     return pc.vms.hook(xml, DRILL, *args)
 
 
-def _part_e8(pc):
+def _part_e8(pc, start):
     """Step 8 of part E, long after the others: a kernel of that time is gone"""
     applied, *older = pc.transactions("setup-vfio")
     for kver in UPDATES[1:]:
+        _assert_bound(pc)
         pc.build.dnf_kernel(kver)
         assert pc.early(kver)
         pc.reboot()
-        _assert_bound(pc)
     assert not os.path.exists(pc.local(_image()))
+    # The rescue entry was made from that kernel
+    assert pc.drivers() == [VFIO, VFIO]
+    check = pc.check(WARNINGS)
+    assert check.problems() == [(BINDING, "warning")]
+    _says(check.text, "No boot entry without early binding remains")
     # The records of part C that are not its business any more
     assert len(older) == 1
     refused = pc.exit_after("(from part C) is refused with")
@@ -1451,6 +1456,9 @@ def _part_e8(pc):
     out = pc.run("rollback", applied, wanted=pc.exit_after("with its TXID"), answer="y")
     _says(out, "Skip <version> (kernel removed since the change)")
     assert not any(pc.early(kver) for kver in UPDATES)
+    # The owner makes a new one, so part H does not count its files
+    pc.build.rescue(kver=UPDATES[-1])
+    start.update((path, state) for path, state in pc.tree().items() if "0-rescue" in path)
     _setup_again(pc)
     pc.gate()
 
@@ -1549,7 +1557,7 @@ def test_bluevm_hostflow_checklist(path):
     for part in (_part_a, _part_b, _part_c, _part_d, _part_e, _part_f):
         part(pc)
     _part_h(pc, start)
-    _part_e8(pc)
+    _part_e8(pc, start)
     _part_i(pc)
     _part_h(pc, start)
     commands = _commands()
@@ -1989,6 +1997,39 @@ def test_bluevm_hostflow_kernel_update(path, command, arrives):
     pc.run("remove-hooks", answer="y")
     kernel = ["/proc/cmdline", "/proc/sys/kernel/osrelease"]
     assert _differences(start, pc.tree()) == kernel
+
+
+def test_bluevm_hostflow_rescue_kernel_removed(path):
+    # The third update removes the kernel that the rescue entry was made
+    # from. "check" says that it no longer starts, and its steps lead to a
+    # new one, with the commands that the checklist has too.
+    commands = vfio.rescue_commands()
+    lines = [line.strip() for line in _checklist().splitlines()]
+    assert lines[lines.index(commands[0]) :][: len(commands)] == commands
+    pc = PC(path)
+    pc.configure()
+    for kver in UPDATES:
+        _assert_bound(pc)
+        pc.build.dnf_kernel(kver)
+        pc.reboot()
+    with pytest.raises(fakes.DoesNotStart):
+        pc.boot("rescue")
+    pc.build.default_entry(UPDATES[-1])
+    pc.reboot()
+    check = pc.check(WARNINGS)
+    assert check.problems() == [(BINDING, "warning")]
+    assert "the kernel %s it was made from has been removed." % KERNEL in check.text
+    # First remove-vfio, so that kernel-install runs without early binding
+    steps = "'sudo bluevm-host remove-vfio', then these commands, which take a few minutes, "
+    steps += "\n".join(["and then 'sudo bluevm-host setup-vfio':", *commands, ""])
+    assert steps in check.advice()[0]
+    pc.run("remove-vfio", answer="y")
+    pc.build.rescue(kver=UPDATES[-1])
+    pc.run("setup-vfio", answer="y")
+    pc.reboot()
+    _assert_bound(pc)
+    pc.boot("rescue")
+    assert pc.drivers() == ["nouveau", VFIO]
 
 
 def test_bluevm_hostflow_updates_at_work(path):

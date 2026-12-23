@@ -20,6 +20,7 @@ command setup_refusals().
 docs/rancangan/FASE4-BLUEVM-HOST.md, section 6.1, has the design.
 """
 
+import errno
 import os
 import shlex
 
@@ -27,6 +28,7 @@ from ..logger import log
 from . import hostcli
 from . import hostinspect
 from . import hostrun
+from . import hostwrite
 from . import txn
 from .hostrun import printable
 
@@ -1160,7 +1162,12 @@ class KernelArgsStep(txn.Step):
         file; only its stderr says so. So verify_applied() has to look.
         """
         argv = [hostrun.resolve_tool(env, "grubby"), *_grubby_options(target, remove, add)]
-        errors = hostrun.one_line(env.runner.run(argv, mutating=True).stderr)
+        try:
+            errors = hostrun.one_line(env.runner.run(argv, mutating=True).stderr)
+        finally:
+            # GRUB reads the files of the entries, which this replaced. After
+            # each call, because the next one can get the blocks that it freed.
+            env.writer.settle(_BLS_ENTRIES)
         if errors:
             log.info("grubby: %s", errors)
             self._grubby_errors.append(errors)
@@ -1369,7 +1376,11 @@ class KernelArgsStep(txn.Step):
             if args is not None and self._stage(place, args) is None
         ]
         # The inverse call would damage what somebody wrote into the files
-        return found or self._file_problems(env, now)
+        problems = found or self._file_problems(env, now)
+        if problems or self._is_undone(now) or not hostwrite.boot_read_only(env.hostfs):
+            return problems
+        text = _("/boot is mounted read-only, so the boot entries cannot be changed.")
+        return [txn.Refusal("boot-read-only", text, hostwrite.read_only_advice())]
 
     def _file_problems(self, env, now):
         """
@@ -1474,6 +1485,8 @@ class KernelArgsStep(txn.Step):
         if self.before is None:
             return
         self._grubby_errors = []
+        # A run that was cut short can have left this out after its last call
+        env.writer.settle(_BLS_ENTRIES)
         now = _BootState(env)
         if not self._is_undone(now):
             self._grubby(env, "ALL", self.add, self.given_back)
@@ -1483,6 +1496,20 @@ class KernelArgsStep(txn.Step):
         for path in self._wrong_labels(env):
             env.labeler.restore(path)
         self._flush(env, now.entries)
+
+    def _remedy(self):
+        """What to do when grubby found a read-only or a full file system, as a list"""
+        cause = hostwrite.room_error(" ".join(self._grubby_errors))
+        if cause is None:
+            return []
+        txid = self.transaction.txid
+        if cause == errno.EROFS:
+            return [hostwrite.read_only_advice(txid)]
+        text = _(
+            "Free some space in /boot and /etc, then run 'sudo bluevm-host rollback %(txid)s' "
+            "again."
+        )
+        return [text % {"txid": txid}]
 
     def _remove_seeded(self, env, made):
         """
@@ -1507,7 +1534,7 @@ class KernelArgsStep(txn.Step):
         wrong = [place for place, args in parts.items() if self._stage(place, args) != "before"]
         wrong += self._later_entries(now)
         text = _("%(place)s does not have its earlier kernel parameters.")
-        problems = self._problems(env, text, wrong)
+        problems = self._problems(env, text, wrong) + (self._remedy() if wrong else [])
         # The form of a file can be why grubby did not change it, and the
         # command of manual_undo() must not run before it is repaired
         problems += self._file_problems(env, now)
@@ -1542,7 +1569,7 @@ class KernelArgsStep(txn.Step):
             commands.append("sudo rm -f " + _ETC_CMDLINE)
         if commands and paths and env.labeler.enabled():
             commands.append("sudo restorecon " + " ".join(paths))
-        return commands
+        return hostwrite.thaw_commands(env) + commands
 
     def state_lines(self, env):
         if self.before is None:

@@ -20,6 +20,7 @@ simulators over a fake root.
 docs/rancangan/FASE4-BLUEVM-HOST.md, sections 2.1 and 5.1, has the design.
 """
 
+import collections
 import contextlib
 import datetime
 import errno
@@ -104,6 +105,7 @@ HOST_TOUCHING_FIELDS = (
     "process_setup",
     "connect",
     "disk_free",
+    "filesystems",
     "log_path",
     "environ",
     "code_dir",
@@ -128,6 +130,7 @@ FIELDS = (
     "stderr",
     "isatty",
     "disk_free",
+    "filesystems",
     "runner",
     "writer",
     "labeler",
@@ -582,12 +585,84 @@ def _boottime():
     return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
+# What env.disk_free() says about a file system, in bytes: what is free for
+# everybody, its size, and what only root can use besides, as ext4 has it
+DiskFree = collections.namedtuple("DiskFree", ("free", "total", "reserved"), defaults=(0,))
+
+
 def statvfs_free(root, hostpath):
-    """(free_bytes, total_bytes) of the filesystem of ``hostpath`` below ``root``"""
+    """The DiskFree of the filesystem of ``hostpath`` below ``root``"""
     if tripwire_armed():
         raise HostAccessForbidden("disk_free: statvfs of the real host")
     st = os.statvfs(os.path.join(root, hostpath.lstrip("/")))
-    return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+    return DiskFree(
+        st.f_bavail * st.f_frsize,
+        st.f_blocks * st.f_frsize,
+        max(0, st.f_bfree - st.f_bavail) * st.f_frsize,
+    )
+
+
+# linux/fs.h
+_FIFREEZE = 0xC0045877
+_FITHAW = 0xC0045878
+
+
+def _filesystems_tripwire():
+    if tripwire_armed():
+        raise HostAccessForbidden("SystemFilesystems: a file system of the real host")
+
+
+def _libc(name, *args):
+    """Call a function of the C library that Python does not have; an error is an OSError"""
+    import ctypes
+
+    if getattr(ctypes.CDLL(None, use_errno=True), name)(*args) != 0:
+        number = ctypes.get_errno()
+        raise OSError(number, os.strerror(number))
+
+
+class SystemFilesystems:
+    """
+    The calls for the whole file system of an open directory: the production
+    env.filesystems. They are static methods, so each one checks the
+    tripwire too.
+    """
+
+    def __init__(self):
+        _filesystems_tripwire()
+
+    @staticmethod
+    def identify(directory):
+        """(its device number, the magic number of its type as in statfs(2))"""
+        _filesystems_tripwire()
+        import ctypes
+
+        # f_type is the first field of the struct, which is shorter than this
+        buf = ctypes.create_string_buffer(256)
+        _libc("fstatfs", directory, buf)
+        return os.fstat(directory).st_dev, ctypes.c_long.from_buffer(buf).value
+
+    @staticmethod
+    def freeze(directory):
+        """Write everything to its final place and hold every change until thaw()"""
+        _filesystems_tripwire()
+        import fcntl
+
+        fcntl.ioctl(directory, _FIFREEZE, 0)
+
+    @staticmethod
+    def thaw(directory):
+        """End freeze()"""
+        _filesystems_tripwire()
+        import fcntl
+
+        fcntl.ioctl(directory, _FITHAW, 0)
+
+    @staticmethod
+    def sync(directory):
+        """Write everything to the disk, where a journal may hold a part of it"""
+        _filesystems_tripwire()
+        _libc("syncfs", directory)
 
 
 def connect_system():
@@ -967,6 +1042,7 @@ class HostEnv:
         self.stderr = field("stderr", lambda: sys.stderr)
         self.isatty = field("isatty", lambda: self._stdin_isatty)
         self.disk_free = field("disk_free", lambda: functools.partial(statvfs_free, self.root))
+        self.filesystems = field("filesystems", SystemFilesystems)
         self.nss = field("nss", SystemNSS)
         self.call_with_deadline = field("call_with_deadline", lambda: call_with_deadline)
         self.rpm_lock = field("rpm_lock", lambda: functools.partial(RpmLock, self))
@@ -997,6 +1073,9 @@ class HostEnv:
         self.phase = None
         self.cancel = None
         self.inherit_fds = ()
+        # The HostWriteError about a file system that HostWriter froze and
+        # could not thaw: a program that writes there would wait for ever
+        self.frozen = None
         # Set by the engine for operations that change kernel arguments or
         # the initramfs: returns the other programs that work on boot files
         self.package_scan = _nothing_busy
@@ -1038,8 +1117,11 @@ class HostEnv:
         Before every grubby and dracut call of a run whose engine set
         package_scan: another program that works on boot files and that was
         started since the first scan fails the step in the apply phase and
-        is logged otherwise.
+        is logged otherwise. No command starts while a file system stays
+        frozen.
         """
+        if self.frozen is not None:
+            raise self.frozen
         if os.path.basename(argv[0]) not in ("grubby", "dracut"):
             return
         busy = self.package_scan()
