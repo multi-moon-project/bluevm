@@ -1335,6 +1335,31 @@ def test_bluevm_provisioning_driver_steps(mode):
     )
 
 
+@pytest.mark.parametrize("mode", [DISPLAY_LG, DISPLAY_DIRECT])
+def test_bluevm_provisioning_windows_setup_steps(mode):
+    """
+    The steps in Windows Setup use its own words (Windows 11 26H2), and Enter for
+    the prompt of the DVD: with the virtio keyboard of the profile the firmware
+    passes no other character on.
+    """
+    helps = {definition.step_id: definition.help_text for definition in step_definitions(mode)}
+    assert helps["boot-from-dvd"].startswith(
+        'Press Enter at "Press any key to boot from CD or DVD": other keys do nothing there, '
+        "and the line stays only a few seconds. If you missed it, use Force Off, then Start again."
+    )
+    assert helps["storage-driver"] == (
+        "Select location to install Windows 11 > Load Driver > Browse > the virtio-win DVD > "
+        "viostor > w11 > amd64. Load NetKVM > w11 > amd64 the same way: it is the driver for "
+        "the network."
+    )
+    assert helps[STEP_WINDOWS_INSTALLED] == (
+        "If Windows asks for a network and finds none: Install driver > the virtio-win DVD > "
+        "NetKVM > w11 > amd64."
+    )
+    guest, _record = _install_guest(wizard_conn(), looking_glass=mode == DISPLAY_LG)
+    assert "keyboard" in [dev.type for dev in guest.devices.input if dev.bus == "virtio"]
+
+
 def test_bluevm_provisioning_evaluate_going_back():
     conn = wizard_conn()
     guest, record = _install_guest(conn)

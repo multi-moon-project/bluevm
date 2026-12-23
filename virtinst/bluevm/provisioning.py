@@ -1065,26 +1065,29 @@ def _step_texts(mode):
             _("Start the VM for the Windows installation"),
             _("blueVM checks the host first. The console window opens when the VM runs."),
         ),
+        # Only Enter: the firmware passes no other character of the virtio keyboard on
         "boot-from-dvd": (
             _("Windows Setup started from the DVD"),
             _(
-                'Press a key at "Press any key to boot from CD or DVD". If you missed it, '
-                "use Force Off, then Start again. If the console stays black, look at the "
-                "monitor on the NVIDIA card: the firmware may show its screens there."
+                'Press Enter at "Press any key to boot from CD or DVD": other keys do nothing '
+                "there, and the line stays only a few seconds. If you missed it, use Force Off, "
+                "then Start again. If the console stays black, look at the monitor on the NVIDIA "
+                "card: the firmware may show its screens there."
             ),
         ),
         "storage-driver": (
             _("The disk appeared after loading the storage driver"),
             _(
-                "Where do you want to install Windows? > Load driver > the virtio-win DVD, "
-                "viostor folder for Windows 11, amd64."
+                "Select location to install Windows 11 > Load Driver > Browse > the virtio-win "
+                "DVD > viostor > w11 > amd64. Load NetKVM > w11 > amd64 the same way: it is the "
+                "driver for the network."
             ),
         ),
         STEP_WINDOWS_INSTALLED: (
             _("Windows finished installing and shows the desktop"),
             _(
-                "When Windows asks for a network: Install driver > the virtio-win DVD, "
-                "NetKVM folder."
+                "If Windows asks for a network and finds none: Install driver > the virtio-win "
+                "DVD > NetKVM > w11 > amd64."
             ),
         ),
         "guest-tools": (

@@ -1359,9 +1359,9 @@ Security reports are expected to stay valid after finalisation:
 | Stage | Step id | Kind | Modes | Label (help text in parentheses) |
 |---|---|---|---|---|
 | install | `start-install` | action | both | Start the VM for the Windows installation (gate, section 4.7; the console opens) |
-| install | `boot-from-dvd` | confirm | both | Windows Setup started from the DVD (press a key at "Press any key to boot from CD or DVD"; if you missed it, use Force Off, then Start again. If the console stays black, look at the monitor on the NVIDIA card: the firmware may show its screens there, SAF-20) |
-| install | `storage-driver` | confirm | both | The disk appeared after loading the storage driver (Where do you want to install Windows? > Load driver > the virtio-win DVD, viostor folder for Windows 11, amd64) |
-| install | `windows-installed` | confirm | both | Windows finished installing and shows the desktop (when Windows asks for a network: Install driver > the virtio-win DVD, NetKVM folder) |
+| install | `boot-from-dvd` | confirm | both | Windows Setup started from the DVD (press Enter at "Press any key to boot from CD or DVD": other keys do nothing there, section 9 item 2, and the line stays only a few seconds; if you missed it, use Force Off, then Start again. If the console stays black, look at the monitor on the NVIDIA card: the firmware may show its screens there, SAF-20) |
+| install | `storage-driver` | confirm | both | The disk appeared after loading the storage driver (Select location to install Windows 11 > Load Driver > Browse > the virtio-win DVD > viostor > w11 > amd64; NetKVM > w11 > amd64 the same way, for the network) |
+| install | `windows-installed` | confirm | both | Windows finished installing and shows the desktop (if Windows asks for a network and finds none: Install driver > the virtio-win DVD > NetKVM > w11 > amd64) |
 | drivers | `guest-tools` | confirm | both | Installed the virtio-win guest tools from the virtio-win DVD (In Windows, open the DVD drive virtio-win in Explorer and run virtio-win-guest-tools.exe.) |
 | drivers | `nvidia-driver` | confirm | both | Installed the official NVIDIA driver (In Windows, download the driver for your card from nvidia.com and install it. Device Manager then shows the GPU without an error.) |
 | drivers | `windows-update` | confirm | both | Installed the Windows updates and restarted Windows |
@@ -4108,6 +4108,23 @@ shared registration files get sorted insertions only (section 2).
 ---
 
 ## 9. Needs real hardware (reference host and a real Windows 11 guest)
+
+**What a test VM answered on 23 December 2026.** The Windows 11 26H2 ISO of the
+reference host ran in a VM of a normal user: QEMU 11.1, the devices of the
+install XML, Secure Boot and TPM 2.0, but no graphics card, no libvirt and no
+SPICE window. Nobody accepted the licence terms, so it ended at that page.
+
+- Item 1: the keyboard works in Windows Setup through PS/2. QEMU gives the keys
+  to the PS/2 keyboard as soon as the firmware has ended.
+- Item 2: the prompt stands for three to five seconds, and **only Enter works
+  there**. With a virtio keyboard the firmware passes no other character on;
+  with PS/2 alone every key works. Missed, the screen says "BdsDxe: No bootable
+  option or device was found.", and Force Off and Start bring the prompt back.
+- Item 4: the requirement check runs before the licence page and passes, with 5
+  GB of memory and four vCPUs. The same VM without its TPM is refused there:
+  "The PC must support TPM 2.0."
+
+The list stays, because all of it still has to be seen on the reference host:
 
 1. Keyboard and mouse in Windows Setup and OOBE before vioinput is loaded:
    - implicit PS/2 on q35 through the SPICE console;
