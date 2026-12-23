@@ -2522,11 +2522,6 @@ def test_bluevm_provisioning_gate_usb_card(tmp_path):
     # Two functions that the VM leaves out count as well
     found = _slot_items(conn, tree, False, (GPU, GPU_AUDIO))
     assert [advice for _kind, _status, _detail, advice in found.values()] == [USB_ADVICE] * 2
-    # Also when the controller is the last function that a slot can have (U-2)
-    last = FakeHostTree(tmp_path / "last")
-    last.fixture_device(GPU, "nouveau")
-    last.pci_device(GPU[:-1] + "7", 0x0C0330, "xhci_hcd", None, 0x10DE)
-    assert _slot_items(conn, last, False, (GPU,))[GPU][3] == USB_ADVICE
 
     # A VM from before slice W0, or one edited by hand. Its audio function is
     # not what keeps it from starting.
@@ -2545,6 +2540,36 @@ def test_bluevm_provisioning_gate_usb_card(tmp_path):
     ):
         detail = text % (driver, address, pci_class)
         assert found[address] == ("start-hostdev", STATUS_ERROR, detail, USB_ADVICE)
+
+    # U-2: the controller can be any function of the card
+    tree.remove("/sys/bus/pci/devices/" + GPU_USB)
+    tree.pci_device("0000:01:00.7", 0x0C0330, "xhci_hcd", None, 0x10DE)
+    assert _slot_items(conn, tree, False, (GPU,))[GPU][3] == USB_ADVICE
+
+
+def test_bluevm_provisioning_gate_boot_display(tmp_path):
+    """
+    U-1: the firmware settings are the way out for a card on which the
+    computer shows its picture, but not for one that no VM can have
+    """
+    conn = wizard_conn()
+    tree = FakeHostTree(tmp_path)
+    must_stay = "The firmware uses 0000:01:00.0 as its boot display. It must stay with the host."
+    setting = " Make the integrated GPU the primary display in the firmware setup."
+
+    def boot_display():
+        tree.fixture_device(GPU, "vfio-pci", "1")
+        guest = _mini_guest(conn, _hostdev_xml(GPU, False))
+        items = readiness_items(conn, guest, [], hostfs=tree.hostfs)
+        item = _item(items, "start-boot-vga:" + GPU)
+        assert (item.status, item.title) == (STATUS_ERROR, "Boot display " + GPU)
+        return item.detail, item.advice
+
+    assert boot_display() == (must_stay + setting, None)
+    _usb_card(tree)
+    assert boot_display() == (must_stay, USB_ADVICE)
+    _usb_card(tree, "vfio-pci")
+    assert boot_display() == (must_stay + setting, None)
 
 
 @pytest.mark.parametrize("driver", ["xhci_hcd", "pci-stub", None])

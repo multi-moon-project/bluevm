@@ -5257,6 +5257,7 @@ NO_EFFECT = "Early binding did not take effect for 0000:01:00.0 (driver: %s)"
 UNFINISHED = "0000:01:00.0 is not on vfio-pci while %s is unfinished"
 STAYS = "After a normal restart 0000:01:00.0 stays with its host driver."
 NONE_REMAINS = "No boot entry without early binding remains"
+PRIMARY = "0000:01:00.0 is the primary display of the firmware"
 RESCUE_LEFT = "The rescue entry is the fallback"
 KERNEL_LEFT = "%s is the fallback kernel: it keeps the host driver until a kernel update removes it"
 WOULD_START = "%s would start without the early binding that is set up for 0000:01:00.0"
@@ -5415,7 +5416,8 @@ OTHER_CARD = "The VM needs an NVIDIA GPU without a USB controller."
 @pytest.mark.parametrize("driver", ["xhci_hcd", "pci-stub", None])
 def test_bluevm_vfio_binding_usb_card(hosts, driver):
     # S7N-01: setup-vfio refuses a card with a USB controller, so nobody is
-    # sent there, whatever else is wrong with this start
+    # sent there, whatever else is wrong with this start. U-1: the other
+    # results would do so, or ask for a change that does not help the card.
     def prepare(build):
         _builtin("usb/host/xhci-pci")(build)
         build.rebind(THIRD, driver, driver and driver.replace("-", "_"))
@@ -5433,8 +5435,6 @@ def test_bluevm_vfio_binding_usb_card(hosts, driver):
     ]
 
     def check():
-        # U-1: nothing beside it, for each other result has an advice that
-        # cannot help this card
         for each in host.both():
             [item] = each.checks()
             assert (item["status"], item["title"]) == ("error", BOUND)
@@ -5442,7 +5442,7 @@ def test_bluevm_vfio_binding_usb_card(hosts, driver):
             assert (item["advice"], item["action"]) == (OTHER_CARD, None)
 
     check()
-    # The monitor is on the card
+    # From here on the card is the boot display too
     host.build.write(host.build.devpaths[RTX] + "/boot_vga", "1\n")
     check()
     # Settings of somebody else, and a file in the place of blueVM's
@@ -5462,17 +5462,15 @@ def test_bluevm_vfio_binding_usb_card(hosts, driver):
     lines[0] = "0000:01:00.0 (display, 10de:2482): driver vfio-pci."
     lines[1] = "0000:01:00.1 (audio, 10de:228b): driver vfio-pci."
     check()
-    # While a change is unfinished, only finishing it helps
+    # While a change is unfinished, only finishing it helps, and nobody knows
+    # what the next start gives to vfio-pci
     txid = _invalid(host, "setup-vfio")
-    item = host.binding()
-    assert (item["status"], item["title"]) == ("error", UNFINISHED % txid)
-    assert USB_CARD not in item["detail"]
-    title = "0000:01:00.0 is the primary display of the firmware"
-    assert _titles(host)[1] == ("error", title)
-    # With the controller on vfio-pci it is a card like any other
+    assert _titles(host) == [("error", UNFINISHED % txid), ("error", PRIMARY)]
+    assert USB_CARD not in host.binding()["detail"]
+    # Once somebody has bound the controller too, the card is like any other
     host.build.rebind(THIRD, "vfio-pci", "vfio_pci")
     for each in host.both():
-        assert _titles(each)[:2] == [("ok", BOUND), ("error", title)]
+        assert _titles(each)[:2] == [("ok", BOUND), ("error", PRIMARY)]
 
 
 def test_bluevm_vfio_binding_usb_card_beside(hosts):
@@ -6503,17 +6501,16 @@ def test_bluevm_vfio_binding_images(hosts):
 
 def test_bluevm_vfio_binding_boot_vga(hosts):
     # SEC-21
-    title = "0000:01:00.0 is the primary display of the firmware"
     firmware = "Make the integrated graphics the primary display in the firmware settings."
     host = hosts(prepare=lambda build: _gpu(build, boot_vga=True))
     for each in host.both():
-        assert _titles(each) == [("error", BOUND), ("error", title)]
+        assert _titles(each) == [("error", BOUND), ("error", PRIMARY)]
         item = each.checks()[1]
         assert (item["advice"], item["action"]) == (firmware, None)
     host = _set_up(hosts)
     host.build.write(host.build.devpaths[RTX] + "/boot_vga", "1\n")
     for each in host.both():
-        assert _titles(each) == [("ok", BOUND), ("error", title), ("info", RESCUE_LEFT)]
+        assert _titles(each) == [("ok", BOUND), ("error", PRIMARY), ("info", RESCUE_LEFT)]
         assert each.checks()[1]["advice"] == firmware + " " + SSH
 
 

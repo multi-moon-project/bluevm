@@ -2963,6 +2963,7 @@ class _Slot:
         )
         self.address = str(gpu.address)
         self.key = gpu.address.slot_key
+        self.has_host_usb = gpu.has_host_usb
         self.states = [state for state in states if state is not None]
         self.unbound = [state for state in self.states if state.driver != VFIO_DRIVER]
         self.ids = {
@@ -3080,9 +3081,8 @@ def check_gpu_binding(env, _conn):
             results.append(slot.result(STATUS_INFO, title, lines, note=True))
             continue
         results.append(_binding_result(host, slot))
-        if host.unfinished is None and _has_host_usb(slot):
-            # setup-vfio refuses the card, so what else is wrong with this
-            # start needs no advice (U-1)
+        if slot.has_host_usb and host.unfinished is None:
+            # The advice of the results below does not help such a card
             continue
         results += _boot_vga_results(host, slot)
         # Files and images may be half changed while a change is unfinished
@@ -3092,11 +3092,6 @@ def check_gpu_binding(env, _conn):
             results += _setting_results(host, slot)
             results.append(_fallback_result(host, slot))
     return results
-
-
-def _has_host_usb(slot):
-    """A card whose USB controller stays with the host: setup-vfio refuses it"""
-    return any(detect.is_host_usb(state.pci_class, state.driver) for state in slot.states)
 
 
 def _host_card_text(host, slot, slots):
@@ -3178,8 +3173,8 @@ def _binding_result(host, slot):
     )
     if host.unfinished is not None:
         return _unfinished_result(host, slot, lines)
-    if _has_host_usb(slot):
-        # No other advice below helps the card
+    if slot.has_host_usb:
+        # setup-vfio refuses the card, and no other advice below helps it
         lines += [
             detect.usb_card_reason(),
             _(

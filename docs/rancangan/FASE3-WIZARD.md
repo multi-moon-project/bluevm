@@ -1610,8 +1610,9 @@ group of the card cannot be used. The ids and statuses of that slot stay those
 of the table. The texts lose their last sentence ("Bind it to vfio-pci first.",
 "Bind it to vfio-pci at boot first.", "Remove it in the VM details."), and the
 advice of each ERROR is the hand-off text of section 3.9 for such a card, which
-says how to take out all of it. The results of the Host Check do not change
-that.
+says how to take out all of it. The same goes for `start-boot-vga`, whose last
+sentence names the firmware setup, because no setting there helps such a card
+(U-1). The results of the Host Check do not change that.
 
 **Huge page rules for `start-hugepages`:**
 
@@ -3026,10 +3027,11 @@ All other profile tests pass unchanged.
   function of a GPU with a USB controller keeps the id and the status of the
   table and gets the advice to take the whole card out of the VM: with
   `managed='no'` and `managed='yes'`, with and without a `gpu-binding` result,
-  with the controller on a host driver, on `pci-stub` or on none, and when the
-  VM leaves it out. Such a controller in another slot, on vfio-pci or in a card
-  of another maker changes no text, and neither does the serial bus controller
-  of a card alone.
+  with the controller on a host driver, on `pci-stub` or on none, in the last
+  function of the slot (U-2), and when the VM leaves it out. `start-boot-vga`
+  has that advice for such a card, and else names the firmware setup (U-1).
+  Such a controller in another slot, on vfio-pci or in a card of another maker
+  changes no text, and neither does the serial bus controller of a card alone.
 - **Remote (T-10).**
   - With a recording HostFS on the remote URI: zero reads, a
     `start-hostdev-remote` INFO, and `needs_ack` set.

@@ -3028,16 +3028,6 @@ def test_bluevm_hooks_check_guard_in_use_for_good(hosts, vendor, driver, advice)
     assert found == (ERROR, lines + [_managed_text(CARD[0])], [advice])
 
 
-def test_bluevm_hooks_check_guard_left_with_usb(hosts):
-    # U-2: somebody else binds the display function of this card. One USB
-    # controller among the functions that stay with the host is enough: that
-    # port is the reason, and not the maker.
-    prepare = _card(0x1002, "vfio-pci", "snd_hda_intel", "xhci_hcd")
-    lines = [AUDIO_LEFT % (CARD[1], "snd_hda_intel"), LEFT_OUT % (CARD[2], "xhci_hcd")]
-    found = _check_guard(hosts, prepare, _pci(CARD[0]))
-    assert found == (WARNING, lines, [PORT_ADVICE])
-
-
 BOOT_DISPLAY = "PCI device %s is the boot display of the host and must stay with the host."
 FIRMWARE_ADVICE = "Make the integrated graphics the primary display in the firmware settings."
 
@@ -3210,6 +3200,10 @@ def test_bluevm_hooks_check_guard_usb_c_left_out(hosts, vendor):
     # Nobody is told to set managed='no', which ends in the same warning
     found = _check_guard(hosts, bound, _pci(display, "yes"), _pci(audio, "yes"))
     assert found == (WARNING, [left_out, _managed_text(display, audio)], [PORT_ADVICE])
+    # U-2: the controller is the reason also when it is not all that is left
+    prepare = _card(vendor, "vfio-pci", "snd_hda_intel", "xhci_hcd")
+    lines = [AUDIO_LEFT % (audio, "snd_hda_intel"), left_out]
+    assert _check_guard(hosts, prepare, _pci(display)) == (WARNING, lines, [PORT_ADVICE])
     # When the host does not use the controller, the VM can have the rest
     for driver in (None, "pci-stub", "vfio-pci"):
         prepare = _card(vendor, "vfio-pci", "vfio-pci", driver)

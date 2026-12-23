@@ -2212,16 +2212,22 @@ def _pci_items(conn, guest, results, remote, hfs, created):
     }
     for address, managed in functions:
         if boot_vga_state(hfs, address) is True:
+            text = _("The firmware uses %s as its boot display. It must stay with the host.")
+            advice = None
+            if gpu_slots.get(address.slot_key):
+                # No setting of the firmware helps a card that no VM can have
+                advice = gpu_handoff_text(results, address, None, host_usb=True)
+            else:
+                text += " " + _(
+                    "Make the integrated GPU the primary display in the firmware setup."
+                )
             items.append(
                 GateItem(
                     "start-boot-vga:" + str(address),
                     hostcheck.STATUS_ERROR,
                     _("Boot display %s") % str(address),
-                    _(
-                        "The firmware uses %s as its boot display. It must stay with the host. "
-                        "Make the integrated GPU the primary display in the firmware setup."
-                    )
-                    % str(address),
+                    text % str(address),
+                    advice,
                 )
             )
         item = _classify_function(
