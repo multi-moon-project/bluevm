@@ -230,6 +230,8 @@ class Plan:
     ``steps`` for the engine. ``satisfied`` means that a privileged look
     found every change already in effect. ``record_fields`` holds what the
     record stores besides the steps: "fallback" and "from_source".
+    ``finished`` is only for a rollback: True when it undoes an applied
+    record, False for an open one.
     """
 
     __slots__ = (
@@ -244,6 +246,7 @@ class Plan:
         "backup_bytes",
         "satisfied",
         "record_fields",
+        "finished",
     )
 
     def __init__(
@@ -259,6 +262,7 @@ class Plan:
         backup_bytes=0,
         satisfied=False,
         record_fields=None,
+        finished=None,
     ):
         self.operation = operation
         self.changes = list(changes)
@@ -271,6 +275,7 @@ class Plan:
         self.backup_bytes = backup_bytes
         self.satisfied = satisfied
         self.record_fields = dict(record_fields or {})
+        self.finished = finished
         unknown = sorted(set(self.record_fields) - set(_RECORD_FIELDS))
         if unknown:
             raise ValueError("Unknown record fields: %s" % ", ".join(unknown))
@@ -282,6 +287,11 @@ class Plan:
             "operation": self.operation,
             "changes": [[c.change_id, c.kind, c.action, c.target, c.params] for c in self.changes],
         }
+        if self.finished is not None:
+            # An open change can still be completed before its rollback has the
+            # lock. The undo often looks the same then, but nobody has agreed
+            # to undo a finished change.
+            payload["finished"] = self.finished
         data = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return "sha256:" + hashlib.sha256(data.encode("ascii")).hexdigest()
 
@@ -2135,6 +2145,7 @@ def _refused(plan, refusals, state=None, txid=None):
         refusals=refusals,
         reboot_required=plan.reboot_required,
         backup_bytes=plan.backup_bytes,
+        finished=plan.finished,
     )
     return TxResult(state, txid, hostcli.EXIT_REFUSED, plan=refused)
 
@@ -2671,6 +2682,7 @@ def _inverse_plan(env, tx):
         steps=started,
         notes=notes,
         reboot_required=reboot,
+        finished=tx.record["state"] == "applied",
     )
 
 

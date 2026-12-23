@@ -3351,6 +3351,41 @@ def test_bluevm_txn_rollback_changed_meanwhile(hosts):
 
 
 @pytest.mark.usefixtures("ops")
+def test_bluevm_txn_rollback_finished_meanwhile(hosts):
+    # S10 review, F1: an open change is completed after its rollback was read.
+    # The undo looks the same, but nobody agreed to undo a finished change.
+    env = hosts()
+    txid = _apply(env, *MIXED)
+    record = _record(env, txid)
+    done = fakes.host_tree(env.root)
+
+    def write(**fields):
+        _put(env, _record_path(txid), json.dumps(dict(record, **fields)))
+        return True
+
+    # As it is between the last step and the state "applied"
+    write(state="applying", applied_at=None)
+    read = _json(env, "rollback", txid, "--dry-run")
+    assert read["result"]["state"] == "applying"
+    result = txn.rollback(env, txn.TxStore(env), txid, confirm=lambda _plan: write())
+    assert (result.exit_code, result.state) == (hostcli.EXIT_PLAN_CHANGED, "applied")
+    assert result.plan.digest() != read["plan"]["digest"]
+    expect = ["--yes", "--expect-plan", read["plan"]["digest"]]
+    obj = _json(env, "rollback", txid, *expect, wanted=hostcli.EXIT_PLAN_CHANGED)
+    assert (obj["result"]["state"], obj["plan"]["digest"]) == ("applied", result.plan.digest())
+    assert obj["plan"]["changes"] == read["plan"]["changes"]
+    assert fakes.host_tree(env.root) == done
+    # A refusal does not change the digest
+    fakes.SysfsBuilder(env.root, env).container_marker("/run/.containerenv")
+    refused = _json(env, "rollback", txid, "--dry-run", wanted=hostcli.EXIT_REFUSED)
+    assert refused["plan"]["digest"] == obj["plan"]["digest"]
+    os.unlink(_local(env, "/run/.containerenv"))
+    # Whoever has read that the change is finished can undo it
+    expect[-1] = obj["plan"]["digest"]
+    assert _json(env, "rollback", txid, *expect)["result"]["state"] == "rolled-back"
+
+
+@pytest.mark.usefixtures("ops")
 def test_bluevm_txn_rollback_confirmation(hosts):
     env = hosts()
     txid = _apply(env, *MIXED)

@@ -12,7 +12,8 @@ lets bluevm-host make the change as root after Apply. virtinst.bluevm.hostclient
 runs bluevm-host, in a worker thread: first the dry run, whose plan the
 dialog shows in full, then the change with the digest of that plan. When the
 plan is another one by then, nothing changes, and the dialog shows the new
-plan and asks again.
+plan and asks again. A rollback is offered for an unfinished change only: when
+bluevm-host has finished that change by then, the dialog offers no rollback.
 
 Nothing here can end bluevm-host while it runs as root. Until it has ended,
 the dialog stays open and has no Cancel.
@@ -54,9 +55,11 @@ class Answer:
     plan: typing.Optional[dict] = None
     # The change takes effect after a restart of the computer
     restart: bool = False
-    # Nothing has started: the user can click the same button again
+    # Nothing has started: the user can click the same button again, or
+    # without a plan ask for one
     again: bool = False
-    # bluevm-host has run as root, so the host may be another one now
+    # The results of the page are old: Apply has reached bluevm-host, or the
+    # answer contradicts them
     ran: bool = False
 
 
@@ -66,8 +69,11 @@ class Answer:
 
 
 def needs_root(fix):
-    """Whether only root can make the plan of ``fix``: nobody else can read a record"""
-    return fix.command == "rollback"
+    """
+    Whether the plan of ``fix`` is read as root. Nobody else can read a
+    record, or the boot images that setup-vfio warns about.
+    """
+    return fix.command in ("rollback", "setup-vfio")
 
 
 def describe(fix):
@@ -85,8 +91,9 @@ def describe(fix):
         "rollback": (
             _("Undo an unfinished change"),
             _(
-                "The change %(txid)s did not finish. This undoes what it has changed. Until then "
-                "bluevm-host makes no other change."
+                "The change %(txid)s was not finished when the Host Check looked. If bluevm-host "
+                "is still running, wait until it has finished. If it was interrupted, this undoes "
+                "what it has changed. Until then bluevm-host makes no other change."
             )
             % {"txid": target},
         ),
@@ -145,10 +152,14 @@ def plan_text(plan):
 def _result_text(outcome):
     """The messages and the manual steps of the "result" field of an answer"""
     messages = [printable(message) for message in outcome["messages"]]
-    if outcome["manual_steps"]:
+    steps = ["  " + printable(step) for step in outcome["manual_steps"]]
+    if any(step.endswith(" --abandon") for step in steps):
+        # Before this command closes the record, something has to be repaired
+        # by hand, and only a message says so: the order of the terminal
+        messages += steps
+    elif steps:
         # The last message introduces the commands. What has to be done comes
         # first, then what happened.
-        steps = ["  " + printable(step) for step in outcome["manual_steps"]]
         messages = messages[-1:] + steps + [""] + messages[:-1]
     return "\n".join(messages)
 
@@ -158,17 +169,17 @@ def _result_text(outcome):
 ###############################
 
 
-def ask_first():
+def ask_first(fix):
     """The Answer that explains the password windows before the first one opens"""
-    return Answer(
-        hostcheck.STATUS_INFO,
-        _(
-            "Only root can read what has to be undone. blueVM asks for the administrator "
-            "password twice: now to show the changes, which changes nothing, and again after "
-            "you click Apply."
-        ),
-        again=True,
+    reason = {
+        "rollback": _("Only root can read what has to be undone."),
+        "setup-vfio": _("Only root can read the images that the computer starts from."),
+    }[fix.command]
+    passwords = _(
+        "blueVM asks for the administrator password twice: now to show the changes, which "
+        "changes nothing, and again after you click Apply."
     )
+    return Answer(hostcheck.STATUS_INFO, reason + " " + passwords, again=True)
 
 
 def read_plan(fix):
@@ -177,7 +188,7 @@ def read_plan(fix):
         result = hostclient.preview(fix.command, fix.args, privileged=needs_root(fix))
         problem = result.message
         if not problem:
-            return _preview_answer(result.data)
+            return _preview_answer(fix, result.data)
     except hostclient.HelperUnavailable as e:
         problem = str(e)
     except Exception as e:
@@ -195,7 +206,7 @@ def make_change(fix, plan):
         result = hostclient.apply(fix.command, fix.args, plan["digest"])
         if result.cancelled or result.not_authorized:
             return _nothing_changed(result.message, plan, again=True)
-        return _change_answer(result, plan)
+        return _change_answer(fix, result, plan)
     except hostclient.HelperUnavailable as e:
         return _nothing_changed(str(e), plan, again=True)
     except Exception as e:
@@ -220,7 +231,7 @@ def _unknown(problem):
     blocks = [_clean(problem), hint + "\n  sudo bluevm-host history"]
     return Answer(
         hostcheck.STATUS_ERROR,
-        _("blueVM does not know whether the change was made."),
+        _("blueVM does not know whether anything was changed."),
         "\n\n".join(block for block in blocks if block),
         ran=True,
     )
@@ -240,21 +251,52 @@ def _plan_answer(plan):
     return Answer(status, message, text, plan=plan)
 
 
-def _preview_answer(data):
+def _finished_answer(fix, outcome):
+    """
+    The Answer when the change that ``fix`` would undo is completed by now, or
+    None. The Host Check offers to undo only an unfinished change: nobody has
+    asked to undo this one.
+    """
+    if fix.command != "rollback" or not outcome or outcome["state"] != "applied":
+        return None
+    message = _("bluevm-host has finished this change in the meantime. There is nothing to undo.")
+    return Answer(hostcheck.STATUS_OK, message, ran=True)
+
+
+def _preview_answer(fix, data):
     """The Answer for the JSON of a dry run that ended without an error"""
-    if data["plan"] is not None:
-        return _plan_answer(data["plan"])
-    # The transaction of a rollback is closed already
-    text = _result_text(data["result"])
-    return Answer(hostcheck.STATUS_OK, _("There is nothing to do."), text)
+    plan, outcome = data["plan"], data["result"]
+    if fix.command != "rollback":
+        return _plan_answer(plan)
+    answer = _finished_answer(fix, outcome)
+    if answer is not None:
+        return answer
+    if plan is not None:
+        answer = _plan_answer(plan)
+    else:
+        message = _("There is nothing left to undo.")
+        answer = Answer(hostcheck.STATUS_OK, message, _result_text(outcome))
+    if plan is None or outcome["state"] is None:
+        # No record is left to undo. The journal, which the page reads, may
+        # not say so yet after a crash, and no dry run corrects it.
+        hint = _(
+            "If the Host Check still lists this change as unfinished, run this command in a "
+            "terminal. It corrects the list:"
+        )
+        answer.text += "\n\n%s\n  sudo bluevm-host rollback %s" % (hint, fix.args[-1])
+        answer.ran = True
+    return answer
 
 
-def _change_answer(result, shown):
+def _change_answer(fix, result, shown):
     """The Answer for a HelperResult of Apply. ``shown`` is the plan that the user confirmed."""
     data = result.data or {}
     # An unexpected error has neither
     plan, outcome = data.get("plan"), data.get("result")
     code = result.exit_code
+    finished = _finished_answer(fix, outcome)
+    if finished is not None:
+        return finished
     if plan is not None and code in (hostcli.EXIT_REFUSED, hostcli.EXIT_PLAN_CHANGED):
         # Another plan than the one that the user confirmed
         answer = _plan_answer(plan)
@@ -267,29 +309,29 @@ def _change_answer(result, shown):
         answer.ran = True
         return answer
     if code == hostcli.EXIT_OK and (plan or outcome):
-        return _done_answer(plan, outcome)
+        return _done_answer(plan, outcome, shown)
     if outcome is None:
         return _unknown(result.message)
 
     text = _result_text(outcome)
     if code == hostcli.EXIT_BUSY:
-        # The user can try again when the other one has finished
-        return Answer(
-            hostcheck.STATUS_WARNING, text, plan_text(shown), plan=shown, again=True, ran=True
-        )
+        # The user can try again when the other one has finished. That one may
+        # work on the change that a rollback undoes: its plan is read again.
+        answer = Answer(hostcheck.STATUS_WARNING, text, again=True, ran=True)
+        if fix.command != "rollback":
+            answer.text, answer.plan = plan_text(shown), shown
+        return answer
     if code == hostcli.EXIT_FAILED_RESTORED:
-        message = _("The change failed. Everything is as it was before.")
+        message = _("This did not work. Everything is as it was before you clicked Apply.")
         return Answer(hostcheck.STATUS_WARNING, message, text, ran=True)
     if code == hostcli.EXIT_RESTORE_INCOMPLETE:
-        message = _(
-            "The change failed, and not everything is as it was before. Run the commands below "
-            "in a terminal, in this order."
-        )
+        # Something is not as it was, or only the record could not be closed
+        message = _("This is not finished. Run the commands below in a terminal, in this order.")
         return Answer(hostcheck.STATUS_ERROR, message, text, ran=True)
     return _unknown(result.message or text)
 
 
-def _done_answer(plan, outcome):
+def _done_answer(plan, outcome, shown):
     """The Answer for exit status 0 of Apply, which alone does not say that anything changed"""
     messages = {
         "applied": _("The change was made."),
@@ -299,8 +341,21 @@ def _done_answer(plan, outcome):
     if message is None:
         text = _result_text(outcome) if outcome else _clean("\n".join(plan["notes"]))
         return Answer(hostcheck.STATUS_INFO, _("There was nothing to do."), text, ran=True)
-    restart = bool(plan and plan["reboot_required"])
-    return Answer(hostcheck.STATUS_OK, message, _result_text(outcome), restart=restart, ran=True)
+    if not plan:
+        return Answer(hostcheck.STATUS_OK, message, _result_text(outcome), ran=True)
+    # Root can find more than the user whose plan was on display, and the
+    # digest covers neither warnings nor notes
+    seen = shown["warnings"] + shown["notes"] + outcome["messages"]
+    warnings = [printable(each) for each in plan["warnings"] if each not in seen]
+    notes = [printable(each) for each in plan["notes"] if each not in seen]
+    blocks = [_("Warning: %s") % each for each in warnings] + [_result_text(outcome)] + notes
+    return Answer(
+        hostcheck.STATUS_WARNING if warnings else hostcheck.STATUS_OK,
+        message,
+        "\n\n".join(blocks),
+        restart=plan["reboot_required"],
+        ran=True,
+    )
 
 
 ##############
@@ -311,9 +366,9 @@ def _done_answer(plan, outcome):
 class vmmBlueVMHostSetup(vmmGObjectUI):
     """
     The dialog that shows what a Fix of the Host Check page changes and has
-    bluevm-host make the change. ``on_ran()`` is called after each Apply
-    that reached bluevm-host, however it ended: the results of the page are
-    old then.
+    bluevm-host make the change. ``on_ran()`` is called when the results of
+    the page are old: after each Apply that reached bluevm-host, however it
+    ended, and when an answer shows that the host is another one by now.
     """
 
     def __init__(self, on_ran):
@@ -323,7 +378,8 @@ class vmmBlueVMHostSetup(vmmGObjectUI):
         # The plan that Apply would make, and the long text on display
         self._plan = None
         self._text = None
-        # Every worker gets a new generation. The Answer of an older one is dropped.
+        # Every show() starts a new generation. The Answer of a worker of an older
+        # one is dropped.
         self._generation = 0
         # bluevm-host runs through pkexec, or pkexec still asks for the password
         self._as_root = False
@@ -349,12 +405,15 @@ class vmmBlueVMHostSetup(vmmGObjectUI):
             self.topwin.present()
             return
         log.debug("Showing the host setup dialog for %s", fix)
+        # A worker may still read the plan of the previous Fix: the user closed
+        # the dialog, or assistive technology clicked behind the modal window
+        self._generation += 1
         self._fix = fix
         title, text = describe(fix)
         self.widget("hostsetup-title").set_text(title)
         self.widget("hostsetup-summary").set_text(text)
         if needs_root(fix):
-            self._show_answer(ask_first())
+            self._show_answer(ask_first(fix))
         else:
             self._read_plan()
         self.topwin.set_transient_for(parent)
@@ -367,8 +426,6 @@ class vmmBlueVMHostSetup(vmmGObjectUI):
             # A change that runs behind a closed dialog would look cancelled
             return 1
         log.debug("Closing the host setup dialog")
-        # Drop the plan of a worker that is still running
-        self._generation += 1
         self.topwin.hide()
         return 1
 
@@ -450,7 +507,6 @@ class vmmBlueVMHostSetup(vmmGObjectUI):
         Show the Answer ``meanwhile`` while func(*args) runs in a thread, then
         the Answer that it returns
         """
-        self._generation += 1
         self._as_root = as_root
         self._show_answer(meanwhile, busy=True)
         if as_root:

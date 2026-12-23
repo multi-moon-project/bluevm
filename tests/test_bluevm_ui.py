@@ -47,6 +47,7 @@ rest.
 
 import ast
 import collections
+import errno
 import fnmatch
 import functools
 import glob
@@ -55,6 +56,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import textwrap
@@ -4660,8 +4662,14 @@ def test_bluevm_ui_fix_commands(monkeypatch):
         argv = hostclient.build_argv(fix.command, fix.args, False, helper="bluevm-host")
         assert argv == ["bluevm-host"] + words + ["--dry-run", "--json"]
         described[" ".join(words)] = uihostsetup.describe(fix)
-        # Nobody but root can read the record of a change
-        assert uihostsetup.needs_root(fix) == (fix.command == "rollback")
+        # Nobody but root can read the record of a change, or look into the
+        # boot images. What the others miss is in the answer to Apply.
+        needs_root = fix.command in ("rollback", "setup-vfio")
+        assert uihostsetup.needs_root(fix) == needs_root
+        if needs_root:
+            reason, twice = uihostsetup.ask_first(fix).message.split(". ", 1)
+            assert reason.startswith("Only root can read ")
+            assert twice == _TWICE.split(". ", 1)[1]
 
     assert {command: title for command, (title, _text) in described.items()} == {
         "install-hooks": "Install the hook of blueVM",
@@ -4672,7 +4680,9 @@ def test_bluevm_ui_fix_commands(monkeypatch):
     texts = [text for _title, text in described.values()]
     # A VM that starts meanwhile fails, or runs without the hook
     assert texts[0].endswith("Do not start a VM until the installation has finished.")
-    assert "The change %s did not finish." % _TXID in texts[1]
+    assert "The change %s was not finished when the Host Check looked." % _TXID in texts[1]
+    # The journal cannot tell a change that still runs from one that broke off
+    assert "If bluevm-host is still running, wait until it has finished." in texts[1]
     assert "after the next restart" in texts[2]
     assert "holds the graphics card 0000:0a:00.1: " in texts[3]
 
@@ -4958,12 +4968,15 @@ _READ_AGAIN = (
 )
 _CANNOT = "bluevm-host cannot make this change now. Nothing was changed."
 _NOTHING_TO_DO = "There is nothing to do."
-_RESTORED = "The change failed. Everything is as it was before."
-_NOT_RESTORED = (
-    "The change failed, and not everything is as it was before. Run the commands below in a "
-    "terminal, in this order."
+_NOTHING_LEFT = "There is nothing left to undo."
+_CORRECT_LIST = (
+    "If the Host Check still lists this change as unfinished, run this command in a terminal. It "
+    "corrects the list:\n  sudo bluevm-host rollback "
 )
-_NOT_KNOWN = "blueVM does not know whether the change was made."
+_FINISHED = "bluevm-host has finished this change in the meantime. There is nothing to undo."
+_RESTORED = "This did not work. Everything is as it was before you clicked Apply."
+_NOT_RESTORED = "This is not finished. Run the commands below in a terminal, in this order."
+_NOT_KNOWN = "blueVM does not know whether anything was changed."
 _HISTORY = (
     "Before you do anything else, run this command in a terminal. It lists the changes and how "
     "each one ended:\n  sudo bluevm-host history"
@@ -5147,7 +5160,12 @@ def _fields(answer):
     return answer.status, answer.message, answer.text, answer.plan, flags
 
 
-_ROLLBACK_PLAN = _plan(operation="rollback", changes=0, notes=["Only the record is closed."])
+_ROLLBACK_PLAN = _plan("Remove it.", operation="rollback")
+_ONLY_THE_RECORD = _plan(operation="rollback", changes=0, notes=["Only the record is closed."])
+_ROLLBACK_REFUSED = _plan(
+    operation="rollback", changes=0, refusals=[txn.Refusal("no", "It is not possible.")]
+)
+_ROLLBACK_REFUSED_TEXT = "Refused (no): It is not possible."
 _CLOSED = _result_field("rolled-back", "Nothing to do: it is undone.")
 
 
@@ -5168,14 +5186,13 @@ _CLOSED = _result_field("rolled-back", "Nothing to do: it is undone.")
         # A rollback has a record to close, also when nothing else is left
         (
             _ROLLBACK,
-            _answer(0, plan=_ROLLBACK_PLAN, result=None),
-            (INFO, _READ_IT, "Only the record is closed.", _ROLLBACK_PLAN),
+            _answer(0, plan=_ONLY_THE_RECORD, result=_result_field("applying")),
+            (INFO, _READ_IT, "Only the record is closed.", _ONLY_THE_RECORD),
         ),
-        # ... unless that has happened meanwhile
         (
             _ROLLBACK,
-            _answer(0, plan=None, result=_CLOSED),
-            (OK, _NOTHING_TO_DO, "Nothing to do: it is undone.", None),
+            _answer(8, plan=_ROLLBACK_REFUSED, result=_result_field("applying")),
+            (ERROR, _CANNOT, _ROLLBACK_REFUSED_TEXT, None),
         ),
         (_SETUP_IOMMU, _failed("No\x1b."), (WARNING, "No\\x1b.\nNothing was changed.", "", None)),
         (
@@ -5208,6 +5225,40 @@ def test_bluevm_ui_read_plan(monkeypatch, fix, answer, expected):
     assert _fields(found) == expected + (set(),)
     prompt = "#" if fix is _ROLLBACK else "$"
     assert ui.commands() == [" ".join([prompt, fix.command] + fix.args + ["--dry-run", "--json"])]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        # The change was only running when the page listed it as unfinished
+        (
+            _answer(0, plan=_ROLLBACK_PLAN, result=_result_field("applied")),
+            (OK, _FINISHED, "", None),
+        ),
+        (
+            _answer(8, plan=_ROLLBACK_REFUSED, result=_result_field("applied")),
+            (OK, _FINISHED, "", None),
+        ),
+        # No record is left to undo, which the journal may not know yet
+        (
+            _answer(0, plan=None, result=_CLOSED),
+            (
+                OK,
+                _NOTHING_LEFT,
+                "Nothing to do: it is undone.\n\n" + _CORRECT_LIST + _TXID,
+                None,
+            ),
+        ),
+        (
+            _answer(8, plan=_ROLLBACK_REFUSED, result=_result_field(None)),
+            (ERROR, _CANNOT, _ROLLBACK_REFUSED_TEXT + "\n\n" + _CORRECT_LIST + _TXID, None),
+        ),
+    ],
+)
+def test_bluevm_ui_read_plan_old_page(monkeypatch, answer, expected):
+    """The change is not unfinished any more: the dialog says so, and the page is read again"""
+    _LocalPage(monkeypatch, answers=[answer])
+    assert _fields(uihostsetup.read_plan(_ROLLBACK)) == expected + ({"ran"},)
 
 
 @pytest.mark.parametrize(
@@ -5257,6 +5308,12 @@ def test_bluevm_ui_read_plan_warning(monkeypatch):
             _answer(0, plan=_plan(reboot_required=True), result=_CLOSED),
             (OK, "The change is undone.", "Nothing to do: it is undone.", None),
             "ran restart",
+        ),
+        # ... by somebody else, before this one made a plan
+        (
+            _answer(0, plan=None, result=_CLOSED),
+            (OK, "The change is undone.", "Nothing to do: it is undone.", None),
+            "ran",
         ),
         (
             _answer(0, plan=_plan(changes=0, reboot_required=True, notes=["On."]), result=None),
@@ -5343,6 +5400,23 @@ def test_bluevm_ui_read_plan_warning(monkeypatch):
             ),
             "ran",
         ),
+        # ... unless a repair by hand has to come before the last command
+        (
+            _answer(
+                7,
+                plan=_PLAN,
+                result=_result_field(
+                    "failed", "Repair x.", "Finish with:", steps=["sudo a", "sudo b --abandon"]
+                ),
+            ),
+            (
+                ERROR,
+                _NOT_RESTORED,
+                "Repair x.\nFinish with:\n  sudo a\n  sudo b --abandon",
+                None,
+            ),
+            "ran",
+        ),
         # Nobody knows how these ended
         (
             _failed("Unexpected error: disk."),
@@ -5391,6 +5465,65 @@ def test_bluevm_ui_make_change(monkeypatch, answer, expected, flags):
     found = uihostsetup.make_change(_SETUP_IOMMU, _PLAN)
     assert _fields(found) == expected + (set(flags.split()),)
     assert ui.commands() == ["# setup-iommu --yes --json --expect-plan " + _PLAN["digest"]]
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected", "flags"),
+    [
+        # The change was only running: nobody has agreed to undo it now
+        (
+            _answer(10, plan=_ROLLBACK_PLAN, result=_result_field("applied", "It changed.")),
+            (OK, _FINISHED, "", None),
+            "ran",
+        ),
+        (
+            _answer(8, plan=_ROLLBACK_REFUSED, result=_result_field("applied")),
+            (OK, _FINISHED, "", None),
+            "ran",
+        ),
+        # Still unfinished, and there is something else to undo by now
+        (
+            _answer(10, plan=_ROLLBACK_PLAN, result=_result_field("applying", "It changed.")),
+            (WARNING, _READ_AGAIN, "Remove it.", _ROLLBACK_PLAN),
+            "ran",
+        ),
+        # Another one works, perhaps on this change: no Apply before the plan
+        # is read again
+        (
+            _answer(11, plan=_ONLY_THE_RECORD, result=_result_field("applying", _BUSY)),
+            (WARNING, _BUSY, "", None),
+            "again ran",
+        ),
+    ],
+)
+def test_bluevm_ui_make_change_rollback(monkeypatch, answer, expected, flags):
+    """A rollback undoes the unfinished change that the user has read about, and nothing else"""
+    ui = _LocalPage(monkeypatch, answers=[answer])
+    found = uihostsetup.make_change(_ROLLBACK, _ONLY_THE_RECORD)
+    assert _fields(found) == expected + (set(flags.split()),)
+    command = "# rollback %s --yes --json --expect-plan %s"
+    assert ui.commands() == [command % (_TXID, _ONLY_THE_RECORD["digest"])]
+
+
+def test_bluevm_ui_make_change_root_view(monkeypatch):
+    """
+    Root can find more than the user whose plan the dialog showed: the
+    warnings and notes that are new come with the result, each once
+    """
+    notes = ["Known note.", "New note\x1b.", "Restart."]
+    result = _result_field("applied", "Applied as x.", "Restart.")
+    answers = [
+        _answer(0, plan=_plan(warnings=["Known.", "New\x1b."], notes=notes), result=result),
+        _answer(0, plan=_plan(warnings=["Known."], notes=notes), result=result),
+    ]
+    _LocalPage(monkeypatch, answers=answers)
+    shown = _plan(warnings=["Known."], notes=["Known note.", "Needs root: /c."])
+    story = "Applied as x.\nRestart.\n\nNew note\\x1b."
+    found = uihostsetup.make_change(_SETUP_IOMMU, shown)
+    text = "Warning: New\\x1b.\n\n" + story
+    assert _fields(found) == (WARNING, "The change was made.", text, None, {"ran"})
+    found = uihostsetup.make_change(_SETUP_IOMMU, shown)
+    assert _fields(found) == (OK, "The change was made.", story, None, {"ran"})
 
 
 def test_bluevm_ui_make_change_unavailable(monkeypatch):
@@ -5684,9 +5817,9 @@ def test_bluevm_ui_setup_rollback(monkeypatch):
     assert _rec(ui.engine).windows == windows
 
     # ... and then finds it
-    plan = _plan("Remove it.", operation="rollback")
-    undone = _answer(0, plan=plan, result=_result_field("rolled-back", "It is undone."))
-    ui.spawn.answers += [_answer(0, plan=plan, result=None), undone, _checked([])]
+    unfinished = _answer(0, plan=_ROLLBACK_PLAN, result=_result_field("applying"))
+    undone = _answer(0, plan=_ROLLBACK_PLAN, result=_result_field("rolled-back", "It is undone."))
+    ui.spawn.answers += [unfinished, undone, _checked([])]
     ui.click("show")
     ui.settle()
     ready = {"Cancel": True, "Apply": True}
@@ -5702,11 +5835,47 @@ def test_bluevm_ui_setup_rollback(monkeypatch):
     ui.settle()
     assert ui.commands() == [
         "# rollback %s --dry-run --json" % _TXID,
-        "# rollback %s --yes --json --expect-plan %s" % (_TXID, plan["digest"]),
+        "# rollback %s --yes --json --expect-plan %s" % (_TXID, _ROLLBACK_PLAN["digest"]),
         "$ check --setup-only --json",
     ]
     done = ("emblem-default", "The change is undone.", "It is undone.", {"Close": True}, [])
     assert _shown(dialog) == done
+
+
+def test_bluevm_ui_setup_rollback_busy(monkeypatch):
+    """
+    Another bluevm-host works, perhaps on the change that the rollback would
+    undo: the plan is read again, and there is no Apply when the change has
+    been finished meanwhile
+    """
+    ui = _open_dialog(
+        monkeypatch,
+        _answer(0, plan=_ROLLBACK_PLAN, result=_result_field("applying")),
+        _answer(11, plan=_ROLLBACK_PLAN, result=_result_field("applying", _BUSY)),
+        _checked([]),
+        fix="Unfinished",
+    )
+    ui.click("show")
+    ui.settle()
+    ui.click("apply")
+    ui.settle()
+    ready = {"Cancel": True, "Show Changes": True}
+    assert _shown(ui.dialog) == ("dialog-warning", _BUSY, "", ready, [])
+    assert _focus(ui.dialog) == "hostsetup-cancel"
+    ui.commands()
+
+    results = [CheckResult("setup-transactions", OK, "Changes", "All finished.")]
+    finished = _answer(0, plan=_ROLLBACK_PLAN, result=_result_field("applied"))
+    ui.spawn.answers += [finished, _checked(results)]
+    ui.click("show")
+    ui.settle()
+    assert _shown(ui.dialog) == ("emblem-default", _FINISHED, "", {"Close": True}, [])
+    # The page still listed the change as unfinished
+    assert ui.commands() == [
+        "# rollback %s --dry-run --json" % _TXID,
+        "$ check --setup-only --json",
+    ]
+    assert _rows(ui.page) == ["OK: KVM", "OK: Changes"]
 
 
 def test_bluevm_ui_setup_closed_while_reading(monkeypatch):
@@ -5746,6 +5915,30 @@ def test_bluevm_ui_setup_closed_while_reading(monkeypatch):
     assert _shown(dialog).text == "Add that."
     # A reader keeps no window
     assert _rec(ui.engine).windows == windows
+
+
+def test_bluevm_ui_setup_shown_twice(monkeypatch):
+    """
+    Assistive technology can click another Fix behind the modal dialog: a
+    plan that is still read for the first one never gets to the second one
+    """
+    ui = _open_dialog(monkeypatch, _answer(0, plan=_PLAN, result=None))
+    ui.fix("Unfinished")
+    ui.settle()
+    ask = ("dialog-information", _TWICE, "", {"Cancel": True, "Show Changes": True}, [])
+    assert _shown(ui.dialog) == ask
+
+    ui.spawn.answers += [
+        _answer(0, plan=_PLAN, result=None),
+        _answer(0, plan=_NEW_PLAN, result=None),
+    ]
+    ui.fix("IOMMU")
+    ui.fix("IOMMU")
+    _run_thread(ui.dialog)
+    _run_idle(ui.dialog)
+    assert _shown(ui.dialog).icon == "busy"
+    ui.settle()
+    assert _shown(ui.dialog).text == "Add that."
 
 
 @pytest.mark.parametrize("answer", [_APPLIED, "cancelled"])
@@ -5800,6 +5993,18 @@ def _history(env):
         (entry["operation"], entry["state"])
         for entry in hostclient.read_history(fakes.user_env(env).hostfs)
     ]
+
+
+def _crash(env, words, point, **where):
+    """The computer goes off while bluevm-host runs ``words``: the HostEnv after the next start"""
+    env.faults.at(point, crash=True, **where)
+    fakes.run_cli(env, words, expect_crash=True)
+    return fakes.recover(env.faults.frozen)
+
+
+def _unfinished(ui):
+    """The titles of the rows that offer to undo an unfinished change"""
+    return [title for title in ui.fixes() if title.startswith("Unfinished change ")]
 
 
 def _setup_result(ui, title):
@@ -5873,6 +6078,33 @@ def test_bluevm_ui_flow_hooks(monkeypatch, tmp_path):
     assert ui.fixes() == {}
 
 
+def test_bluevm_ui_flow_hook_copy(monkeypatch, tmp_path):
+    """
+    Only root sees that libvirt also runs a copy of the hook, and that does
+    not change what the user confirms: the dialog says it with the result
+    """
+    env = _reference_host(tmp_path)
+    builder = fakes.SysfsBuilder(env.root, env)
+    with open(builder.local(env.packaged_hook_path), "rb") as f:
+        builder.write("/etc/libvirt/hooks/qemu.d/bluevm.bak", f.read(), mode=0o755)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    ui.check_as_root()
+    ui.settle()
+    ui.fix("libvirt hook of blueVM")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert "Needs root to check: /etc/libvirt/hooks." in shown.text
+    assert "bluevm.bak" not in shown.text
+    ui.click("apply")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert shown.message == "The change was made."
+    note = shown.text.split("\n\n")[-1]
+    assert note.startswith("libvirt also runs these copies of blueVM's hook, ")
+    assert "'sudo rm -f /etc/libvirt/hooks/qemu.d/bluevm.bak'" in note
+
+
 def test_bluevm_ui_flow_iommu(monkeypatch, tmp_path):
     """The kernel parameter that turns the IOMMU on: it takes effect after a restart"""
     env = _intel_host(tmp_path)
@@ -5916,9 +6148,7 @@ def test_bluevm_ui_flow_rollback(monkeypatch, tmp_path):
 
     env = _intel_host(tmp_path)
     before = arguments()
-    env.faults.at("runner:after", path="*--update-kernel*", crash=True)
-    fakes.run_cli(env, ["setup-iommu", "--yes"], expect_crash=True)
-    env = fakes.recover(env.faults.frozen)
+    env = _crash(env, ["setup-iommu", "--yes"], "runner:after", path="*--update-kernel*")
     assert arguments() != before
     [txid] = fakes.txid_dirs(env.root)
     ui = _LocalPage(monkeypatch, env)
@@ -5964,15 +6194,150 @@ def test_bluevm_ui_flow_rollback(monkeypatch, tmp_path):
     assert _shown(ui.dialog).message == "The change is undone."
     assert _history(env) == [("setup-iommu", "rolled-back")]
     assert arguments() == before
-    assert not any(title.startswith("Unfinished") for title in ui.fixes())
+    assert _unfinished(ui) == []
+
+
+@pytest.mark.parametrize(
+    ("command", "until"),
+    [
+        ("install-hooks", "page"),
+        ("install-hooks", "plan"),
+        ("setup-iommu", "plan"),
+        ("setup-iommu", "busy"),
+    ],
+)
+def test_bluevm_ui_flow_finished_meanwhile(monkeypatch, tmp_path, command, until):
+    """
+    A change still runs in a terminal when the page lists it as unfinished.
+    It ends well before the user reads what its rollback does, after that,
+    or after an Apply that found it running: nothing undoes it.
+    """
+    env = _intel_host(tmp_path) if command == "setup-iommu" else _reference_host(tmp_path)
+    seams = {name: getattr(env, name) for name in ("clock", "rand_hex", "connect", "disk_free")}
+    terminal = fakes.make_env(env.root, root=env.root, **seams)
+    ui = _LocalPage(monkeypatch, env)
+    transition = txn.Transaction.transition
+
+    def meanwhile(tx, state, **fields):
+        if state == "applied":
+            # Every step is done, and the terminal still has the lock
+            ui.check()
+            [title] = _unfinished(ui)
+            ui.fix(title)
+            for button in {"page": [], "plan": ["show"], "busy": ["show", "apply"]}[until]:
+                ui.click(button)
+                ui.settle()
+        transition(tx, state, **fields)
+
+    monkeypatch.setattr(txn.Transaction, "transition", meanwhile)
+    assert fakes.run_cli(terminal, [command, "--yes"])[0] == hostcli.EXIT_OK
+    host = fakes.host_tree(env.root)
+    ui.click("apply" if until == "plan" else "show")
+    ui.settle()
+    assert _shown(ui.dialog) == ("emblem-default", _FINISHED, "", {"Close": True}, [])
+    assert _history(env) == [(command, "applied")]
+    assert fakes.host_tree(env.root) == host
+    assert _unfinished(ui) == []
+
+
+@pytest.mark.parametrize("how", ["no record", "undone", "deleted"])
+def test_bluevm_ui_flow_old_journal(monkeypatch, tmp_path, how):
+    """
+    The journal, which the page reads, lists a change as unfinished that has
+    no record to undo any more: the computer went off between two writes, or
+    somebody deleted the record. The dialog names the command that helps.
+    """
+    env = _intel_host(tmp_path)
+    change = ["setup-iommu", "--yes"]
+    if how == "undone":
+        fakes.run_cli(env, change)
+        change = ["rollback", *fakes.txid_dirs(env.root), "--yes"]
+        env = _crash(env, change, "rename", path=txn.JOURNAL, nth=2)
+    else:
+        # The first write makes the record, the second one belongs to a step
+        writes = 1 if how == "no record" else 2
+        env = _crash(env, change, "rename", path="*/record.json", nth=writes)
+    [txid] = fakes.txid_dirs(env.root)
+    if how == "deleted":
+        shutil.rmtree(os.path.join(env.root, txn.TxStore.txdir(txid)[1:]))
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    unfinished = _unfinished(ui)
+    ui.fix(*unfinished)
+    ui.click("show")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert shown.message == (_CANNOT if how == "deleted" else _NOTHING_LEFT)
+    assert shown.text.endswith("\n\n" + _CORRECT_LIST + txid)
+    assert shown.buttons == {"Close": True}
+    # Reading corrects nothing, and the page offers no other change
+    assert list(ui.fixes()) == unfinished
+
+    command = shown.text.rpartition("  sudo bluevm-host ")[2].split()
+    code = hostcli.EXIT_REFUSED if how == "deleted" else hostcli.EXIT_OK
+    assert fakes.run_cli(env, command)[0] == code
+    ui.click("cancel")
+    ui.check()
+    assert list(ui.fixes()) == ["IOMMU kernel parameters"]
+
+
+@pytest.mark.parametrize("problem", ["backup", "record"])
+def test_bluevm_ui_flow_rollback_incomplete(monkeypatch, tmp_path, problem):
+    """
+    A rollback that the user has to finish. With a damaged backup the text
+    says what to repair by hand before it names the command that closes the
+    record. On a full disk everything is restored and only the record stays
+    open, and the heading does not say anything else.
+    """
+    env = _reference_host(tmp_path)
+    fakes.run_cli(env, ["install-hooks", "--yes"])
+    hook = "etc/libvirt/hooks/qemu.d/bluevm"
+    with open(os.path.join(env.root, hook), "a", encoding="utf-8") as f:
+        f.write("# older\n")
+    before = fakes.host_tree(env.root)
+    env = _crash(env, ["install-hooks", "--yes"], "runner:before", path="*restorecon /" + hook)
+    txid = fakes.txid_dirs(env.root)[-1]
+    write_record = txn.TxStore._write_record
+
+    def full_disk(store, record):
+        if record["state"] == "rolled-back":
+            raise OSError(errno.ENOSPC, "No space left on device")
+        write_record(store, record)
+
+    if problem == "record":
+        monkeypatch.setattr(txn.TxStore, "_write_record", full_disk)
+    else:
+        backup = txn.TxStore.txdir(txid) + "/backup/0-0.bin"
+        os.truncate(os.path.join(env.root, backup[1:]), 0)
+    ui = _LocalPage(monkeypatch, env)
+    ui.check()
+    ui.fix(*_unfinished(ui))
+    ui.click("show")
+    ui.settle()
+    ui.click("apply")
+    ui.settle()
+    shown = _shown(ui.dialog)
+    assert (shown.icon, shown.message) == ("dialog-error", _NOT_RESTORED)
+    command = "  sudo bluevm-host rollback " + txid
+    lines = shown.text.split("\n")
+    if problem == "record":
+        assert fakes.host_tree(env.root) == before
+        assert lines[:2] == ["Finish with these commands:", command]
+        assert lines[-1].startswith("The previous state was restored, but the record of ")
+    else:
+        assert lines[-3].endswith(" cannot be used; repair /%s by hand first." % hook)
+        assert lines[-2:] == ["Finish with these commands:", command + " --abandon"]
 
 
 def test_bluevm_ui_flow_vfio(monkeypatch, tmp_path):
     """
     After the hardware test (H-9) True in GUI_ACTIONS is all that the Fix of
-    the graphics card needs
+    the graphics card needs. Root reads its plan: nobody else can tell that
+    the rescue image, which is the way back, cannot be read.
     """
     env = _reference_host(tmp_path)
+    rescue = "/boot/initramfs-0-rescue-%s.img" % fakes.MACHINE_ID
+    fakes.SysfsBuilder(env.root, env).write(rescue, b"damaged", mode=0o600)
     ui = _LocalPage(monkeypatch, env)
     ui.check()
     assert ui.fixes() == {}
@@ -5982,12 +6347,26 @@ def test_bluevm_ui_flow_vfio(monkeypatch, tmp_path):
     title = "Passthrough GPU binding at 0000:01:00.0"
     assert list(ui.fixes()) == [title]
     ui.fix(title)
+    assert _shown(ui.dialog).buttons == {"Cancel": True, "Show Changes": True}
+    ui.click("show")
     ui.settle()
+    shown = _shown(ui.dialog)
+    assert (shown.icon, shown.message) == ("dialog-warning", _READ_IT)
+    assert shown.text.startswith(
+        "Warning: lsinitrd cannot read %s.\n\n"
+        "Warning: No boot entry is left without early binding.\n\n" % rescue
+    )
     ui.click("apply")
     ui.settle()
-    assert ui.commands()[0] == "$ setup-vfio --gpu 0000:01:00.0 --dry-run --json"
+    assert [line.split(" --expect-plan ")[0] for line in ui.commands()] == [
+        "# setup-vfio --gpu 0000:01:00.0 --dry-run --json",
+        "# setup-vfio --gpu 0000:01:00.0 --yes --json",
+        "$ check --setup-only --json",
+    ]
     shown = _shown(ui.dialog)
-    assert shown.message == "The change was made."
+    # What the user has read is not new
+    assert (shown.icon, shown.message) == ("emblem-default", "The change was made.")
+    assert "Warning: " not in shown.text
     assert shown.notes == ["restart"]
     assert _history(env) == [("setup-vfio", "applied")]
 
@@ -6511,6 +6890,8 @@ def test_bluevm_ui_setup_widgets():
     # would ask for the width that it has, and the window could only grow.
     assert text["wrap-mode"] == "word-char"
     assert "hscrollbar-policy" not in objects["hostsetup-scroll"][1]
+    # What the dialog sets to 0 for a new text is what scrolls the text
+    assert objects["hostsetup-scroll"][1]["vadjustment"] == "hostsetup-vadjustment"
 
     # The buttons stay at the bottom, also while no text fills the window
     (packing,) = root.findall(".//object[@id='hostsetup-buttons']/../packing")
