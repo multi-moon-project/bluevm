@@ -40,7 +40,7 @@ from ..devices import DeviceDisk
 from ..guest import Guest
 from ..logger import log
 from ..storage import StoragePool
-from . import hostcheck, provisioning
+from . import hostcheck, provisioning, qemuhook
 from .cpulist import format_cpulist
 from .detect import (
     GPU_NVIDIA,
@@ -63,16 +63,25 @@ from .diskusers import (
 )
 from .hostfs import local_hostfs
 from .plan import (
+    HOST_MIN_GIB,
     PROFILE_DEFAULT,
     STRATEGY_DEFAULT,
     STRATEGY_HYBRID,
     STRATEGY_L3,
     CPUPlan,
     MemoryPlan,
+    max_vm_gib,
     plan_cpus,
     plan_memory,
 )
-from .profile import DEFAULT_VM_NAME, ProfileOptions, build_guest, looking_glass_shmem_mib
+from .profile import (
+    DEFAULT_VM_NAME,
+    WIN11_MIN_MEMORY_GIB,
+    ProfileOptions,
+    build_guest,
+    looking_glass_shmem_mib,
+    parse_guest,
+)
 from .topology import HostTopology
 
 PAGE_HOST = "host"
@@ -129,7 +138,13 @@ MEMORY_SOURCE_NODEINFO = "nodeinfo"
 
 _DEFAULT_POOL_NAME = "default"
 _DISK_FORMAT = "qcow2"
+# The primary volume descriptor of an ISO 9660 image (ECMA-119), which each
+# ISO of Windows 11 has too: where it is, and its size
+_ISO_DESCRIPTOR = 16 * 2048
+_ISO_DESCRIPTOR_BYTES = 2048
 _VFIO_DRIVER = "vfio-pci"
+# The video memory that libvirt gives the emulated VGA display
+_SETUP_VIDEO_KIB = 16 * 1024
 _SUBCLASS_AUDIO = 0x0403
 _SUBCLASS_USB = 0x0C03
 _MIB = 1024 * 1024
@@ -169,7 +184,8 @@ class GPUChoice:
     An NVIDIA GPU of the host: the address of its display function and
     every function of its slot, which all go to the VM. ``boot_vga`` is
     provisioning.boot_vga_state(). ``not_ready_reason`` is translated, and
-    None for a GPU that is ``ready``.
+    None for a GPU that is ``ready``. ``vms`` holds every VM that has one of
+    the functions already, and whether it runs with it now.
     """
 
     address: PCIAddress
@@ -178,6 +194,7 @@ class GPUChoice:
     boot_vga: typing.Optional[bool]
     ready: bool
     not_ready_reason: typing.Optional[str] = None
+    vms: typing.Dict[str, bool] = dataclasses.field(default_factory=dict)
 
     @property
     def passthrough_addresses(self):
@@ -313,7 +330,32 @@ def _has_host_usb(gpu):
     )
 
 
-def _gpu_choice(gpu, hfs):
+def _pci_devices(conn, dom, flags):
+    """The addresses of the PCI devices in the XML of a VM"""
+    hostdevs = parse_guest(conn, dom.XMLDesc(flags)).devices.hostdev
+    return {provisioning.hostdev_address(dev) for dev in hostdevs if dev.type == "pci"}
+
+
+def _vm_devices(conn):
+    """
+    (name, PCI devices that it runs with, PCI devices of its next start) of
+    each VM, sorted by name
+    """
+    vms = []
+    for dom in conn.listAllDomains():
+        name = dom.name()
+        try:
+            stored = _pci_devices(conn, dom, libvirt.VIR_DOMAIN_XML_INACTIVE)
+            used = _pci_devices(conn, dom, 0) if dom.isActive() else set()
+        except libvirt.libvirtError as e:
+            # Undefined since libvirt listed it
+            log.debug("Skipping the VM %s: %s", name, e)
+            continue
+        vms.append((name, used, stored))
+    return sorted(vms, key=lambda vm: vm[0])
+
+
+def _gpu_choice(gpu, hfs, vm_devices):
     boot_vga = provisioning.boot_vga_state(hfs, gpu.address)
     reason = None
     # First what the user cannot change
@@ -340,8 +382,14 @@ def _gpu_choice(gpu, hfs):
         )
         for info in sorted(gpu.functions, key=lambda info: info.address)
     ]
+    addresses = {function.address for function in functions}
+    vms = {
+        name: bool(used & addresses)
+        for name, used, stored in vm_devices
+        if (used | stored) & addresses
+    }
     return GPUChoice(
-        gpu.address, _device_name(gpu.device), functions, boot_vga, reason is None, reason
+        gpu.address, _device_name(gpu.device), functions, boot_vga, reason is None, reason, vms
     )
 
 
@@ -350,7 +398,8 @@ def _nvidia_gpus(conn, hfs):
         gpus = find_gpus(conn)
     else:
         gpus = find_gpus(conn, sysfs_class_lookup(hfs), sysfs_driver_lookup(hfs))
-    return [_gpu_choice(gpu, hfs) for gpu in gpus if gpu.kind == GPU_NVIDIA]
+    vm_devices = _vm_devices(conn)
+    return [_gpu_choice(gpu, hfs, vm_devices) for gpu in gpus if gpu.kind == GPU_NVIDIA]
 
 
 def _active_pools(conn):
@@ -554,15 +603,51 @@ def suggest_disk_gib(pool):
     return max(MIN_DISK_GIB, min(DEFAULT_DISK_GIB, disk_room_gib(pool)))
 
 
+def _overhead_kib(choices):
+    """What the start hook counts for QEMU while the VM installs Windows"""
+    domain = qemuhook.DomainInfo(choices.name, None)
+    domain.video_kib = _SETUP_VIDEO_KIB
+    if choices.looking_glass:
+        domain.shmem_kib = looking_glass_shmem_mib(choices.lg_width, choices.lg_height) * 1024
+    return qemuhook.overhead_kib(domain)
+
+
+def max_memory_gib(choices, facts):
+    """
+    The most memory, in GiB, that this host can give the VM of ``choices``,
+    or None when the size of the host memory is unknown
+    """
+    if not facts.host_memory_kib:
+        return None
+    return max_vm_gib(facts.host_memory_kib, _overhead_kib(choices))
+
+
 def memory_plan(choices, facts):
     """The MemoryPlan of the memory choice; raises ValueError"""
     total = facts.host_memory_kib
+    overhead = _overhead_kib(choices)
+    max_gib = max_memory_gib(choices, facts)
+    if max_gib is not None and max_gib < WIN11_MIN_MEMORY_GIB:
+        raise ValueError(
+            _(
+                "The host has %(total)s of memory. That is too little for Windows 11 in a VM: "
+                "Windows needs %(windows)d GiB, the host %(min)d GiB and QEMU about %(qemu)d MiB."
+            )
+            % {
+                "total": format_size(total * _KIB),
+                "windows": WIN11_MIN_MEMORY_GIB,
+                "min": HOST_MIN_GIB,
+                "qemu": overhead // 1024,
+            }
+        )
     if choices.memory_profile != MEMORY_CUSTOM:
-        return plan_memory(choices.memory_profile, host_total_kib=total)
+        return plan_memory(choices.memory_profile, host_total_kib=total, overhead_kib=overhead)
     if choices.custom_gib is None:
         # plan_memory() would use the size of the default profile
         raise ValueError(_("Enter how much memory the VM gets."))
-    return plan_memory(PROFILE_DEFAULT, vm_gib=choices.custom_gib, host_total_kib=total)
+    return plan_memory(
+        PROFILE_DEFAULT, vm_gib=choices.custom_gib, host_total_kib=total, overhead_kib=overhead
+    )
 
 
 def cpu_plan(choices, facts):
@@ -695,17 +780,86 @@ def _storage_error(conn, path, role):
     return None
 
 
+def _read_iso_descriptor(path):
+    """
+    (size of the file, its volume descriptor) of the local file ``path``, or
+    None when blueVM cannot read it. That is no problem: QEMU has to read the
+    file, and libvirt often gives the images of its pools to root alone.
+    """
+    try:
+        info = os.stat(path)
+        # Opening a FIFO would block
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        with open(path, "rb", buffering=0) as image:
+            image.seek(_ISO_DESCRIPTOR)
+            return info.st_size, image.read(_ISO_DESCRIPTOR_BYTES)
+    except OSError as e:
+        log.debug("Cannot read the header of %s: %s", path, e)
+        return None
+
+
+def _iso_problems(path, role):
+    """What the content of the local file ``path`` says against its ISO ``role``"""
+    found = _read_iso_descriptor(path)
+    if found is None:
+        return []
+    size, descriptor = found
+    field = _ROLE_FIELDS[role]
+    names = {"path": path}
+    if descriptor[1:6] != b"CD001":
+        return [_error(PAGE_MEDIA, field, _("'%(path)s' is not an ISO image.") % names)]
+    blocks = int.from_bytes(descriptor[80:84], "little")
+    total = blocks * int.from_bytes(descriptor[128:130], "little")
+    if total > size:
+        # Not "0 MiB" when only the last bytes are missing
+        names.update(missing=format_size(max(_MIB, total - size)), total=format_size(total))
+        message = _(
+            "'%(path)s' is incomplete: %(missing)s of %(total)s are missing. Download it again."
+        )
+        return [_error(PAGE_MEDIA, field, message % names)]
+
+    volume_name = descriptor[40:72].decode("ascii", "replace").upper()
+    is_virtio_win = volume_name.startswith("VIRTIO-WIN")
+    if role == ROLE_WINDOWS and is_virtio_win:
+        message = _(
+            "'%(path)s' is the virtio-win ISO with the drivers, not the Windows 11 ISO. It "
+            "belongs in the field 'virtio-win ISO'."
+        )
+        return [_error(PAGE_MEDIA, field, message % names)]
+    if role == ROLE_VIRTIO_WIN and not is_virtio_win:
+        if volume_name.startswith(("CCCOMA_", "SSS_X64")) or "X64FRE" in volume_name:
+            message = _(
+                "'%(path)s' looks like the Windows ISO, not like the virtio-win ISO. Choose the "
+                "virtio-win ISO: without its storage driver, Windows Setup cannot see the disk "
+                "of the VM."
+            )
+        else:
+            message = _(
+                "'%(path)s' does not look like the virtio-win ISO. If it has no virtio storage "
+                "driver, Windows Setup cannot see the disk of the VM. The virtio-win ISO has "
+                "that driver."
+            )
+        return [_warning(PAGE_MEDIA, field, message % names)]
+    return []
+
+
 def storage_problems(conn, path, role):
     """
-    The errors of the media page about one storage path. ``role`` is
+    The problems of the media page with one storage path. ``role`` is
     ROLE_DISK, ROLE_WINDOWS or ROLE_VIRTIO_WIN. A volume must be a file
     volume; any other path must be a regular file of this computer and not
     a device, also behind a link. On a remote connection only volumes are
-    accepted. Reads only.
+    accepted. An ISO of this computer must also have the content of its role,
+    as far as blueVM can read it. Reads only.
     """
     path = storage_path(conn, path)
     message = _storage_error(conn, path, role) if path else _missing_text(role)
-    return [_error(PAGE_MEDIA, _ROLE_FIELDS[role], message)] if message else []
+    if message:
+        return [_error(PAGE_MEDIA, _ROLE_FIELDS[role], message)]
+    if role == ROLE_DISK or conn.is_remote():
+        return []
+    return _iso_problems(path, role)
 
 
 def guest_storage_problems(guest, is_remote):
@@ -1120,6 +1274,20 @@ def _gpu_error(choices, facts):
             "reason": gpu.not_ready_reason,
         }
     return None
+
+
+def gpu_vm_texts(gpu):
+    """
+    A translated note for each VM that has the GPUChoice ``gpu`` already. The
+    new VM may get it too: libvirt runs only one of them at a time.
+    """
+    texts = []
+    for name, runs in gpu.vms.items():
+        text = _("The VM %(name)s uses this card too. Only one of them can run at a time.")
+        if runs:
+            text += " " + _("It runs now.")
+        texts.append(text % {"name": _quoted([name])})
+    return texts
 
 
 def _driver_text(function):
@@ -1621,7 +1789,7 @@ def build_preview(conn, choices, facts, results, *, checker=None, hostfs=None):
     if cpu is not None:
         resources.append(cpu_text(cpu))
     if gpu is not None:
-        resources.append(_gpu_text(gpu))
+        resources += [_gpu_text(gpu)] + gpu_vm_texts(gpu)
     if planned_path:
         resources.append(_disk_line(volume, disk_path))
     if guest is not None:

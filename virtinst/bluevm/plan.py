@@ -13,6 +13,7 @@ whole physical cores: the VM gets whole cores (SMT siblings together), the
 host and QEMU's emulator threads keep at least one whole core.
 """
 
+from . import qemuhook
 from .cpulist import format_cpulist
 
 PROFILE_DEFAULT = "default"
@@ -25,17 +26,17 @@ PROFILE_VM_GIB = {
 HUGEPAGE_2M_KIB = 2048
 HUGEPAGE_1G_KIB = 1048576
 
-# Memory the host keeps: below the minimum the plan fails, below the
-# recommended size it gets a warning
-HOST_MIN_GIB = 4
-HOST_RECOMMENDED_GIB = 6
+_GIB_KIB = 1024 * 1024
+
+# Memory the host keeps, from the hook that can refuse each start: below the
+# minimum the plan fails, below the recommended size it gets a warning
+HOST_MIN_GIB = qemuhook.HOST_MIN_KIB // _GIB_KIB
+HOST_RECOMMENDED_GIB = qemuhook.HOST_RECOMMENDED_KIB // _GIB_KIB
 
 STRATEGY_HYBRID = "hybrid"
 STRATEGY_L3 = "l3"
 STRATEGY_DEFAULT = "default"
 _STRATEGIES = (STRATEGY_HYBRID, STRATEGY_L3, STRATEGY_DEFAULT)
-
-_GIB_KIB = 1024 * 1024
 
 
 def _is_positive_int(value):
@@ -79,15 +80,28 @@ class MemoryPlan:
         return self.vm_kib // _GIB_KIB
 
 
+def max_vm_gib(host_total_kib, overhead_kib=qemuhook.QEMU_OVERHEAD_KIB):
+    """
+    The most memory, in whole GiB, that a VM can have on a host with
+    ``host_total_kib``: qemuhook.capacity() refuses to start a larger one.
+    ``overhead_kib`` is what QEMU needs on top, see qemuhook.overhead_kib().
+    """
+    return max(0, host_total_kib - qemuhook.HOST_MIN_KIB - overhead_kib) // _GIB_KIB
+
+
 def plan_memory(
-    profile=PROFILE_DEFAULT, vm_gib=None, hugepage_kib=HUGEPAGE_2M_KIB, host_total_kib=None
+    profile=PROFILE_DEFAULT,
+    vm_gib=None,
+    hugepage_kib=HUGEPAGE_2M_KIB,
+    host_total_kib=None,
+    overhead_kib=qemuhook.QEMU_OVERHEAD_KIB,
 ):
     """
     Plan the VM memory for ``profile`` (24 GiB default, 16 GiB balanced),
     or ``vm_gib`` GiB when given. ``hugepage_kib`` picks 2 MiB or 1 GiB
     pages. ``host_total_kib`` is the host memory size in KiB; None or 0
-    means unknown. Raises ValueError for bad arguments and when the host
-    would keep less than HOST_MIN_GIB.
+    means unknown. Raises ValueError for bad arguments and for more than
+    max_vm_gib(), which gets ``overhead_kib``.
     """
     if profile not in PROFILE_VM_GIB:
         raise ValueError(_("Unknown memory profile '%s'") % profile)
@@ -104,11 +118,19 @@ def plan_memory(
     if plan.host_kib is None:
         return plan
 
-    if plan.host_kib < HOST_MIN_GIB * _GIB_KIB:
+    max_gib = max_vm_gib(plan.host_total_kib, overhead_kib)
+    if vm_gib > max_gib:
         msg = _(
-            "The host has %(total)s GiB of memory. A %(vm)d GiB VM would leave it "
-            "less than the %(min)d GiB it needs."
-        ) % {"total": _gib_text(plan.host_total_kib), "vm": vm_gib, "min": HOST_MIN_GIB}
+            "The host has %(total)s GiB of memory. %(vm)d GiB for the VM and about %(qemu)d MiB "
+            "for QEMU would leave it less than the %(min)d GiB it needs."
+        ) % {
+            "total": _gib_text(plan.host_total_kib),
+            "vm": vm_gib,
+            "qemu": overhead_kib // 1024,
+            "min": HOST_MIN_GIB,
+        }
+        if max_gib:
+            msg += " " + _("Choose %(max)d GiB or less.") % {"max": max_gib}
         raise ValueError(msg)
     if plan.host_kib < HOST_RECOMMENDED_GIB * _GIB_KIB:
         plan.warnings.append(

@@ -55,7 +55,7 @@ from tests.bluevm_testutil import (
 from tests.bluevm_testutil import xml_backend_fixture  # noqa: F401  # pylint: disable=unused-import
 
 from virtinst import DeviceDisk, Guest, StorageVolume, diskbackend
-from virtinst.bluevm import provisioning, wizard
+from virtinst.bluevm import provisioning, qemuhook, wizard
 from virtinst.bluevm.detect import (
     GPU_NVIDIA,
     IOMMU_NONE,
@@ -132,6 +132,7 @@ from virtinst.bluevm.wizard import (
     format_size,
     gather_host_facts,
     guest_storage_problems,
+    max_memory_gib,
     memory_plan,
     storage_problems,
     suggest_disk_gib,
@@ -177,6 +178,16 @@ SHARED_TEXT = (
     "The VM 'plain-vm' also uses /bluevm-images/used.qcow2. Windows Setup can erase that disk, and "
     "then this VM loses its data."
 )
+# The VMs of the fixture with the GPU at 0000:01:00.0. None of them runs.
+CARD_VMS = [
+    "win11-badrecord",
+    "win11-futurerecord",
+    "win11-mismatch",
+    "win11-newer",
+    "win11-norecord",
+    "win11-recorded",
+]
+CARD_VM_TEXT = "The VM '%s' uses this card too. Only one of them can run at a time."
 UNGUARDED_TEXT = (
     "Start this VM only with blueVM's Start button. virt-manager's Run button, virsh and autostart "
     "skip blueVM's checks. While the host driver uses the GPU, a start from there can freeze the "
@@ -288,6 +299,26 @@ def _errors(problems, field=None):
 
 def _warnings(problems, field=None):
     return _texts(problems, SEVERITY_WARNING, field)
+
+
+def _make_iso(path, name="CCCOMA_X64FRE_EN-US_DV9", total=40 * 2048, size=None):
+    """
+    Make the file ``path`` with the header of an ISO image: the volume
+    ``name`` and ``total`` bytes. The file has ``size`` bytes, or all of them.
+    """
+    sector = 2048
+    descriptor = bytearray(sector)
+    descriptor[:7] = b"\x01CD001\x01"
+    descriptor[40:72] = name.encode().ljust(32)
+    for offset, value, length in ((80, total // sector, 4), (128, sector, 2)):
+        # Each number is there twice, for both byte orders
+        numbers = value.to_bytes(length, "little") + value.to_bytes(length, "big")
+        descriptor[offset : offset + 2 * length] = numbers
+    with open(path, "wb") as image:
+        image.seek(16 * sector)
+        image.write(descriptor)
+        image.truncate(total if size is None else size)
+    return str(path)
 
 
 def _pool_info(free_gib, **overrides):
@@ -602,6 +633,56 @@ def test_bluevm_wizard_facts_reference_gpu(tmp_path):
         assert [function.pci_class for function in gpu.functions] == [0x030000, 0x040300]
         assert [function.driver for function in gpu.functions] == [name or "" for name in drivers]
         assert (gpu.ready, gpu.not_ready_reason) == (True, None)
+
+
+def test_bluevm_wizard_facts_gpu_vms(monkeypatch):
+    """
+    The VMs that have a function of the card, and whether they run with it
+    now. A running VM can lose the card, or get it, at its next start.
+    """
+    conn = wizard_conn()
+
+    def card_vms(address=GPU):
+        return gather_host_facts(conn, topology=topo(APU)).gpu(address).vms
+
+    def define(number, name, *addresses):
+        """Define the VM ``name``, or change what its next start has"""
+        hostdevs = [
+            "<hostdev mode='subsystem' type='pci'><source><address domain='0x%04x' bus='0x%02x' "
+            "slot='0x%02x' function='0x%x'/></source></hostdev>" % tuple(address)
+            for address in addresses
+        ]
+        return conn.defineXML(
+            "<domain type='test'><name>%s</name><uuid>b1e0b000-0000-4000-8000-0000000000a%d</uuid>"
+            "<memory>1024</memory><os><type>hvm</type></os><devices>%s</devices></domain>"
+            % (name, number, "".join(hostdevs))
+        )
+
+    assert card_vms() == dict.fromkeys(CARD_VMS, False)
+    assert card_vms(GPU_2) == {}
+
+    define(1, "c-gets-it", GPU_2).create()
+    define(1, "c-gets-it", GPU, GPU_AUDIO)
+    define(2, "b-audio-only", GPU_AUDIO).create()
+    define(3, "a-loses-it", GPU, GPU_AUDIO).create()
+    define(3, "a-loses-it")
+    define(4, "d-other-card", GPU_2).create()
+    found = card_vms()
+    assert list(found) == ["a-loses-it", "b-audio-only", "c-gets-it"] + CARD_VMS
+    assert [name for name, runs in found.items() if runs] == ["a-loses-it", "b-audio-only"]
+    assert card_vms(GPU_2) == {"c-gets-it": True, "d-other-card": True}
+
+    # A VM that somebody undefines meanwhile is left out
+    original = libvirt.virDomain.XMLDesc
+
+    def read(dom, flags=0):
+        if dom.name() in ("a-loses-it", "win11-newer"):
+            raise libvirt_error(libvirt.VIR_ERR_NO_DOMAIN)
+        return original(dom, flags)
+
+    monkeypatch.setattr(libvirt.virDomain, "XMLDesc", read)
+    names = ["b-audio-only", "c-gets-it"] + [name for name in CARD_VMS if name != "win11-newer"]
+    assert list(card_vms()) == names
 
 
 def test_bluevm_wizard_facts_only_nvidia(tmp_path):
@@ -959,6 +1040,74 @@ def test_bluevm_wizard_memory_plan():
     assert plan(memory_profile=MEMORY_CUSTOM, custom_gib=30).host_kib is None
 
 
+@pytest.mark.parametrize("max_vm_cores", [1, 3, None])
+@pytest.mark.parametrize("resolution", LG_RESOLUTIONS + (None,))
+def test_bluevm_wizard_memory_start_hook(resolution, max_vm_cores):
+    """
+    On every host the largest size that the wizard takes is the largest that
+    the start hook takes. The hook reads the memory that QEMU needs from the
+    XML that libvirt has of the VM.
+    """
+    session = _Session()
+    choices = session.choices(
+        memory_profile=MEMORY_CUSTOM, custom_gib=8, max_vm_cores=max_vm_cores, looking_glass=False
+    )
+    if resolution:
+        choices.looking_glass = True
+        choices.lg_width, choices.lg_height = resolution
+    dom = session.conn.defineXML(session.preview(choices).install_xml)
+    overhead_kib = qemuhook.parse_domain(dom.XMLDesc()).overhead_kib
+
+    def hook_takes(gib):
+        meminfo = {"MemTotal": host_kib, "MemAvailable": host_kib}
+        no_pages = qemuhook.Pool(0, 0, 0, 0, 0)
+        numbers = qemuhook.capacity(meminfo, no_pages, gib * 512, 2048, overhead_kib)
+        return numbers["refusal"] is None
+
+    for host_kib in range(8 * 1024 * 1024, 64 * 1024 * 1024 + 1, 64 * 1024):
+        session.facts.host_memory_kib = host_kib
+        max_gib = max_memory_gib(choices, session.facts)
+        assert hook_takes(max_gib)
+        assert not hook_takes(max_gib + 1)
+        choices.custom_gib = max_gib + 1
+        with pytest.raises(ValueError) as error:
+            memory_plan(choices, session.facts)
+        choices.custom_gib = max_gib
+        if max_gib >= 4:
+            assert str(error.value).endswith(" Choose %d GiB or less." % max_gib)
+            assert memory_plan(choices, session.facts).vm_gib == max_gib
+        else:
+            assert "too little for Windows 11" in str(error.value)
+            with pytest.raises(ValueError, match="too little for Windows 11"):
+                memory_plan(choices, session.facts)
+
+
+def test_bluevm_wizard_memory_texts():
+    """What the user reads when the memory does not fit"""
+    session = _Session()
+
+    def error(host_mib, custom_gib, **overrides):
+        session.facts.host_memory_kib = host_mib * 1024
+        choices = session.choices(memory_profile=MEMORY_CUSTOM, custom_gib=custom_gib, **overrides)
+        (message,) = _errors(session.check(PAGE_RESOURCES, choices), "memory_profile")
+        return message
+
+    # A computer with 32 GB, of which the firmware keeps a part
+    assert error(31440, 27) == (
+        "The host has 30.7 GiB of memory. 27 GiB for the VM and about 560 MiB for QEMU would "
+        "leave it less than the 4 GiB it needs. Choose 26 GiB or less."
+    )
+    for profile, vm_gib in ((PROFILE_DEFAULT, 24), (PROFILE_BALANCED, 16)):
+        choices = session.choices(memory_profile=profile)
+        assert memory_plan(choices, session.facts).vm_gib == vm_gib
+    assert "about 528 MiB for QEMU" in error(31440, 27, looking_glass=False)
+    # A computer with 8 GB
+    assert error(7900, 4) == (
+        "The host has 7.7 GiB of memory. That is too little for Windows 11 in a VM: Windows needs "
+        "4 GiB, the host 4 GiB and QEMU about 560 MiB."
+    )
+
+
 @pytest.mark.parametrize(
     ("size", "text"),
     [
@@ -1105,6 +1254,20 @@ _NOT_FOUND = {
 }
 
 
+DRIVERS_AS_WINDOWS_TEXT = (
+    "'%s' is the virtio-win ISO with the drivers, not the Windows 11 ISO. It belongs in the field "
+    "'virtio-win ISO'."
+)
+WINDOWS_AS_DRIVERS_TEXT = (
+    "'%s' looks like the Windows ISO, not like the virtio-win ISO. Choose the virtio-win ISO: "
+    "without its storage driver, Windows Setup cannot see the disk of the VM."
+)
+OTHER_DRIVERS_TEXT = (
+    "'%s' does not look like the virtio-win ISO. If it has no virtio storage driver, Windows Setup "
+    "cannot see the disk of the VM. The virtio-win ISO has that driver."
+)
+
+
 def _device_text(role):
     return DISK_DEVICE_TEXT if role == ROLE_DISK else ISO_DEVICE_TEXT
 
@@ -1132,7 +1295,7 @@ def test_bluevm_wizard_storage_accepted(tmp_path, role):
     """Regular files and file volumes, also through a link or file://"""
     conn = wizard_conn()
     image = tmp_path / "image file"
-    image.write_bytes(b"data")
+    _make_iso(image, "virtio-win-0.1.302" if role == ROLE_VIRTIO_WIN else "CCCOMA_X64FRE")
     link = tmp_path / "link"
     link.symlink_to(image)
     for path in (str(image), str(link), "file://%s" % image, WINDOWS_ISO, EXISTING_DISK):
@@ -1187,7 +1350,7 @@ def test_bluevm_wizard_storage_link_to_dev(tmp_path, monkeypatch, role):
     assert _storage_message(conn, str(link), role) == _device_text(role) % link
 
     plain = tmp_path / "plain.img"
-    plain.write_bytes(b"data")
+    _make_iso(plain, "virtio-win-0.1.302" if role == ROLE_VIRTIO_WIN else "CCCOMA_X64FRE")
     assert _storage_message(conn, str(plain), role) is None
     original = os.path.realpath
     monkeypatch.setattr(
@@ -1273,6 +1436,95 @@ def test_bluevm_wizard_storage_remote(tmp_path, monkeypatch, role):
     # The path stays as it is: the folders of this computer do not count
     for path in ("x.iso", "/images/../x.iso"):
         assert _storage_message(conn, path, role) == REMOTE_PATH_TEXT % path
+
+
+@pytest.mark.parametrize(
+    ("role", "name", "severity", "text"),
+    [
+        (ROLE_WINDOWS, "CCCOMA_X64FRE_EN-US_DV9", None, None),
+        # Another edition, or an ISO that somebody made: no word
+        (ROLE_WINDOWS, "CPBA_X64FRE_DE-DE_DV9", None, None),
+        (ROLE_WINDOWS, "MY_WINDOWS", None, None),
+        (ROLE_WINDOWS, "", None, None),
+        (ROLE_WINDOWS, "virtio-win-0.1.302", SEVERITY_ERROR, DRIVERS_AS_WINDOWS_TEXT),
+        (ROLE_WINDOWS, "VIRTIO-WIN", SEVERITY_ERROR, DRIVERS_AS_WINDOWS_TEXT),
+        (ROLE_VIRTIO_WIN, "virtio-win-0.1.302", None, None),
+        (ROLE_VIRTIO_WIN, "VIRTIO-WIN", None, None),
+        (ROLE_VIRTIO_WIN, "CCCOMA_X64FRE_EN-US_DV9", SEVERITY_WARNING, WINDOWS_AS_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "cccoma_a64fre_en-us_dv9", SEVERITY_WARNING, WINDOWS_AS_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "SSS_X64FREE_EN-US_DV9", SEVERITY_WARNING, WINDOWS_AS_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "SSS_X64", SEVERITY_WARNING, WINDOWS_AS_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "CPBA_X64FRE_DE-DE_DV9", SEVERITY_WARNING, WINDOWS_AS_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "MY_DRIVERS", SEVERITY_WARNING, OTHER_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "MY virtio-win", SEVERITY_WARNING, OTHER_DRIVERS_TEXT),
+        (ROLE_VIRTIO_WIN, "", SEVERITY_WARNING, OTHER_DRIVERS_TEXT),
+    ],
+)
+def test_bluevm_wizard_storage_iso_name(tmp_path, role, name, severity, text):
+    """The name in the header of an ISO tells which of the two it is"""
+    path = _make_iso(tmp_path / "x.iso", name)
+    problems = storage_problems(wizard_conn(), path, role)
+    found = [(problem.page, problem.severity, problem.message) for problem in problems]
+    assert found == ([(PAGE_MEDIA, severity, text % path)] if text else [])
+    assert [problem.field for problem in problems] == [_ROLE_FIELDS[role]] * len(problems)
+
+
+@pytest.mark.parametrize("role", [ROLE_WINDOWS, ROLE_VIRTIO_WIN])
+def test_bluevm_wizard_storage_iso_content(tmp_path, role):
+    """A file that is no ISO image, or only the first part of one"""
+    conn = wizard_conn()
+    name = "virtio-win-0.1.302" if role == ROLE_VIRTIO_WIN else "CCCOMA_X64FRE"
+    path = str(tmp_path / "x.iso")
+    # A text, an empty file, and one that ends before the header does
+    iso = _make_iso(path, name)
+    for content in (b"milk, bread\n" * 4000, b"", (tmp_path / "x.iso").read_bytes()[:32770]):
+        (tmp_path / "x.iso").write_bytes(content)
+        assert _storage_message(conn, path, role) == "'%s' is not an ISO image." % path
+
+    # A download that stopped, a byte too few, and data after the image
+    mib = 1024 * 1024
+    incomplete = "'%s' is incomplete: %%s are missing. Download it again." % path
+    for total, size, missing in (
+        (8 * GIB, 100 * 1024, "7.9 GiB of 8 GiB"),
+        (3 * mib, 3 * mib - 1, "1 MiB of 3 MiB"),
+        (3 * mib, 3 * mib, None),
+        (3 * mib, 4 * mib, None),
+    ):
+        assert _make_iso(path, name, total, size) == iso
+        message = _storage_message(conn, path, role)
+        assert message == (incomplete % missing if missing else None)
+
+
+def test_bluevm_wizard_storage_iso_unreadable(tmp_path, monkeypatch):
+    """
+    libvirt gives the files of its pools to root: what blueVM cannot read
+    is no problem. Of a file that it can read it reads only the header.
+    """
+    conn = wizard_conn()
+    path = tmp_path / "x.iso"
+    path.write_bytes(b"milk, bread\n" * 40000)
+    ends = []
+
+    class Image:
+        """A file whose end of use is noted"""
+
+        def __init__(self, *args, **kwargs):
+            self._image = open(*args, **kwargs)  # pylint: disable=consider-using-with
+
+        def __enter__(self):
+            return self._image
+
+        def __exit__(self, *_args):
+            ends.append(os.lseek(self._image.fileno(), 0, os.SEEK_CUR))
+            self._image.close()
+
+    monkeypatch.setattr(wizard, "open", Image, raising=False)
+    assert _storage_message(conn, str(path), ROLE_WINDOWS) == "'%s' is not an ISO image." % path
+    assert len(ends) == 1
+    assert ends[0] <= 40 * 1024
+    monkeypatch.setattr(wizard, "open", _fail(PermissionError(13, "no")), raising=False)
+    for role in (ROLE_WINDOWS, ROLE_VIRTIO_WIN):
+        assert _storage_message(conn, str(path), role) is None
 
 
 def test_bluevm_wizard_storage_relative(tmp_path, monkeypatch):
@@ -1700,20 +1952,48 @@ def test_bluevm_wizard_page_media_isos(tmp_path):
     assert _errors(remote.check(PAGE_MEDIA, choices)) == [REMOTE_PATH_TEXT % (tmp_path / "x.iso")]
 
 
+def test_bluevm_wizard_page_media_swapped_isos(tmp_path):
+    """
+    Both ISO files in each other's field: an error that says so. A driver
+    ISO that somebody made is only a warning, also on the summary.
+    """
+    session = _Session()
+    windows = _make_iso(tmp_path / "windows.iso")
+    virtio_win = _make_iso(tmp_path / "virtio-win.iso", "virtio-win-0.1.302")
+    own = _make_iso(tmp_path / "own.iso", "MY_DRIVERS")
+
+    def check(install_iso, virtio_win_iso):
+        choices = session.choices(
+            install_iso=install_iso, virtio_win_iso=virtio_win_iso, pool_name="isos"
+        )
+        preview = session.preview(choices)
+        problems = session.check(PAGE_MEDIA, choices)
+        assert _errors(preview.problems) == _errors(problems)
+        assert set(_warnings(problems)) <= set(preview.warnings)
+        return _errors(problems, "install_iso"), _warnings(problems, "virtio_win_iso")
+
+    assert check(windows, virtio_win) == ([], [])
+    assert check(virtio_win, windows) == (
+        [DRIVERS_AS_WINDOWS_TEXT % virtio_win],
+        [WINDOWS_AS_DRIVERS_TEXT % windows],
+    )
+    assert check(windows, own) == ([], [OTHER_DRIVERS_TEXT % own])
+
+
 def test_bluevm_wizard_page_media_same_file(tmp_path):
     """The three images must be different files, under any name"""
     session = _Session()
     image = tmp_path / "win.iso"
-    image.write_bytes(b"data")
+    _make_iso(image)
     (tmp_path / "link.iso").symlink_to(image)
     (tmp_path / "sub").mkdir()
 
     def twice(**overrides):
         problems = session.check(PAGE_MEDIA, session.choices(pool_name="isos", **overrides))
-        for problem in problems:
-            assert problem.severity == SEVERITY_ERROR
+        errors = [problem for problem in problems if problem.severity == SEVERITY_ERROR]
+        for problem in errors:
             assert "is chosen twice. The Windows ISO, the virtio-win" in problem.message
-        return [problem.field for problem in problems]
+        return [problem.field for problem in errors]
 
     assert twice(install_iso=str(image)) == []
     assert twice(virtio_win_iso=WINDOWS_ISO) == ["virtio_win_iso"]
@@ -2425,6 +2705,7 @@ def test_bluevm_wizard_preview_reference(tmp_path):
         "CPU: 10 vCPUs (5 cores, 2 threads each) on host CPUs 1-5,7-11. The host and QEMU keep "
         "CPUs 0,6.",
         "GPU: GA104 [GeForce RTX 3070 Ti] at 0000:01:00.0, with its audio function 0000:01:00.1.",
+        *[CARD_VM_TEXT % name for name in CARD_VMS],
         "Disk: a new 80 GiB qcow2 volume 'win11-nvidia.qcow2' in pool 'default'. It grows as "
         "Windows writes.",
         "Display: Looking Glass at 1920x1080 (32 MiB shared memory).",
@@ -2483,7 +2764,7 @@ def test_bluevm_wizard_preview_existing():
     assert preview.new_volume is None
     assert preview.options.disk_path == EXISTING_DISK
     assert preview.disk_users == DiskUsers([], [], False)
-    assert preview.resources_text[3] == "Disk: the existing image %s." % EXISTING_DISK
+    assert preview.resources_text[-2] == "Disk: the existing image %s." % EXISTING_DISK
     assert preview.disk_text == [ERASE_TEXT % EXISTING_DISK]
     assert ERASE_TEXT % EXISTING_DISK in preview.warnings
     # The tick alone says nothing about other VMs
@@ -2746,6 +3027,7 @@ def test_bluevm_wizard_preview_every_page(monkeypatch):
 def test_bluevm_wizard_preview_partial(overrides, field):
     """Without one of the plans there is no build, but the summary shows the others"""
     session = _Session()
+    session.facts.gpu(GPU).vms = {}
     preview = session.preview(session.choices(**overrides))
     assert [problem.field for problem in preview.problems] == [field]
     assert (preview.options, preview.install_xml, preview.readiness) == (None, None, [])
@@ -2844,6 +3126,33 @@ def test_bluevm_wizard_preview_host_items_same_id(monkeypatch):
     assert [result.check_id for result in preview.host_items] == ["two"]
 
 
+def test_bluevm_wizard_preview_gpu_vms():
+    """
+    Another VM with the card is a note after the line about the card, and no
+    problem: the user may have several VMs for it
+    """
+    session = _Session()
+    choices = session.choices()
+    gpu = session.facts.gpu(GPU)
+    notes = {}
+    checks = []
+    for vms in ({}, {"work": False}, {"games": True, "work": False}):
+        gpu.vms = vms
+        preview = session.preview(choices)
+        assert preview.can_create
+        checks.append((session.check(PAGE_GPU, choices), preview.warnings))
+        assert preview.resources_text[2].startswith("GPU: ")
+        assert preview.resources_text[-2].startswith("Disk: ")
+        notes[len(vms)] = preview.resources_text[3:-2]
+        assert notes[len(vms)] == wizard.gpu_vm_texts(gpu)
+    assert checks[1:] == checks[:1] * 2
+    assert notes == {
+        0: [],
+        1: [CARD_VM_TEXT % "work"],
+        2: [CARD_VM_TEXT % "games" + " It runs now.", CARD_VM_TEXT % "work"],
+    }
+
+
 def test_bluevm_wizard_preview_gpu_text():
     """The other functions of the card, by kind"""
     session = _Session()
@@ -2885,7 +3194,7 @@ def test_bluevm_wizard_preview_iso_paths(tmp_path):
     assert len(preview.install_only_text) == 3
     # A local path with ".." is the path that libvirt gets
     image = tmp_path / "win.iso"
-    image.write_bytes(b"data")
+    _make_iso(image)
     (tmp_path / "sub").mkdir()
     preview = session.preview(session.choices(install_iso="%s/sub/../win.iso" % tmp_path))
     assert preview.options.install_iso == str(image)
@@ -3261,7 +3570,7 @@ def test_bluevm_wizard_create_media_paths(tmp_path):
     """The record finds the media whatever form of the path the user chose"""
     session = _Session()
     image = tmp_path / "Win 11.iso"
-    image.write_bytes(b"data")
+    _make_iso(image)
     (tmp_path / "sub").mkdir()
     choices = session.existing(
         "file://" + EXISTING_DISK, install_iso="file://%s/sub/../Win 11.iso" % tmp_path
@@ -3552,7 +3861,7 @@ def test_bluevm_wizard_create_iso_became_device(tmp_path, monkeypatch):
     """SAF-01: a file that is a device since the preview. The new volume is deleted again"""
     session = _Session()
     image = tmp_path / "win.iso"
-    image.write_bytes(b"data")
+    _make_iso(image)
     preview = session.preview(session.choices(install_iso=str(image)))
     assert preview.can_create
     before = state_snapshot(session.conn)

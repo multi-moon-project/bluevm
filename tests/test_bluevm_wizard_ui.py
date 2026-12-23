@@ -15,7 +15,7 @@ can use and see. Behind the window are the real functions of
 virtinst.bluevm.wizard, on a libvirt test-driver connection and a fake host
 tree (_Host). The Host Check results are synthetic, and so is the preview of
 the summary page, unless a test asks for the real one. What would open
-folders of this computer is a recorder.
+folders of this computer is a recorder, and so is the file chooser.
 
 Without the GTK 3 typelibs tests/conftest.py collects no test from this
 file, without a skip.
@@ -88,19 +88,27 @@ from virtinst.bluevm.wizard import (
 
 (
     Gdk,
+    GLib,
     GObject,
     Gtk,
+    vmmconfig,
+    vmmconnection,
     vmmconnmanager,
     vmmerror,
+    vmmstoragepool,
     uihostcheck,
     uiwindow,
     uiwizard,
 ) = gtkstub.import_ui_modules(
     "gi.repository.Gdk",
+    "gi.repository.GLib",
     "gi.repository.GObject",
     "gi.repository.Gtk",
+    "virtManager.config",
+    "virtManager.connection",
     "virtManager.connmanager",
     "virtManager.error",
+    "virtManager.object.storagepool",
     "virtManager.bluevm.hostcheck",
     "virtManager.bluevm.window",
     "virtManager.bluevm.wizard",
@@ -132,6 +140,12 @@ RESOURCES_HINT = (
 MEDIA_HINT = "Correct the files or the disk on this page, then click Forward again."
 GPU_HINT = "Change the GPU or the display on this page, then click Forward again."
 GPU_READY = "Every function of this GPU is bound to vfio-pci: the VM can take it."
+CARD_VM_TEXT = "The VM '%s' uses this card too. Only one of them can run at a time."
+# What the page adds about the VMs of the fixture with the GPU at 0000:01:00.0
+CARD_NOTES = "".join(
+    "\nInformation: " + CARD_VM_TEXT % ("win11-" + name)
+    for name in ("badrecord", "futurerecord", "mismatch", "newer", "norecord", "recorded")
+)
 
 # The widgets of the wizard (section 5.3 of docs/rancangan/FASE3-WIZARD.md)
 _WIDGETS = {
@@ -165,8 +179,10 @@ _WIDGETS = {
     "vm-name-hint": Gtk.Label,
     "iso-windows": Gtk.Entry,
     "iso-windows-browse": Gtk.Button,
+    "iso-windows-pool": Gtk.Button,
     "iso-virtio": Gtk.Entry,
     "iso-virtio-browse": Gtk.Button,
+    "iso-virtio-pool": Gtk.Button,
     "media-help": Gtk.Label,
     "disk-new": Gtk.RadioButton,
     "disk-existing": Gtk.RadioButton,
@@ -385,6 +401,56 @@ class _Dialogs:
         return response
 
 
+class _Chooser:
+    """
+    The file chooser of the window: what it showed (``shown``), and what the
+    user chooses in the next ones (``answers``), a path or None for Cancel.
+    ``meanwhile`` is what happens while it is open, and ``downloads`` the
+    Downloads folder of the user, None without one. The folder of the last
+    file is the real setting of virt-manager.
+    """
+
+    def __init__(self, monkeypatch):
+        self.shown = []
+        self.answers = []
+        self.meanwhile = None
+        self.downloads = None
+        for name in ("get_default_directory", "set_default_directory"):
+            func = getattr(vmmconfig.vmmConfig, name)
+            monkeypatch.setattr(gtkstub.FakeConfig, name, func, raising=False)
+        monkeypatch.setattr(
+            gtkstub.FakeErr,
+            "browse_local",
+            lambda err, *args, **kwargs: self._run(err, *args, **kwargs),
+            raising=False,
+        )
+        glib = types.SimpleNamespace(
+            UserDirectory=GLib.UserDirectory, get_user_special_dir=self._special_dir
+        )
+        monkeypatch.setattr(uiwizard, "GLib", glib)
+
+    def _special_dir(self, directory):
+        assert directory == GLib.UserDirectory.DIRECTORY_DOWNLOAD
+        return self.downloads
+
+    def _run(self, err, *args, **kwargs):
+        """In place of vmmErrorDialog.browse_local()"""
+        real = vmmerror.vmmErrorDialog.browse_local
+        call = gtkstub.bind(real, err, *args, **kwargs).arguments
+        assert call["dialog_type"] in (None, Gtk.FileChooserAction.OPEN)
+        self.shown.append(
+            types.SimpleNamespace(
+                title=call["dialog_name"], folder=call["start_folder"], parent=err.get_parent()
+            )
+        )
+        if not self.answers:
+            pytest.fail("Unexpected file chooser: %s" % call["dialog_name"])
+        path = self.answers.pop(0)
+        if self.meanwhile:
+            self.meanwhile()
+        return path
+
+
 class _Session:
     """
     One use of the wizard window ``win`` of a _Host: what the user does and
@@ -400,7 +466,10 @@ class _Session:
         # The uuids for on_created(), and the blueVM windows that were opened
         self.created = []
         self.opened = []
+        # The storage pools that virt-manager read again, by name
+        self.refreshed = []
         self.dialogs = _Dialogs(monkeypatch)
+        self.chooser = _Chooser(monkeypatch)
         self.engine = gtkstub.FakeEngine(windows=1)
         self.connmanager = gtkstub.FakeConnManager({})
 
@@ -419,7 +488,10 @@ class _Session:
         )
         monkeypatch.setattr(uiwindow, "vmmBlueVM", self._bluevm_window_class())
         self.recorders = gtkstub.install_recorders(monkeypatch, host.functions())
-        self.config = gtkstub.install_config(monkeypatch)
+        self.config = gtkstub.install_config(
+            monkeypatch, gtkstub.FakeConfig({"/paths/media-default": ""})
+        )
+        monkeypatch.setattr(gtkstub.FakeConn, "get_pool_by_name", self._pool_by_name, raising=False)
         self.jobs = gtkstub.install_async_jobs(monkeypatch, uiwizard)
         self.browsers = gtkstub.install_storage_browser(monkeypatch, uiwizard)
         self.win = _FakeWizard(self.conn)
@@ -431,6 +503,9 @@ class _Session:
             self.opened.append(gtkstub.bind(real, *args, **kwargs).arguments)
 
         return types.SimpleNamespace(show_instance=show_instance)
+
+    def _pool_by_name(self, name):
+        return types.SimpleNamespace(refresh=lambda: self.refreshed.append(name))
 
     # What the user sees
 
@@ -841,8 +916,8 @@ def _source_texts(module):
 
 def test_bluevm_wizard_ui_named_widgets():
     """
-    What a message tells the user to click, tick, choose or open has that
-    name in the wizard, in the error dialog and in the main window
+    What a message tells the user to click, tick, fill in, choose or open
+    has that name in the wizard, in the error dialog and in the main window
     """
     texts = _source_texts(uiwizard) + _source_texts(wizard)
     texts = "\n".join(texts + sorted(_ui_labels("bluevm-wizard.ui")))
@@ -854,6 +929,9 @@ def test_bluevm_wizard_ui_named_widgets():
     ticked = set(re.findall(r"[Tt]ick '(.+?)'(?=[ .])", texts))
     assert len(ticked) >= 2
     assert ticked <= _ui_labels("bluevm-wizard.ui", Gtk.CheckButton)
+    fields = set(re.findall(r"in the field '(.+?)'", texts))
+    assert fields == {"virtio-win ISO"}
+    assert fields <= _ui_labels("bluevm-wizard.ui", Gtk.Label)
     assert "Choose Custom and at most" in texts
     assert "Custom" in _ui_labels("bluevm-wizard.ui", Gtk.RadioButton)
     assert "Open Details for the reason." in texts
@@ -1515,7 +1593,7 @@ def test_bluevm_wizard_ui_several_errors(make):
             PAGE_RESOURCES,
             "memory_profile",
             "wizard-forward",
-            "Choose Custom and at most 27 GiB of memory, then click Forward again.",
+            "Choose Custom and at most 26 GiB of memory, then click Forward again.",
         ),
         (PAGE_RESOURCES, "cpu_strategy", "wizard-forward", RESOURCES_HINT),
         (PAGE_MEDIA, "install_iso", "iso-windows", MEDIA_HINT),
@@ -1824,12 +1902,12 @@ def test_bluevm_wizard_ui_memory(make):
     assert "Memory: 16 GiB for Windows" in ui.text("mem-host-keeps")
 
     ui.click("mem-custom")
-    # 31 GiB in the host, 4 GiB of them for the host
-    assert ui.widget("mem-custom-gib").get_range() == (4, 27)
-    ui.turn("mem-custom-gib", 27)
+    # 31 GiB in the host, 4 GiB of them for the host and 0.55 GiB for QEMU
+    assert ui.widget("mem-custom-gib").get_range() == (4, 26)
+    ui.turn("mem-custom-gib", 26)
     choices = ui.choices()
-    assert (choices.memory_profile, choices.custom_gib) == (MEMORY_CUSTOM, 27)
-    assert "Memory: 27 GiB for Windows" in ui.text("mem-host-keeps")
+    assert (choices.memory_profile, choices.custom_gib) == (MEMORY_CUSTOM, 26)
+    assert "Memory: 26 GiB for Windows" in ui.text("mem-host-keeps")
     warnings = wizard.memory_plan(choices, ui.win._facts).warnings
     assert warnings
     assert ui.text("mem-warnings") == "\n".join("Warning: " + text for text in warnings)
@@ -1845,10 +1923,10 @@ def test_bluevm_wizard_ui_memory(make):
 @pytest.mark.parametrize(
     ("host_gib", "max_gib", "hint"),
     [
-        (24, 20, "Choose Custom and at most 20 GiB of memory, then click Forward again."),
-        (8, 4, "Choose Custom and at most 4 GiB of memory, then click Forward again."),
+        (24, 19, "Choose Custom and at most 19 GiB of memory, then click Forward again."),
+        (9, 4, "Choose Custom and at most 4 GiB of memory, then click Forward again."),
         # Not even the smallest VM fits
-        (6, 4, RESOURCES_HINT),
+        (8, 4, "No choice on this page can help: the host needs more memory."),
     ],
 )
 def test_bluevm_wizard_ui_too_much_memory(make, host_gib, max_gib, hint):
@@ -1870,6 +1948,39 @@ def test_bluevm_wizard_ui_too_much_memory(make, host_gib, max_gib, hint):
     assert ui.rows("resources-problems") == []
     ui.click("mem-custom")
     assert ui.widget("mem-custom-gib").get_range() == (4, max_gib)
+
+
+def test_bluevm_wizard_ui_memory_display(make):
+    """
+    How much memory fits depends on the display, which the user chooses two
+    pages later: the summary says which size fits, and the field takes no
+    larger one any more. An error on the first page counts the display too.
+    """
+    ui = make()
+    ui.host.preview = None
+    # Room for 20 GiB with Looking Glass at 1920x1080 and for 19 GiB at 3840x2160
+    ui.host.facts["host_memory_kib"] = 25176 * 1024
+    ui.goto(PAGE_RESOURCES)
+    ui.click("mem-custom")
+    assert ui.widget("mem-custom-gib").get_range() == (4, 20)
+    ui.turn("mem-custom-gib", 20)
+    ui.goto(PAGE_GPU)
+    ui.choose("lg-resolution", "3840x2160")
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    ((title, text),) = ui.rows("summary-problems")
+    assert title == "Error: Name, memory and CPU"
+    assert text.endswith("Choose 19 GiB or less.")
+    assert not ui.can_use("wizard-create")
+    assert ui.widget("mem-custom-gib").get_range() == (4, 19)
+
+    while ui.page != PAGE_RESOURCES:
+        ui.click("wizard-back")
+    ui.click("mem-default")
+    ui.forward()
+    ((_method, message, hint, _title),) = ui.errors()
+    assert message.endswith("Choose 19 GiB or less.")
+    assert hint == "Choose Custom and at most 19 GiB of memory, then click Forward again."
 
 
 def test_bluevm_wizard_ui_unknown_memory(make):
@@ -1972,17 +2083,107 @@ def test_bluevm_wizard_ui_name_in_use(make):
 ##############
 
 
+@pytest.mark.parametrize("entry", ["iso-windows", "iso-virtio"])
+def test_bluevm_wizard_ui_browse_file(make, entry):
+    """
+    Browse of an ISO file opens the file chooser at once, which fills its
+    own field; Cancel changes nothing
+    """
+    ui = make().goto(PAGE_MEDIA)
+    expected = dict({"iso-windows": "", "iso-virtio": ""}, **{entry: ISO_IN_HOME})
+    ui.chooser.answers = [ISO_IN_HOME, None]
+    for _answer in range(2):
+        ui.click(entry + "-browse")
+        assert {name: ui.widget(name).get_text() for name in expected} == expected
+        shown = ui.chooser.shown[-1]
+        assert (shown.title, shown.parent) == ("Locate ISO media", ui.win.topwin)
+    assert ui.chooser.answers == []
+    assert ui.browsers == []
+
+
+def test_bluevm_wizard_ui_browse_folder(make, tmp_path):
+    """
+    The file chooser starts where the user finds the file: in the folder of
+    the file in the field, else in the one of the last choice, else in
+    Downloads. A folder that is gone counts for nothing.
+    """
+    downloads, last, own, gone = [
+        str(tmp_path / name) for name in ("downloads", "last", "own", "gone")
+    ]
+    for folder in (downloads, last, own):
+        os.mkdir(folder)
+    ui = make().goto(PAGE_MEDIA)
+
+    def start(entry, path=None):
+        ui.chooser.answers = [path]
+        ui.click(entry + "-browse")
+        return ui.chooser.shown[-1].folder
+
+    # Not every user has a Downloads folder
+    assert start("iso-windows") is None
+    ui.chooser.downloads = gone
+    assert start("iso-windows") is None
+    ui.chooser.downloads = downloads
+    assert start("iso-windows") == downloads
+
+    assert start("iso-windows", last + "/win.iso") == downloads
+    assert start("iso-virtio") == last
+    ui.write("iso-virtio", own + "/virtio-win.iso")
+    assert start("iso-virtio") == own
+    ui.write("iso-virtio", gone + "/virtio-win.iso")
+    assert start("iso-virtio") == last
+    # The dialogs of virt-manager for ISO files start there too
+    assert ui.config.get_default_directory("media") == last
+    os.rmdir(last)
+    assert start("iso-virtio") == downloads
+
+
+def test_bluevm_wizard_ui_connection_lost_while_browsing(make):
+    """
+    The connection goes away while the file chooser is open: the file that
+    the user chooses then changes nothing
+    """
+    ui = make().goto(PAGE_MEDIA)
+
+    def reconnect():
+        ui.set_conn_state("disconnected")
+        ui.set_conn_state("active")
+
+    ui.chooser.meanwhile = reconnect
+    ui.chooser.answers = [ISO_IN_HOME]
+    ui.click("iso-windows-browse")
+    assert ui.page == PAGE_HOST
+    assert ui.widget("iso-windows").get_text() == ""
+    ui.work()
+    while ui.page != PAGE_MEDIA:
+        ui.forward()
+
+    ui.chooser.meanwhile = lambda: ui.connmanager.emit("conn-removed", ui.conn.get_uri())
+    ui.chooser.answers = [ISO_IN_HOME]
+    ui.click("iso-windows-browse")
+    assert ui.win.conn is None
+    assert ui.errors() == []
+
+
 @pytest.mark.parametrize(
-    ("button", "entry", "reason", "path"),
+    ("variant", "button", "entry", "reason", "path"),
     [
-        ("iso-windows-browse", "iso-windows", "REASON_ISO_MEDIA", WINDOWS_ISO),
-        ("iso-virtio-browse", "iso-virtio", "REASON_ISO_MEDIA", VIRTIO_WIN_ISO),
-        ("disk-browse", "disk-path", "REASON_IMAGE", USED_DISK),
+        (VARIANT_MAIN, "iso-windows-pool", "iso-windows", "REASON_ISO_MEDIA", WINDOWS_ISO),
+        (VARIANT_MAIN, "iso-virtio-pool", "iso-virtio", "REASON_ISO_MEDIA", VIRTIO_WIN_ISO),
+        (VARIANT_MAIN, "disk-browse", "disk-path", "REASON_IMAGE", USED_DISK),
+        # A file of this computer is no use to another host
+        (VARIANT_REMOTE, "iso-windows-browse", "iso-windows", "REASON_ISO_MEDIA", WINDOWS_ISO),
+        (VARIANT_REMOTE, "iso-virtio-browse", "iso-virtio", "REASON_ISO_MEDIA", VIRTIO_WIN_ISO),
     ],
 )
-def test_bluevm_wizard_ui_browse(make, button, entry, reason, path):
-    """Each Browse button lets the storage browser fill its own field"""
-    ui = make().goto(PAGE_MEDIA)
+def test_bluevm_wizard_ui_browse_pools(make, variant, button, entry, reason, path):
+    """
+    The buttons for the storage pools let the storage browser fill their own
+    field. On a remote host these are the Browse buttons, and no others show.
+    """
+    ui = make(variant=variant).goto(PAGE_MEDIA)
+    for name in ("iso-windows-pool", "iso-virtio-pool"):
+        assert ui.sees(name) == (variant == VARIANT_MAIN)
     ui.click("disk-existing")
     assert ui.browsers == []
     ui.click(button)
@@ -1997,6 +2198,7 @@ def test_bluevm_wizard_ui_browse(make, button, entry, reason, path):
         name: ui.widget(name).get_text() for name in ("iso-windows", "iso-virtio", "disk-path")
     }
     assert paths == dict({"iso-windows": "", "iso-virtio": "", "disk-path": ""}, **{entry: path})
+    assert ui.chooser.shown == []
 
 
 def test_bluevm_wizard_ui_browser_is_shared(make):
@@ -2005,20 +2207,20 @@ def test_bluevm_wizard_ui_browser_is_shared(make):
     that it would change, and with the window.
     """
     ui = make().goto(PAGE_MEDIA)
-    ui.click("iso-windows-browse")
-    ui.click("iso-virtio-browse")
+    ui.click("iso-windows-pool")
+    ui.click("iso-virtio-pool")
     (browser,) = ui.browsers
     gtkstub.choose_path(browser, VIRTIO_WIN_ISO)
     assert ui.widget("iso-windows").get_text() == ""
     assert ui.widget("iso-virtio").get_text() == VIRTIO_WIN_ISO
 
     calls = _rec(browser).calls
-    ui.click("iso-windows-browse")
+    ui.click("iso-windows-pool")
     assert calls[-1] == ("show", ui.win.topwin)
     ui.click("wizard-back")
     assert calls[-1] == ("close",)
     ui.forward()
-    ui.click("iso-windows-browse")
+    ui.click("iso-windows-pool")
     ui.win.close()
     assert calls[-1] == ("close",)
     ui.win.cleanup()
@@ -2286,6 +2488,27 @@ def test_bluevm_wizard_ui_running_vm(make):
     assert ui.text("disk-erase-note") == ERASE_NOTE
 
 
+def test_bluevm_wizard_ui_wrong_iso(make, tmp_path):
+    """
+    A file that is no ISO image: Forward says so and stays on the page. No
+    file is read while the user types.
+    """
+    ui = make().goto(PAGE_MEDIA)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("milk, bread")
+    checks = ui.recorders["wizard.check_page"].calls
+    del checks[:]
+    ui.write("iso-windows", str(notes))
+    ui.write("iso-virtio", VIRTIO_WIN_ISO)
+    assert (checks, ui.win._threads) == ([], [])
+    ui.forward()
+    assert ui.page == PAGE_MEDIA
+    message = "'%s' is not an ISO image." % notes
+    assert ui.errors() == [("val_err", message, MEDIA_HINT, "Input Error")]
+    assert ui.rows("media-problems") == [("Error: " + message, "")]
+    assert ui.focus() == "iso-windows"
+
+
 def test_bluevm_wizard_ui_media_worker(make):
     """
     The files, the volumes and the pools are looked up in the thread, and
@@ -2383,10 +2606,10 @@ def test_bluevm_wizard_ui_gpu_readiness(make):
     ui = make().goto(PAGE_GPU)
     (warning,) = _messages(ui.problems(), SEVERITY_WARNING)
     assert "The host driver nouveau uses 0000:01:00.0." in warning
-    assert ui.text("gpu-readiness") == "Warning: " + warning
+    assert ui.text("gpu-readiness") == "Warning: " + warning + CARD_NOTES
     # The other display changes nothing about the GPU
     ui.click("display-direct")
-    assert ui.text("gpu-readiness") == "Warning: " + warning
+    assert ui.text("gpu-readiness") == "Warning: " + warning + CARD_NOTES
 
     ui.host.set_driver("vfio-pci")
     for _page in range(3):
@@ -2394,8 +2617,45 @@ def test_bluevm_wizard_ui_gpu_readiness(make):
     ui.click("host-recheck")
     ui.work()
     ui.goto(PAGE_GPU)
-    assert ui.text("gpu-readiness") == GPU_READY
+    assert ui.text("gpu-readiness") == GPU_READY + CARD_NOTES
     assert not ui.choices().looking_glass
+
+
+def test_bluevm_wizard_ui_gpu_vms(make):
+    """
+    The page and the summary say which other VMs have the chosen card, and
+    whether one of them runs with it. That keeps nobody from a new VM.
+    """
+
+    def card(vms):
+        return dataclasses.replace(_gpu(name="First"), vms=vms)
+
+    ui = make()
+    ui.host.preview = None
+    second = _gpu((GPU_2, GPU_2_AUDIO), name="Second")
+    ui.host.facts["gpus"] = [card({"games": True, "work": False}), second]
+    ui.goto(PAGE_GPU)
+    assert ui.text("gpu-readiness").splitlines() == [
+        GPU_READY,
+        "Information: %s It runs now." % (CARD_VM_TEXT % "games"),
+        "Information: " + CARD_VM_TEXT % "work",
+    ]
+    # Nobody has the other card
+    ui.activate("gpu-list", 1)
+    assert ui.text("gpu-readiness") == GPU_READY
+    ui.activate("gpu-list", 0)
+
+    # The VM stopped since the first page
+    ui.host.facts["gpus"] = [card({"games": False}), second]
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    assert ui.can_use("wizard-create")
+    assert ui.text("summary-resources").splitlines()[2:4] == [
+        "GPU: First at 0000:01:00.0, with its audio function 0000:01:00.1.",
+        CARD_VM_TEXT % "games",
+    ]
+    ui.click("wizard-back")
+    assert ui.text("gpu-readiness") == GPU_READY + "\nInformation: " + CARD_VM_TEXT % "games"
 
 
 @pytest.mark.parametrize(
@@ -2473,7 +2733,7 @@ def test_bluevm_wizard_ui_gpu_error(make):
         assert ui.rows("gpu-problems") == [("Error: " + message, "")]
         change(*args)
         assert ui.rows("gpu-problems") == [], args
-        assert ui.text("gpu-readiness") == "Error: " + message
+        assert ui.text("gpu-readiness") == "Error: " + message + CARD_NOTES
 
 
 def test_bluevm_wizard_ui_display(make):
@@ -2635,7 +2895,7 @@ def test_bluevm_wizard_ui_summary_facts(make):
     assert call["conn"] is ui.host.conn
     assert call["results"] == ui.host.results
     ui.click("wizard-back")
-    assert ui.text("gpu-readiness") == GPU_READY
+    assert ui.text("gpu-readiness") == GPU_READY + CARD_NOTES
 
 
 def test_bluevm_wizard_ui_summary_ends_a_tick(make):
@@ -3081,6 +3341,10 @@ def test_bluevm_wizard_ui_create_error(make):
     details = summary + "\n\nlibvirt's reason\n\nLeft 1.\n\nLeft 2."
     assert ui.errors() == [("show_err", summary, details, "")]
     assert "Traceback" not in details
+    # What was left over can be the new disk
+    ui.refreshed = []
+    gtkstub.run_idle(ui.win)
+    assert ui.refreshed == ["default"]
     assert ui.created == ["uuid-of-vm"]
     assert ui.is_open()
     assert ui.page == PAGE_SUMMARY
@@ -3331,11 +3595,16 @@ def test_bluevm_wizard_ui_create_new_disk(make):
     assert len(details) > 512
     _create(ui)
     assert ui.dialogs.shown[-1].details == details
+    gtkstub.run_idle(ui.win)
+    assert ui.refreshed == []
     gtkstub.run_job(ui.jobs)
     assert not ui.is_open()
     vm = ui.host.conn.lookupByName(DEFAULT_VM_NAME)
     assert ui.created == [vm.UUIDString()]
     assert not vm.isActive()
+    # Now virt-manager can learn of the new volume
+    gtkstub.run_idle(ui.win)
+    assert ui.refreshed == ["default"]
     pool = ui.host.conn.storagePoolLookupByName("default")
     assert pool.storageVolLookupByName("win11-nvidia.qcow2").info()[1] == 80 * GIB
     record = _REAL["provisioning.read_record"](ui.host.conn, vm)
@@ -3381,6 +3650,59 @@ def test_bluevm_wizard_ui_create_existing_disk(make):
     xml = vm.XMLDesc(0)
     assert USED_DISK in xml
     assert "<memory unit='KiB'>%d</memory>" % (8 * GIB_KIB) in xml
+    gtkstub.run_idle(ui.win)
+    assert ui.refreshed == []
+
+
+class _PoolConn:
+    """
+    The pools of the libvirt connection ``backend`` for the lookups of the
+    real vmmConnection, without events: a refresh takes effect at once
+    """
+
+    list_pools = vmmconnection.vmmConnection.list_pools
+    get_pool_by_name = vmmconnection.vmmConnection.get_pool_by_name
+    get_vol_by_path = vmmconnection.vmmConnection.get_vol_by_path
+    using_storage_pool_events = False
+
+    def __init__(self, backend):
+        self._backend = backend
+        self._objects = vmmconnection._ObjectList()
+        for pool in backend.listAllStoragePools(0):
+            obj = vmmstoragepool.vmmStoragePool(self, pool, pool.name())
+            obj.tick()
+            self._objects.add(obj)
+
+    def get_backend(self):
+        return self._backend
+
+
+def test_bluevm_wizard_ui_refresh_pool(monkeypatch, caplog):
+    """
+    With the real pool object: only a refresh tells virt-manager about a
+    volume that blueVM made or deleted. Its Delete dialog looks for the file
+    of a disk like this, and leaves behind what it does not find.
+    """
+    now = staticmethod(lambda func, *args, **kwargs: func(*args, **kwargs))
+    monkeypatch.setattr(vmmstoragepool.vmmStoragePool, "idle_add", now)
+    backend = wizard_conn()
+    conn = _PoolConn(backend)
+    assert conn.get_vol_by_path(USED_DISK)
+    pool = backend.storagePoolLookupByName("default")
+    volume = pool.createXML("<volume><name>new.qcow2</name><capacity>1</capacity></volume>")
+    path = volume.path()
+    assert conn.get_vol_by_path(path) is None
+    uiwizard._refresh_pool(conn, "default")
+    assert conn.get_vol_by_path(path)
+    volume.delete()
+    assert conn.get_vol_by_path(path)
+    uiwizard._refresh_pool(conn, "default")
+    assert conn.get_vol_by_path(path) is None
+
+    # Not worth a dialog
+    caplog.set_level(logging.DEBUG, logger="virtinst")
+    uiwizard._refresh_pool(conn, "gone")
+    assert "Error refreshing the storage pool gone" in caplog.text
 
 
 def test_bluevm_wizard_ui_create_after_a_change(make):

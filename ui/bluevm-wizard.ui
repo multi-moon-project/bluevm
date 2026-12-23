@@ -895,6 +895,25 @@
                               </packing>
                             </child>
                             <child>
+                              <object class="GtkButton" id="iso-windows-pool">
+                                <property name="label" translatable="yes">From _a Storage Pool...</property>
+                                <property name="visible">True</property>
+                                <property name="can-focus">True</property>
+                                <property name="receives-default">True</property>
+                                <property name="use-underline">True</property>
+                                <signal name="clicked" handler="on_bluevm_wizard_iso_windows_pool_clicked" swapped="no"/>
+                                <child internal-child="accessible">
+                                  <object class="AtkObject" id="iso-windows-pool-atkobject">
+                                    <property name="AtkObject::accessible-name">iso-windows-pool</property>
+                                  </object>
+                                </child>
+                              </object>
+                              <packing>
+                                <property name="left-attach">3</property>
+                                <property name="top-attach">0</property>
+                              </packing>
+                            </child>
+                            <child>
                               <object class="GtkLabel" id="iso-virtio-label">
                                 <property name="visible">True</property>
                                 <property name="can-focus">False</property>
@@ -942,6 +961,25 @@
                               </object>
                               <packing>
                                 <property name="left-attach">2</property>
+                                <property name="top-attach">1</property>
+                              </packing>
+                            </child>
+                            <child>
+                              <object class="GtkButton" id="iso-virtio-pool">
+                                <property name="label" translatable="yes">From a Stora_ge Pool...</property>
+                                <property name="visible">True</property>
+                                <property name="can-focus">True</property>
+                                <property name="receives-default">True</property>
+                                <property name="use-underline">True</property>
+                                <signal name="clicked" handler="on_bluevm_wizard_iso_virtio_pool_clicked" swapped="no"/>
+                                <child internal-child="accessible">
+                                  <object class="AtkObject" id="iso-virtio-pool-atkobject">
+                                    <property name="AtkObject::accessible-name">iso-virtio-pool</property>
+                                  </object>
+                                </child>
+                              </object>
+                              <packing>
+                                <property name="left-attach">3</property>
                                 <property name="top-attach">1</property>
                               </packing>
                             </child>

@@ -13,6 +13,7 @@ from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 
 from virtinst.bluevm import hostfs as hostfsmod
+from virtinst.bluevm import qemuhook
 from virtinst.bluevm import topology as topomod
 from virtinst.bluevm.cpulist import format_cpulist
 from virtinst.bluevm.hostfs import HostFS
@@ -28,6 +29,7 @@ from virtinst.bluevm.plan import (
     STRATEGY_HYBRID,
     STRATEGY_L3,
     CPUPlan,
+    max_vm_gib,
     plan_cpus,
     plan_memory,
 )
@@ -584,12 +586,12 @@ def test_bluevm_plan_memory_host():
     assert 15 * GIB < plan.host_kib < 15.1 * GIB
     assert not plan.warnings
 
-    # Exactly 4 GiB left: allowed with a warning
+    # Exactly 4 GiB left next to what QEMU needs: allowed with a warning
     assert (HOST_MIN_GIB, HOST_RECOMMENDED_GIB) == (4, 6)
-    plan = plan_memory(host_total_kib=28 * GIB)
-    assert plan.host_kib == 4 * GIB
+    plan = plan_memory(host_total_kib=28 * GIB + GIB // 2)
+    assert plan.host_kib == 4 * GIB + GIB // 2
     assert len(plan.warnings) == 1
-    assert "keeps only 4.0 GiB of memory. At least 6 GiB" in plan.warnings[0]
+    assert "keeps only 4.5 GiB of memory. At least 6 GiB" in plan.warnings[0]
     # Sizes are rounded down: just under 6 GiB must not read as 6.0
     plan = plan_memory(host_total_kib=30 * GIB - 1)
     assert "keeps only 5.9 GiB of memory. At least 6 GiB" in plan.warnings[0]
@@ -600,21 +602,48 @@ def test_bluevm_plan_memory_host():
     assert not plan_memory(host_total_kib=30 * GIB).warnings
 
     # Less than 4 GiB left fails, and the total shown is rounded down too
-    with pytest.raises(
-        ValueError,
-        match="The host has 27.9 GiB of memory. A 24 GiB VM would leave it less than the 4 GiB",
-    ):
-        plan_memory(host_total_kib=28 * GIB - 1)
+    with pytest.raises(ValueError) as error:
+        plan_memory(host_total_kib=28 * GIB + GIB // 2 - 1)
+    assert str(error.value) == (
+        "The host has 28.4 GiB of memory. 24 GiB for the VM and about 512 MiB for QEMU would "
+        "leave it less than the 4 GiB it needs. Choose 23 GiB or less."
+    )
     with pytest.raises(ValueError, match="The host has 27.9 GiB of memory"):
         plan_memory(host_total_kib=int(27.96 * GIB))
-    with pytest.raises(ValueError, match="The host has 16.0 GiB of memory"):
+    with pytest.raises(ValueError, match="The host has 16.0 GiB of memory.* Choose 11 GiB or less"):
         plan_memory(host_total_kib=16 * GIB)
     assert plan_memory(vm_gib=8, host_total_kib=16 * GIB).host_kib == 8 * GIB
+    # No size fits: the text names none
+    for host_total_kib in (3 * GIB, 5 * GIB):
+        with pytest.raises(ValueError, match="less than the 4 GiB it needs.$"):
+            plan_memory(vm_gib=1, host_total_kib=host_total_kib)
 
     # 0 means unknown, like vmmConnection.host_memory_size() before it knows
     plan = plan_memory(host_total_kib=0)
     assert plan.host_total_kib is None
     assert plan.host_kib is None
+
+
+@pytest.mark.parametrize("overhead_kib", [512 * 1024, 560 * 1024, 656 * 1024 + 1])
+@pytest.mark.parametrize("hugepage_kib", [HUGEPAGE_2M_KIB, HUGEPAGE_1G_KIB])
+def test_bluevm_plan_memory_start_hook(hugepage_kib, overhead_kib):
+    """The plan takes exactly the sizes that the hook of the start does not refuse"""
+
+    def refusal(host_total_kib, vm_gib):
+        meminfo = {"MemTotal": host_total_kib, "MemAvailable": host_total_kib}
+        needed = qemuhook.pages_needed(vm_gib * GIB, hugepage_kib)
+        no_pages = qemuhook.Pool(0, 0, 0, 0, 0)
+        numbers = qemuhook.capacity(meminfo, no_pages, needed, hugepage_kib, overhead_kib)
+        return numbers["refusal"]
+
+    for host_total_kib in range(8 * GIB, 64 * GIB + 1, 64 * 1024):
+        max_gib = max_vm_gib(host_total_kib, overhead_kib)
+        assert refusal(host_total_kib, max_gib) is None
+        assert refusal(host_total_kib, max_gib + 1) == "host-too-small"
+        host = (hugepage_kib, host_total_kib, overhead_kib)
+        assert plan_memory(PROFILE_DEFAULT, max_gib, *host).vm_gib == max_gib
+        with pytest.raises(ValueError, match="Choose %d GiB or less" % max_gib):
+            plan_memory(PROFILE_DEFAULT, max_gib + 1, *host)
 
 
 @pytest.mark.parametrize(

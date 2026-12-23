@@ -42,7 +42,7 @@ from ..asyncjob import vmmAsyncJob
 from ..baseclass import vmmGObjectUI
 from ..engine import vmmEngine
 from .hostcheck import status_icon_name
-from .wizard import _build_row, _ignore_scroll_cb, _wrap_label, vmmBlueVMConfirm
+from .wizard import _build_row, _ignore_scroll_cb, _refresh_pool, _wrap_label, vmmBlueVMConfirm
 
 _MIB = 1024 * 1024
 # vmmErrorDialog cuts a text after this many characters
@@ -1390,13 +1390,15 @@ class vmmBlueVMSetup(vmmGObjectUI):
                 _("blueVM could not delete the VM"),
                 _start_over,
                 [loaded.uuid, loaded.record, delete_volume],
-                self._discarded,
+                functools.partial(self._discarded, loaded.record.created_volume),
                 "setup-start-over",
             )
         )
 
-    def _discarded(self, result):
+    def _discarded(self, volume, result):
         self.conn.schedule_priority_tick(pollvm=True)
+        if result.volume_deleted:
+            self.idle_add(_refresh_pool, self.conn, volume.pool)
         notices = list(result.notices)
         if result.may_remain:
             notices.append(

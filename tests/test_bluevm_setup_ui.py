@@ -2949,11 +2949,19 @@ def test_bluevm_setup_ui_reset(make, name, title):
 
 
 @pytest.mark.parametrize("tick", [False, True])
-def test_bluevm_setup_ui_start_over(make, tick):
+def test_bluevm_setup_ui_start_over(make, monkeypatch, tick):
     """
     Start Over deletes the VM. The disk that blueVM created goes only with
-    the tick. The page then shows the next VM.
+    the tick, and virt-manager then reads its pool again. The page then
+    shows the next VM.
     """
+    refreshed = []
+    monkeypatch.setattr(
+        gtkstub.FakeConn,
+        "get_pool_by_name",
+        lambda _conn, name: types.SimpleNamespace(refresh=lambda: refreshed.append(name)),
+        raising=False,
+    )
     host = _one_vm(created_volume=_VOLUME)
     host.define("win11-b", VM_B, STAGE_DRIVERS)
     host.notices = ["Kept <something>"]
@@ -2981,6 +2989,7 @@ def test_bluevm_setup_ui_start_over(make, tick):
         )
     ]
     ui.settle()
+    assert refreshed == ([_VOLUME.pool] if tick else [])
     assert ui.vm_names() == ["win11-b"]
     assert ui.text("setup-state").startswith("Drivers and updates. ")
     # The connection sees it later

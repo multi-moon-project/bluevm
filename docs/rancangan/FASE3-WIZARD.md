@@ -259,8 +259,12 @@ from GTK, each function runs in a worker thread.
 - **`profile`**: `build_guest`, `ProfileOptions`, `parse_guest`,
   `DEFAULT_VM_NAME`, `LOOKING_GLASS_SHMEM_NAME`, `looking_glass_shmem_mib`,
   `WIN11_MIN_MEMORY_GIB`, `WIN11_MIN_VCPUS`.
-- **`plan`**: `plan_memory`, `plan_cpus`, `PROFILE_DEFAULT`, `PROFILE_BALANCED`,
-  `PROFILE_VM_GIB`, `STRATEGY_*`, `HUGEPAGE_2M_KIB`, `HOST_MIN_GIB`.
+- **`plan`**: `plan_memory`, `max_vm_gib`, `plan_cpus`, `PROFILE_DEFAULT`,
+  `PROFILE_BALANCED`, `PROFILE_VM_GIB`, `STRATEGY_*`, `HUGEPAGE_2M_KIB`,
+  `HOST_MIN_GIB`.
+- **`qemuhook`** (Phase 4): `DomainInfo` and `overhead_kib()`, what the start
+  hook counts for QEMU. `plan.py` takes the memory that the host keeps from it
+  too (gui-2).
 - **`topology`**: `HostTopology.from_conn`.
 - **`detect`**: `find_gpus`, `sysfs_class_lookup`, `sysfs_driver_lookup`,
   `GPU_NVIDIA`, `IOMMU_READY`, `PCIAddress`.
@@ -270,7 +274,8 @@ from GTK, each function runs in a worker thread.
 - **`provisioning`** (W1): `readiness_items`, `start_paths_unguarded`,
   `relevant_results`, `new_record`, `plan_finalization`,
   `describe_finalization`, `discard_vm`, `require_bluevm_domain`,
-  `write_record`, `boot_vga_state`, `meminfo_value_kib`, `GateItem`.
+  `write_record`, `boot_vga_state`, `meminfo_value_kib`, `hostdev_address`,
+  `GateItem`.
 - **`diskusers`** (W1b): `DiskUsers`, `disk_users`, `storage_path`,
   `volume_at`, `same_file`, `is_within`, `is_host_device`. Only that module
   calls `DeviceDisk.path_in_use_by` and `DeviceDisk.get_volmap`.
@@ -332,6 +337,7 @@ class GPUChoice:
     boot_vga: bool | None          # provisioning.boot_vga_state()
     ready: bool                    # not_ready_reason is None
     not_ready_reason: str | None   # translated
+    vms: dict[str, bool]           # each VM that has the GPU already -> it runs with it now
 
     passthrough_addresses -> list[PCIAddress]
 
@@ -394,6 +400,9 @@ anything. Its rules:
     3. `iommu_status` is not IOMMU_READY.
 
     The texts for the first two are in section 3.9.
+  - `vms` has every VM with a `<hostdev>` for one of the functions, in its
+    stored XML or in the XML of a running VM (gui-18). It is for a note only
+    (section 3.4), so a VM whose XML libvirt does not give is left out.
 - **Host memory**, in this fixed order:
   1. `hfs` gives `/proc/meminfo` `MemTotal` through
      `provisioning.meminfo_value_kib` (source "meminfo").
@@ -453,11 +462,13 @@ class DiskUsers:              # defined in diskusers.py, importable here
 def suggest_vm_name(conn) -> str
 def suggest_volume_name(conn, pool_name, vm_name) -> str
 def suggest_disk_gib(pool: PoolInfo) -> int
+def max_memory_gib(choices, facts) -> int | None         # None = unknown host memory
 def memory_plan(choices, facts) -> MemoryPlan            # raises ValueError
 def cpu_options(topology, max_vm_cores=None) -> list[CPUOption]
 def cpu_plan(choices, facts) -> CPUPlan                  # raises ValueError
 def disk_users(conn, path, *, fresh=False) -> DiskUsers  # from diskusers.py
 def check_page(conn, page, choices, facts, results=None) -> list[Problem]
+def gpu_vm_texts(gpu: GPUChoice) -> list[str]            # translated notes
 ```
 
 **Local paths (SAF-23).** `check_page` has no HostFS argument. It checks
@@ -478,9 +489,10 @@ pool and never builds a `StorageVolume` on it, because assigning a pool to a
 :527-530; T-13).
 
 This qualification covers blueVM's own code only. The upstream storage
-browser that the browse buttons open embeds `vmmHostStorage`, which offers
-pool start, stop and delete, and volume add and delete. virt-manager itself
-refreshes pools on connect (SAF-22).
+browser, in which the user chooses a file of a storage pool (section 5.4),
+embeds `vmmHostStorage`, which offers pool start, stop and delete, and volume
+add and delete. virt-manager itself refreshes pools on connect (SAF-22), and
+the wizard has it refresh the pool of a new disk after Create (section 5.5).
 
 **`suggest_disk_gib(pool)`** (SAF-05).
 - `room = pool.available // GiB - HOST_DISK_RESERVE_GIB`.
@@ -510,6 +522,21 @@ planned path is the one that the volume will get.
   host_total_kib=facts.host_memory_kib)`.
 - `MEMORY_CUSTOM` uses `plan_memory(PROFILE_DEFAULT, vm_gib=custom_gib,
   host_total_kib=...)`.
+- Both also pass `overhead_kib`, what QEMU itself needs as the start hook
+  counts it for the installation (`qemuhook.overhead_kib()`): 512 MiB, the
+  16 MiB that libvirt gives the emulated display, and the shared memory of the
+  chosen Looking Glass resolution. So the wizard refuses exactly the sizes that
+  the hook would refuse at every start with `host-too-small`, because less than
+  4 GiB would stay for the host (gui-2). The two take the numbers from one
+  place, and a test compares them.
+- The error names the largest size that works, `max_memory_gib()`: "The host
+  has %(total)s GiB of memory. %(vm)d GiB for the VM and about %(qemu)d MiB for
+  QEMU would leave it less than the %(min)d GiB it needs. Choose %(max)d GiB or
+  less." It is the upper end of the number field too. The reference host with
+  30.7 GiB can give 26 GiB, so both profiles stay allowed there.
+- A host that cannot even give the 4 GiB of Windows 11 gets the error "The host
+  has %(total)s of memory. That is too little for Windows 11 in a VM: Windows
+  needs %(windows)d GiB, the host %(min)d GiB and QEMU about %(qemu)d MiB."
 
 **`disk_users(conn, path)`** (SAF-08) is in `virtinst/bluevm/diskusers.py`
 since slice W1b, because Start Over (section 4.8) needs the same search and
@@ -583,9 +610,15 @@ so the acknowledgements are enforced without GTK (W-D20).
 |---|---|---|
 | host | `facts.conn_problem`; an ERROR in any of `CREATE_BLOCKING_CHECKS`; `facts.ready_gpus` empty ("No NVIDIA GPU is ready for passthrough. The lines below say why."; the page goes on with each GPU and its reason, and further down with the Host Check result when there is no NVIDIA GPU at all); results missing | none (the page lists non-OK results itself) |
 | resources | `memory_plan`/`cpu_plan` ValueError; a name that fails `VM_NAME_RE` ("Use only letters, digits, dots, hyphens and underscores."), is "." or "..", or is longer than `MAX_VM_NAME_CHARS`; `Guest.validate_name(conn, name)` ValueError (invalid or in use; the message suggests `suggest_vm_name`) | `MemoryPlan.warnings`, `CPUPlan.warnings`, unknown host memory |
-| media | A missing Windows or virtio-win ISO; the same file used twice (`diskusers.same_file()`: also with extra slashes, and on a local connection through a link); every storage-safety error of section 3.5. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. |
+| media | A missing Windows or virtio-win ISO; the same file used twice (`diskusers.same_file()`: also with extra slashes, and on a local connection through a link); every error of section 3.5, also about the content of an ISO. **New disk:** no pool selected; the pool is not in `facts.pools`; its UUID differs from `choices.pool_uuid`; the volume name breaks the same rules (at most `MAX_VOLUME_NAME_CHARS`) or exists (`storageVolLookupByName`); a VM or an overlay still names the planned path (`disk_users`); size < 1; size > `room` without `disk_growth_ack` (SAF-05). **Existing disk:** a running VM uses the path; the path is the backing file of another volume; other VMs use it and `disk_shared_ack` is not set (SAF-08). | Size < `MIN_DISK_GIB`. Size > `room` with the tick: the numbers again. Default pool: "This pool is usually on the same file system as the host system. As Windows fills its disk, the host has less space." Existing disk, always: "Windows Setup can erase everything on %(path)s." Other VMs use it and the tick is set: their names. A virtio-win ISO that does not look like one (section 3.5). |
 | gpu | No GPU chosen; the chosen GPU is not ready; an LG resolution not in `LG_RESOLUTIONS` | The readiness of the chosen GPU's functions (section 4.7) as text, with the hand-off of section 3.9. This never blocks Forward: the VM can be created before the host is prepared. |
 | summary | every `build_preview` problem | every `build_preview` warning |
+
+**Other VMs with the card** (gui-18) are no problem of a page: several VMs can
+have one card, and only a running one holds it. The GPU page and the summary
+show a note for each of them, `gpu_vm_texts()`: "The VM %(name)s uses this card
+too. Only one of them can run at a time.", and "It runs now." after it while the
+VM runs with the card.
 
 The texts for the existing-disk errors are:
 
@@ -642,6 +675,26 @@ because v1 has no use for host devices as optical media.
       be read").
    4. It is an error when the stat shows a block device, a character device,
       a directory, or anything that is not a regular file.
+4. **The content of an ISO** (gui-17), on a local connection only and when
+   steps 1 to 3 found nothing. The page reads the primary volume descriptor of
+   the image: 2048 bytes at byte 32768 (ECMA-119), which each ISO of Windows 11
+   and of virtio-win has. In the ISO files of the owner, Windows 11 26H2 and
+   virtio-win 0.1.302, the size that it names is exactly that of the file.
+   1. It is an error when the "CD001" is missing. An ISO image inside a qcow2
+      file is refused too, although `profile.py` accepts it.
+   2. It is an error when the descriptor names more bytes than the file has:
+      the download ended too early.
+   3. In the Windows field it is an error when the volume name begins with
+      "virtio-win".
+   4. In the virtio-win field another volume name is a warning, because the
+      drivers can come in an ISO that the user made. The text is another one
+      for the name of a Windows ISO: one that begins with `CCCOMA_` or
+      `SSS_X64`, or has `X64FRE` in it.
+
+   A file that blueVM cannot read is no problem of this step: QEMU has to read
+   it, and libvirt often gives the files of its pools to root alone. The step
+   runs where the other three do, on Forward and for the preview, and not while
+   the user writes the path.
 
 The texts:
 
@@ -654,6 +707,18 @@ The texts:
 - **Volume of another kind:** "The storage volume '%(path)s' is a
   %(kind)s volume. blueVM uses file volumes only, so that Windows Setup never
   writes to a disk or partition of this computer."
+- **No ISO:** "'%(path)s' is not an ISO image."
+- **Incomplete ISO:** "'%(path)s' is incomplete: %(missing)s of %(total)s are
+  missing. Download it again."
+- **virtio-win in the Windows field:** "'%(path)s' is the virtio-win ISO with
+  the drivers, not the Windows 11 ISO. It belongs in the field 'virtio-win
+  ISO'."
+- **Windows in the virtio-win field:** "'%(path)s' looks like the Windows ISO,
+  not like the virtio-win ISO. Choose the virtio-win ISO: without its storage
+  driver, Windows Setup cannot see the disk of the VM."
+- **Another ISO in the virtio-win field:** "'%(path)s' does not look like the
+  virtio-win ISO. If it has no virtio storage driver, Windows Setup cannot see
+  the disk of the VM. The virtio-win ISO has that driver."
 
 **`guest_storage_problems(guest, is_remote)`** is the authoritative check. It
 runs after every build in `build_preview`, and in `create_vm` right before
@@ -858,7 +923,8 @@ translated and uses named placeholders.
 - "CPU: 10 vCPUs (5 cores, 2 threads each) on host CPUs 1-5,7-11. The host
   and QEMU keep CPUs 0,6."
 - "GPU: GeForce RTX 3070 Ti at 0000:01:00.0, with its audio function
-  0000:01:00.1."
+  0000:01:00.1." After it comes the note of section 3.4 for each other VM that
+  has the card.
 - "Disk: a new 90 GiB qcow2 volume 'win11-nvidia.qcow2' in pool 'default'.
   It grows as Windows writes."
 - "Display: Looking Glass at 1920x1080 (32 MiB shared memory)."
@@ -2063,14 +2129,14 @@ and check buttons have mnemonic labels.
 | `host-conn-problem` | GtkLabel | `facts.conn_problem` |
 | `host-open`, `host-recheck` | GtkButton | "Open _Host Check" (the blueVM window), "Check _Again" |
 | `mem-default`, `mem-balanced`, `mem-custom` | GtkRadioButton | "_Default: 24 GiB for Windows", "Ba_lanced: 16 GiB for Windows" (Alt+B is Back), "C_ustom:" |
-| `mem-custom-gib` | GtkSpinButton | Range: `WIN11_MIN_MEMORY_GIB` to floor(host GiB) − `HOST_MIN_GIB`; 256 when unknown |
+| `mem-custom-gib` | GtkSpinButton | Range: `WIN11_MIN_MEMORY_GIB` to `max_memory_gib()` (section 3.4) of the choices that the window had when it read the host; 256 when unknown |
 | `mem-host-keeps`, `mem-warnings` | GtkLabel | Plan text and warnings, also that the size of the host memory is unknown |
 | `cpu-strategy` | GtkComboBoxText | ids = strategies, "(recommended)" suffix |
 | `cpu-cores` | GtkSpinButton | 1 to the candidate cores of the strategy (max = None) |
 | `cpu-summary`, `cpu-warnings` | GtkLabel | CPUPlan text and warnings |
 | `vm-name`, `vm-name-hint` | GtkEntry, GtkLabel | Default `suggest_vm_name()`. The hint: "Letters, digits, dots, hyphens and underscores." |
-| `iso-windows`, `iso-windows-browse` | GtkEntry, GtkButton | `vmmStorageBrowser` REASON_ISO_MEDIA |
-| `iso-virtio`, `iso-virtio-browse` | GtkEntry, GtkButton | Same; pre-filled with `facts.virtio_win_hint` |
+| `iso-windows`, `iso-windows-browse`, `iso-windows-pool` | GtkEntry, GtkButton, GtkButton | "Browse..." opens the file chooser, "From a Storage Pool..." the `vmmStorageBrowser` with REASON_ISO_MEDIA (section 5.4) |
+| `iso-virtio`, `iso-virtio-browse`, `iso-virtio-pool` | GtkEntry, GtkButton, GtkButton | Same; pre-filled with `facts.virtio_win_hint` |
 | `media-help` | GtkLabel | Where the ISOs come from (blueVM downloads nothing) |
 | `disk-new`, `disk-existing` | GtkRadioButton | "Create a _new disk in a storage pool", "Use an _existing disk image file" |
 | `disk-pool`, `disk-size`, `disk-pool-free` | GtkComboBoxText, GtkSpinButton, GtkLabel | Active qcow2-capable pools, default first; GiB (default `suggest_disk_gib`); "%(free)s free, as libvirt last measured it" |
@@ -2082,7 +2148,7 @@ and check buttons have mnemonic labels.
 | `gpu-list` | GtkListBox | One row per ready GPU (a radio button) with sub-labels per function, for example "0000:01:00.1 High Definition Audio Controller, host driver snd_hda_intel". A click on a row, or Space on it, chooses its GPU. The rows can take the focus: GtkListBox loses it on Tab when they cannot |
 | `gpu-none` | GtkRadioButton | Never visible: in the group of the GPUs, active while none is chosen |
 | `gpu-not-offered` | GtkLabel | Not-ready GPUs with reasons |
-| `gpu-readiness` | GtkLabel | The chosen GPU's readiness and the hand-off text (section 3.9), or that none is chosen |
+| `gpu-readiness` | GtkLabel | The chosen GPU's readiness and the hand-off text (section 3.9), and the note for each other VM that has it (section 3.4), or that none is chosen |
 | `display-lg`, `display-direct` | GtkRadioButton | "Looking _Glass: Windows in a window on this desktop", "_Monitor on the NVIDIA card" |
 | `lg-resolution` | GtkComboBoxText | `LG_RESOLUTIONS` with the shared-memory MiB |
 | `display-lg-prereq` | GtkLabel | SAF-18: "Looking Glass needs: the Looking Glass client on this computer (blueVM does not install it); the same version of the Looking Glass host in Windows; a monitor or a dummy plug on the NVIDIA card; and write access for your user to the shared memory file, a host preparation step the guide describes. After setup, the console window stays black and Windows shows in the Looking Glass client." |
@@ -2122,6 +2188,23 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     labels show them while the user chooses, in the words of `check_page`:
     `mem-warnings`, `cpu-warnings`, `disk-warnings` and `gpu-readiness`. The
     list of the page has only what these labels do not say.
+  - After an error about the memory the hint names the largest custom size. When
+    the host has too little memory for any size, it says instead that no choice
+    on the page can help.
+- **"Browse..." of an ISO field (gui-8)** opens the file chooser at once
+  (`vmmErrorDialog.browse_local()`), because the user has downloaded the file and
+  the storage browser does not show it.
+  - Title, button and remembered folder are those of virt-manager's own dialog
+    for an ISO file (`_BrowseReasonMetadata`).
+  - It starts in the folder of the path in the field, else in the remembered
+    one, else in the Downloads folder of the user, which GLib knows and which can
+    be missing. A folder that the user cannot read counts for nothing.
+  - "From a Storage Pool..." opens the storage browser for an ISO in a pool. The
+    disk image field has only that browser.
+  - On a remote connection a file of this computer is no use: "Browse..." opens
+    the storage browser there, and "From a Storage Pool..." is hidden.
+  - When the wizard has left the page before the file chooser ends, because the
+    connection was lost, the choice is dropped. The storage browser closes then.
 - **Entering the summary** starts `wizard.build_preview` in a worker.
   - Create is sensitive only when `preview.can_create`.
   - Any change on an earlier page drops the preview, because the generation
@@ -2163,8 +2246,9 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   callback receives only `(error, details, *finish_args)`.
 
   ```python
-  vmmAsyncJob(self._create_job, [preview, access_fixes], self._create_finished_cb, [],
-              _("Creating the VM"), text, self.topwin, show_progress=True).run()
+  vmmAsyncJob(self._create_job, [preview, access_fixes], self._create_finished_cb,
+              [preview], _("Creating the VM"), text, self.topwin,
+              show_progress=True).run()
 
   def _create_job(self, asyncjob, preview, access_fixes):
       self._create_result = None
@@ -2175,7 +2259,9 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
       except wizard.CreateError as e:
           asyncjob.set_error(e.message, "\n\n".join([e.details] + e.leftovers))
 
-  def _create_finished_cb(self, error, details):
+  def _create_finished_cb(self, error, details, preview):
+      if preview.new_volume is not None:
+          self.idle_add(_refresh_pool, self.conn, preview.new_volume.pool_name)
       if error:
           self.err.show_err(error, details=details)   # details never None: no traceback
           return
@@ -2186,6 +2272,15 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   - An expected `CreateError` never shows a traceback.
   - An unexpected exception keeps upstream's behaviour: its traceback is in
     the details expander, as a bug report.
+- **The pool of a disk that blueVM made or deleted (gui-20).** virt-manager reads
+  the volumes of a pool again only after a refresh. Until then its Delete dialog
+  does not know the new disk: it cannot be ticked there, and the file stays
+  behind without a word. So `_refresh_pool()` has virt-manager refresh the pool
+  after every Create with a new disk, as upstream does after an installation. It
+  does so after a failed one too, which can leave the volume behind and tells
+  the user to delete the VM in the main window. The Setup tab does the same
+  after Start Over, when that deleted the volume. A refresh that fails is only
+  logged.
 - **Setup actions** (start, force off, finalise, restore, start over, reset)
   each have an `_Action` of their own, which says how the job ended:
 
@@ -2982,6 +3077,9 @@ of these:
   reports 31,796 MiB for `<memory>32559108</memory>`, so the result is
   32,559,104 KiB ([V]).
 - **Topology (T-12).** The `topology` argument is used.
+- **Other VMs with the card (gui-18).** VMs that have it, get it or lose it at
+  their next start, or have only its audio function. A VM whose XML cannot be
+  read is left out.
 - **Pools and networks.** The pools are listed with `default` first.
   `offline` is not listed and stays inactive (T-13). Both networks are
   listed with their state.
@@ -3011,6 +3109,12 @@ of these:
   - A forced invalid strategy is never offered.
 - **`memory_plan`.** Default, balanced and custom work. Custom 30 GiB on 31
   GiB raises ValueError. The warnings pass through.
+- **The start hook (gui-2).** For a MemTotal from 8 to 64 GiB in steps of 64 MiB,
+  each display and several numbers of vCPUs: `qemuhook.capacity()` takes
+  `max_memory_gib()`, and refuses 1 GiB more. It gets the overhead that
+  `qemuhook.parse_domain()` reads from the XML that libvirt has of the defined
+  VM. `tests/test_bluevm_plan.py` compares `plan_memory()` and the hook too,
+  with both page sizes.
 
 **`check_page`.** Each row of the table in section 3.4, positive and
 negative:
@@ -3018,6 +3122,13 @@ negative:
   - The remote URI with a local path.
   - The same path twice, also via `..` in one of them.
   - A directory as an ISO (a tmp dir).
+- **The content of the ISO files (gui-17).** Small images with the header of a
+  real one:
+  - each volume name of section 3.5 in each of the two fields, and both files in
+    each other's field;
+  - a text, an empty file, a download that stopped, one byte too few, and data
+    after the image;
+  - no more than 40 KiB are read, and a file that cannot be read is no problem.
 - **Storage safety (SAF-01).**
   - A block device as the disk and as an ISO, through the
     `stat.S_ISBLK = stat.S_ISREG` monkeypatch of the profile tests on a tmp
@@ -3070,6 +3181,8 @@ negative:
   - `can_create` stays True;
   - the "cannot start until" sentence is present.
 - **Huge pages.** A `hook` OK result turns the huge page shortfall into INFO.
+- **Other VMs with the card (gui-18).** The notes follow the line about the GPU.
+  They are no problem and no warning.
 - **Unguarded starts (SAF-03).** `unguarded_start` is True for the managed
   build, and False with a `hook` OK result.
 - **Hand-off text (section 3.9).** A result `gpu-binding:0000:01:00.0` with
@@ -3306,7 +3419,12 @@ selected pool".
   `WizardChoices`. The CPU combo lists only `cpu_options`. The warnings are
   shown before Forward.
 - **Media.**
-  - The browse buttons open the storage browser with the right reason.
+  - "Browse..." of an ISO field opens the file chooser, which starts in the right
+    folder, remembers it and fills its own field (gui-8). Cancel changes
+    nothing, and neither does a file that the user chooses after the connection
+    was lost or removed.
+  - The buttons for the storage pools, and "Browse..." on a remote connection,
+    open the storage browser with the right reason.
   - A dir pool is offered and the logical pool is not.
   - The growth tick appears only when the size exceeds the room, and its
     value reaches `WizardChoices.disk_growth_ack`.
@@ -3319,7 +3437,7 @@ selected pool".
   - "row-activated" chooses the GPU of the row. A GPU that is gone when the
     summary is made leaves none chosen.
   - `gpu-readiness` shows the hand-off text when the display function is on
-    nouveau.
+    nouveau, and the notes about other VMs with the card (gui-18).
   - The LG prerequisites label and the honest direct-mode note are present.
 - **Summary.**
   - The preview stub's texts land in the labels and list boxes, including
@@ -3337,6 +3455,10 @@ selected pool".
   - On `CreateError`, `show_err` receives every leftover line in its details,
     and no "Traceback" (T-02).
   - An unexpected exception shows upstream's traceback in the details.
+  - virt-manager refreshes the pool of a new disk once, after Create and also
+    after a failed one, and none for an existing disk (gui-20). With the real
+    pool object of virt-manager, the lookup of the Delete dialog finds the new
+    volume only then.
 
 **W5, `tests/test_bluevm_setup_ui.py`**, plus the pinned updates in
 `tests/test_bluevm_ui.py`.
@@ -3377,7 +3499,8 @@ selected pool".
   - Finalise, restore, force off, reset and start over each confirm first.
     Finalise, restore and start over get the very record of the confirmation,
     and a start reads it again. Start over passes `delete_volume` from the
-    checkbox, and the checkbox appears only with a created volume.
+    checkbox, and the checkbox appears only with a created volume. virt-manager
+    refreshes the pool only when the volume was deleted (gui-20).
   - A job that outlives a lost connection shows its own result. It does not end
     the next action or an answer that is being stored.
   - The connection or the VM goes away while a question is open: OK does
@@ -3525,6 +3648,17 @@ make at least one test fail.
   - show the live XML as the VM's devices;
   - skip the refresh after a cancelled start, or the poll after a start;
   - leave the focus where GTK leaves it after an action.
+- **Findings of the rehearsal** (the end of section 13):
+  - leave out what QEMU needs in the largest memory size, or the part of it that
+    is the emulated display or Looking Glass;
+  - take a complete ISO for an incomplete one, mind the case of its volume name,
+    refuse one that blueVM cannot read, or read that of a remote host here;
+  - look for the card only in VMs that run, or say of each running VM that it
+    uses the card now;
+  - show the pool buttons for a remote host, start the file chooser in the
+    remembered folder first, or take a file after the connection was lost;
+  - do not refresh the pool after Create, or only when it worked, or refresh it
+    after Start Over without a deletion.
 
 ---
 
@@ -3935,3 +4069,17 @@ Section numbers in the table refer to this spec.
 | T-19 | minor | accepted | **Record XML (W-D22):** built with ElementTree, with no XMLBuilder or XMLProperty in `provisioning.py` (§4.1). <br>**Tests:** both XML backends run through the `xml_backend` fixture in `tests/bluevm_testutil.py` (§6.1, §6.2). |
 | T-20 | minor | accepted | **Tests added (§6.4, §6.5):** <br>- unknown steps kept on rewrite; <br>- duplicate steps are now a `RecordError`, because no blueVM writer produces them; <br>- no write-back on migration; <br>- the listing states `none` and `invalid`; <br>- the `start-media` remote and no-HostFS branches; <br>- a non-QEMU `conn_problem`; <br>- security never inferred from the XML. <br>**Settled:** a missing `boot_vga` file gives False (§3.3). <br>**Rule:** globals are read at call time (§4.3). |
 | T-21 | nit | accepted | **Removed:** `clear_record`, and the per-role rebuilds (one summary problem now carries the profile message, §3.8). <br>**Moved:** "connection not active" goes to GTK (§3.7). <br>**Kept:** remote support, as owner decision O-W20, with T-10 applied. |
+
+### Findings of the rehearsal of 23 December 2026
+
+In the rehearsal somebody used the real program on a virtual screen in a throwaway
+Fedora 45 VM, as the owner would. A second VM confirmed each finding. These rows
+are about the wizard.
+
+| ID | Severity | Disposition | What changed |
+|---|---|---|---|
+| gui-2 | minor | fixed | **Problem:** the wizard kept 4 GiB of memory for the host, the start hook 4 GiB and what QEMU needs, about 560 MiB. A size between the two passed the wizard and never started. <br>**Fix:** `plan.py` and the wizard take the numbers of `qemuhook.py`. The error names the largest size that works on this host, and the number field ends there (§3.1, §3.4, §5.3, §5.4). <br>**Tests:** the wizard and the hook agree on every size of the host memory from 8 to 64 GiB (§6.5). |
+| gui-8 | minor | fixed | **Problem:** "Browse..." of the two ISO fields opened the list of the storage pool, where a downloaded file is not. <br>**Fix:** it opens the file chooser, first in the Downloads folder. An ISO in a pool has its own button, "From a Storage Pool...". On a remote connection only the storage browser exists, behind "Browse..." (§5.3, §5.4). <br>**Tests:** §6.6. |
+| gui-17 | minor | fixed | **Problem:** the wizard took any file as an ISO, also a text, and each of the two ISO files in the other's field. The user found out at a black screen. <br>**Fix:** the media page reads the header of a local file: is it an ISO image, is it complete, and which of the two is it (§3.5)? <br>**Tests:** §6.5. |
+| gui-18 | minor | fixed (the wizard) | **Problem:** nothing said that another VM has the card and runs. <br>**Fix:** the GPU page and the summary name each other VM with the card, and whether it runs now. That is no error: several VMs can have the card, but only one of them can run (§3.3, §3.4, §3.8). <br>**Tests:** §6.5, §6.6. |
+| gui-20 | minor | fixed | **Problem:** after Create virt-manager did not know the new disk, so Edit > Delete in the same session left the file behind without a word, up to 70 GB. <br>**Fix:** the wizard has virt-manager refresh the pool, after a failed Create too, and the Setup tab after Start Over with the deletion of the disk (§5.5). <br>**Tests:** §6.6. |

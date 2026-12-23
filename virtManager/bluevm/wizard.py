@@ -18,8 +18,10 @@ wizard.check_page(), so that tests can replace them.
 """
 
 import dataclasses
+import os
 
 from gi.repository import Gdk
+from gi.repository import GLib
 from gi.repository import Gtk
 from gi.repository import Pango
 
@@ -28,17 +30,16 @@ from virtinst import xmlutil
 from virtinst.bluevm import hostcheck
 from virtinst.bluevm import wizard
 from virtinst.bluevm.hostcheck import CheckResult, status_text, summarize
-from virtinst.bluevm.plan import HOST_MIN_GIB, PROFILE_BALANCED, PROFILE_DEFAULT, PROFILE_VM_GIB
+from virtinst.bluevm.plan import PROFILE_BALANCED, PROFILE_DEFAULT, PROFILE_VM_GIB
 from virtinst.bluevm.profile import WIN11_MIN_MEMORY_GIB, looking_glass_shmem_mib
 
 from ..asyncjob import vmmAsyncJob
 from ..baseclass import vmmGObjectUI
 from ..engine import vmmEngine
 from ..error import vmmErrorDialog
-from ..storagebrowse import vmmStorageBrowser
+from ..storagebrowse import _BrowseReasonMetadata, vmmStorageBrowser
 from .hostcheck import accessible_description, accessible_name, result_markup, status_icon_name
 
-_GIB_KIB = 1024 * 1024
 # The largest custom memory size while the size of the host memory is unknown
 _UNKNOWN_HOST_GIB = 256
 # Where the user gets the ISO files
@@ -156,6 +157,20 @@ def _ignore_scroll_cb(src, event_ignore):
     who scrolls the page must not change an answer.
     """
     src.stop_emission_by_name("scroll-event")
+    return False
+
+
+def _refresh_pool(conn, name):
+    """
+    Read the storage pool ``name`` of a vmmConnection again after blueVM made
+    or deleted a volume, as upstream does after an installation. Without it
+    virt-manager does not know the disk of the new VM, and its Delete dialog
+    leaves that file behind. For idle_add().
+    """
+    try:
+        conn.get_pool_by_name(name).refresh()
+    except Exception:
+        log.debug("Error refreshing the storage pool %s", name, exc_info=True)
     return False
 
 
@@ -351,7 +366,9 @@ class vmmBlueVMWizard(vmmGObjectUI):
                 "on_bluevm_wizard_strategy_changed": self._strategy_changed_cb,
                 "on_bluevm_wizard_media_changed": self._media_changed_cb,
                 "on_bluevm_wizard_iso_windows_browse_clicked": self._browse_iso_windows_cb,
+                "on_bluevm_wizard_iso_windows_pool_clicked": self._pool_iso_windows_cb,
                 "on_bluevm_wizard_iso_virtio_browse_clicked": self._browse_iso_virtio_cb,
+                "on_bluevm_wizard_iso_virtio_pool_clicked": self._pool_iso_virtio_cb,
                 "on_bluevm_wizard_disk_mode_toggled": self._media_changed_cb,
                 "on_bluevm_wizard_pool_changed": self._pool_changed_cb,
                 "on_bluevm_wizard_disk_size_changed": self._media_changed_cb,
@@ -702,7 +719,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
 
         self._filling = True
         try:
-            self._fill_resources()
+            self._fill_resources(choices)
             self._fill_pools()
             self._fill_gpus()
             self._set_choices(choices)
@@ -871,8 +888,10 @@ class vmmBlueVMWizard(vmmGObjectUI):
 
     def _next_step(self, problem):
         """What the user can do about the error ``problem``"""
-        max_gib = self._max_memory_gib()
-        if problem.field == "memory_profile" and max_gib >= WIN11_MIN_MEMORY_GIB:
+        if problem.field == "memory_profile":
+            max_gib = self._max_memory_gib(self._read_choices())
+            if max_gib < WIN11_MIN_MEMORY_GIB:
+                return _("No choice on this page can help: the host needs more memory.")
             return _(
                 "Choose Custom and at most %(max)d GiB of memory, then click Forward again."
             ) % {"max": max_gib}
@@ -891,15 +910,15 @@ class vmmBlueVMWizard(vmmGObjectUI):
     # Resource page #
     #################
 
-    def _max_memory_gib(self):
+    def _max_memory_gib(self, choices):
         """The most memory that this host can give to Windows"""
-        host_kib = self._facts.host_memory_kib
-        return host_kib // _GIB_KIB - HOST_MIN_GIB if host_kib else _UNKNOWN_HOST_GIB
+        max_gib = wizard.max_memory_gib(choices, self._facts)
+        return _UNKNOWN_HOST_GIB if max_gib is None else max_gib
 
-    def _fill_resources(self):
+    def _fill_resources(self, choices):
         """The ranges and the CPU splits of this host"""
         self.widget("mem-custom-gib").set_range(
-            WIN11_MIN_MEMORY_GIB, max(WIN11_MIN_MEMORY_GIB, self._max_memory_gib())
+            WIN11_MIN_MEMORY_GIB, max(WIN11_MIN_MEMORY_GIB, self._max_memory_gib(choices))
         )
         combo = self.widget("cpu-strategy")
         combo.remove_all()
@@ -994,6 +1013,10 @@ class vmmBlueVMWizard(vmmGObjectUI):
         for pool in self._offered_pools():
             combo.append(pool.uuid, pool.name)
         combo.set_sensitive(bool(self._offered_pools()))
+        # For a remote host the other button opens the pools: a file of this
+        # computer is no use there
+        for name in ("iso-windows-pool", "iso-virtio-pool"):
+            self.widget(name).set_visible(not self._facts.is_remote)
 
     def _update_media(self):
         is_new = self.widget("disk-new").get_active()
@@ -1099,10 +1122,44 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._storage_browser.set_browse_reason(reason)
         self._storage_browser.show(self.topwin)
 
+    def _browse_iso(self, name):
+        """
+        Let the file chooser fill the entry ``name``: the user has downloaded
+        the file. The storage browser only does that behind another button.
+        """
+        if self._facts.is_remote:
+            self._browse(name, vmmStorageBrowser.REASON_ISO_MEDIA)
+            return
+        data = _BrowseReasonMetadata(vmmStorageBrowser.REASON_ISO_MEDIA)
+        folders = [
+            os.path.dirname(self.widget(name).get_text()),
+            self.config.get_default_directory(data.gsettings_key),
+            # None when the user has no such folder
+            GLib.get_user_special_dir(GLib.UserDirectory.DIRECTORY_DOWNLOAD),
+        ]
+        readable = [folder for folder in folders if folder and os.access(folder, os.R_OK)]
+        path = self.err.browse_local(
+            dialog_type=data.dialog_type,
+            dialog_name=data.local_title,
+            start_folder=readable[0] if readable else None,
+            choose_label=data.choose_label,
+        )
+        if not path or self.conn is None or self._page() != wizard.PAGE_MEDIA:
+            # Cancelled, or the connection went away while the dialog was open
+            return
+        self.config.set_default_directory(data.gsettings_key, os.path.dirname(path))
+        self.widget(name).set_text(path)
+
     def _browse_iso_windows_cb(self, src_ignore):
-        self._browse("iso-windows", vmmStorageBrowser.REASON_ISO_MEDIA)
+        self._browse_iso("iso-windows")
 
     def _browse_iso_virtio_cb(self, src_ignore):
+        self._browse_iso("iso-virtio")
+
+    def _pool_iso_windows_cb(self, src_ignore):
+        self._browse("iso-windows", vmmStorageBrowser.REASON_ISO_MEDIA)
+
+    def _pool_iso_virtio_cb(self, src_ignore):
         self._browse("iso-virtio", vmmStorageBrowser.REASON_ISO_MEDIA)
 
     def _browse_disk_cb(self, src_ignore):
@@ -1150,11 +1207,12 @@ class vmmBlueVMWizard(vmmGObjectUI):
             _status_line(_problem_result(problem).status, problem.message)
             for problem in self._check_now(wizard.PAGE_GPU)
         ]
-        self._set_text(
-            "gpu-readiness",
-            "\n".join(lines)
-            or _("Every function of this GPU is bound to vfio-pci: the VM can take it."),
-        )
+        if not lines:
+            lines = [_("Every function of this GPU is bound to vfio-pci: the VM can take it.")]
+        gpu = self._facts.gpu(self._read_choices().gpu_address)
+        notes = wizard.gpu_vm_texts(gpu) if gpu else []
+        lines += [_status_line(hostcheck.STATUS_INFO, note) for note in notes]
+        self._set_text("gpu-readiness", "\n".join(lines))
 
     def _gpu_activated_cb(self, src_ignore, row):
         """A click on a row, or Space on it, chooses its GPU"""
@@ -1320,7 +1378,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
             self._create_job,
             [preview, list(self._access_fixes)],
             self._create_finished_cb,
-            [],
+            [preview],
             _("Creating the VM"),
             text,
             self.topwin,
@@ -1340,7 +1398,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
             details = "\n\n".join(text for text in [e.details] + e.leftovers if text)
             asyncjob.set_error(e.message, details)
 
-    def _create_finished_cb(self, error, details):
+    def _create_finished_cb(self, error, details, preview):
         self._creating = False
         result = self._create_result
         if result is None:
@@ -1353,6 +1411,9 @@ class vmmBlueVMWizard(vmmGObjectUI):
         if self.conn is None:
             # The connection was removed meanwhile
             return
+        if preview.new_volume is not None:
+            # Also after an error, which can leave the volume behind
+            self.idle_add(_refresh_pool, self.conn, preview.new_volume.pool_name)
         self.topwin.set_sensitive(True)
         if result is None:
             # An insensitive window loses its focus
