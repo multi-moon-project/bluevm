@@ -314,7 +314,7 @@ Pengembangan dan pengujian awal difokuskan ke satu mesin: PC pemilik setelah CPU
 | GPU untuk VM | NVIDIA GeForce RTX 3070 Ti (`10de:2482`, audio HDMI `10de:228b`) di slot PCIE1 | Diserahkan utuh ke VM Windows 11 lewat VFIO |
 | Motherboard | ASRock B550 Pro4, BIOS P4.00 | PCIE1 tersambung ke CPU dan berjalan PCIe 3.0 x16 dengan APU. Port video hanya HDMI 2.1 dan D-Sub |
 | RAM | 2×16 GB DDR4-3200 (XMP) | VM 24 GB (default) atau 16 GB (seimbang) |
-| Penyimpanan | Satu NVMe 512 GB | Dipakai bersama oleh Windows asli (dual boot), Fedora, dan disk VM |
+| Penyimpanan | NVMe 119 GB untuk Fedora, dan NVMe 512 GB dengan satu partisi yang tidak dikenali Fedora (mungkin Windows lama) | Disk VM sekitar 70 GB di SSD Fedora. SSD 512 GB tidak disentuh |
 | Monitor | 1920×1080, 144 Hz, ke HDMI motherboard | Shared memory Looking Glass 32 MB |
 
 Konsekuensinya untuk desain dan nilai default:
@@ -325,8 +325,8 @@ Konsekuensinya untuk desain dan nilai default:
 - **RAM.** Dengan profil default 24 GB, host kebagian sekitar 7 GB kalau UMA sekitar 512 MB, tapi hanya sekitar 5,5 GB kalau UMA 2 GB (default menurut spesifikasi ASRock). Di bawah 6 GB, perencana memberi peringatan. Kalau host terasa sempit, pakai profil seimbang (16 GB).
 - **PCIe 3.0.** APU Cezanne hanya mendukung PCIe 3.0. Untuk kartu sekelas RTX 3070 Ti selisihnya kecil: sekitar 0–2% pada pengukuran RTX 3080.
 - **Resizable BAR** dimatikan dulu di BIOS sampai passthrough dasar terbukti stabil.
-- **Looking Glass.** Versi stabil B7 butuh monitor atau dummy plug di RTX 3070 Ti. B8 (masih rilis kandidat) memakai Indirect Display Driver dan tidak membutuhkannya.
-- **Penyimpanan.** Satu SSD untuk tiga keperluan. Panduan dual boot menyarankan sekitar 150 GB untuk Fedora, termasuk sekitar 100 GB untuk disk VM. SSD kedua akan memberi ruang lebih untuk game di VM.
+- **Looking Glass.** Versi stabil B7 butuh monitor atau dummy plug di RTX 3070 Ti. B8 (masih rilis kandidat) memakai Indirect Display Driver dan tidak membutuhkannya. Pemilik memilih B7 dengan kabel DisplayPort dari kartu itu ke monitor yang sama (23 Desember 2026).
+- **Penyimpanan.** Berbeda dari rencana di panduan dual boot, Fedora ada di SSD tersendiri berukuran 119 GB, dan disk VM Windows 11 (sekitar 70 GB, keputusan pemilik 23 Desember 2026) ikut di sana. Itu cukup untuk Windows, driver, dan beberapa aplikasi, tetapi tidak untuk game besar. Kedua SSD berada dalam satu IOMMU group dengan perangkat chipset lain, jadi tidak ada yang bisa diserahkan utuh ke VM.
 - **Mode AMD RAID.** Windows asli saat ini terpasang dalam mode AMD RAID, yang tidak bisa dipakai installer Fedora. Mode itu harus dimatikan sebelum Fedora dipasang. Caranya ada di panduan dual boot.
 - **Secure Boot di host.** Fedora 45 menyala dengan Secure Boot aktif. Modul `kvm`, `kvm_amd`, dan `vfio-pci` sudah bertanda tangan Fedora. Selama host tidak memakai driver NVIDIA, hanya `kvmfr` untuk Looking Glass, yang berada di luar kernel, yang butuh pendaftaran kunci MOK. Tanpa `kvmfr`, Looking Glass memakai shared memory biasa (`ivshmem-plain`, seperti di XML target) yang tidak butuh MOK. Driver NVIDIA di host untuk Fase 6 juga akan butuh MOK.
 

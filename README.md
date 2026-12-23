@@ -8,7 +8,7 @@ Untuk jalur hardware-coherent yang menargetkan game kompetitif, blueVM mengaudit
 
 blueVM adalah fork dari [virt-manager](https://github.com/virt-manager/virt-manager). Fitur dasarnya diwarisi dari virt-manager: membuat VM, konsol, snapshot, storage, dan jaringan. blueVM menambahkan fitur yang sengaja tidak disediakan upstream, yaitu deteksi GPU dan IOMMU group, setup VFIO, pembagian RAM dengan hugepages, CPU pinning, dan integrasi Looking Glass.
 
-> **Status:** pengembangan awal. Sebagian Fase 1–4 sudah ada: menu dan jendela blueVM, Host Check, perencana RAM/CPU, pembuat XML profil VM (GPU diserahkan dengan `managed='no'`), inti provisioning wizard, dan `bluevm-host check`. Semuanya baru diuji dengan test driver libvirt dan data sintetis, belum di hardware asli. Pengembangan berlanjut di Fedora ([PINDAH-KE-FEDORA.md](docs/PINDAH-KE-FEDORA.md)). Basis upstream: branch `main` per 20 Desember 2026, commit `12909e1ef`, setelah rilis v5.1.0. Status rinci ada di [docs/PROGRESS.md](docs/PROGRESS.md).
+> **Status:** pengembangan awal. Fase 1 dan 2 selesai: menu blueVM, Host Check, perencana RAM/CPU, dan pembuat XML profil VM. Wizard (Fase 3) dan helper `bluevm-host` (Fase 4) sudah ada kodenya, lulus tes sintetis, dan sudah dicoba di VM Fedora 45 dengan kartu tiruan dan tanpa Windows. Di hardware asli baru pemeriksaan host yang dijalankan; penyerahan GPU dan Windows 11 belum. Pengembangan berlanjut di Fedora ([PINDAH-KE-FEDORA.md](docs/PINDAH-KE-FEDORA.md)). Basis upstream: branch `main` per 20 Desember 2026, commit `12909e1ef`, setelah rilis v5.1.0. Status rinci ada di [docs/PROGRESS.md](docs/PROGRESS.md).
 
 ## Dokumen
 
@@ -23,6 +23,7 @@ blueVM adalah fork dari [virt-manager](https://github.com/virt-manager/virt-mana
 | [docs/rancangan/FASE3-WIZARD.md](docs/rancangan/FASE3-WIZARD.md) | Rancangan teknis wizard Fase 3 (bahasa Inggris): dari pembuatan VM sampai Windows siap dipakai |
 | [CLAUDE.md](CLAUDE.md) | Sasaran siap-pakai, cara kerja pengembangan, dan gerbang verifikasi untuk agen coding |
 | [docs/PANDUAN-DUALBOOT.md](docs/PANDUAN-DUALBOOT.md) | Panduan orang awam memasang Fedora di samping Windows pada hardware acuan |
+| [docs/BLUEVM-HOST.md](docs/BLUEVM-HOST.md) | Panduan orang awam menyiapkan Fedora untuk VM Windows: memasang blueVM, menyerahkan GPU ke VM, membatalkannya, dan apa yang dilakukan kalau layar gelap. Rincian yang jarang dipakai ada di [lampirannya](docs/BLUEVM-HOST-LAMPIRAN.md) |
 | [docs/PINDAH-KE-FEDORA.md](docs/PINDAH-KE-FEDORA.md) | Panduan memindahkan pengembangan blueVM dari Windows ke Fedora, termasuk catatan untuk sesi Claude berikutnya |
 | [README.virt-manager.md](README.virt-manager.md) | README asli virt-manager |
 
