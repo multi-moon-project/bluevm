@@ -2825,6 +2825,15 @@ def _no_detach():
     )
 
 
+def escape_advice():
+    """How to start once without early binding when no boot entry does; it needs no rescue entry"""
+    return _(
+        'Select the normal entry in the boot menu, press e, add "module_blacklist=vfio_pci" to '
+        'the end of the line that starts with "linux", and press Ctrl+X: this one start has no '
+        "early binding."
+    )
+
+
 class _Cause:
     """Why early binding has no effect: a sentence, what to do, and the command that does it"""
 

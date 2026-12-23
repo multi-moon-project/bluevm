@@ -995,6 +995,15 @@ def _summary(old, new):
     return _("Change the kernel parameters: %(changes)s") % {"changes": ", ".join(parts)}
 
 
+def boot_menu_step():
+    """The first step of every way back after a start that failed: how to reach the boot menu"""
+    return _(
+        "1. After a start that did not reach the desktop, the next start shows the boot menu by "
+        "itself for a few seconds. If it does not, press F4 (or F8) repeatedly right after the "
+        "firmware logo, or Esc once. If you see 'grub>', type 'normal' and press Enter."
+    )
+
+
 class _BootState:
     """
     What the kernel gets at the next starts: entries, the BootEntry objects
@@ -1241,12 +1250,7 @@ class KernelArgsStep(txn.Step):
             )
         return [
             _("If the computer does not start after the restart:"),
-            _(
-                "1. After a start that did not reach the desktop, the next start shows the boot "
-                "menu by itself for a few seconds. If it does not, press F4 (or F8) repeatedly "
-                "right after the firmware logo, or Esc once. If you see 'grub>', type 'normal' "
-                "and press Enter."
-            ),
+            boot_menu_step(),
             second % names,
             _('3. After logging in, run "sudo bluevm-host rollback %(txid)s".')
             % {"txid": self.transaction.txid},

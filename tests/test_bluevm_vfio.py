@@ -2430,6 +2430,14 @@ def test_bluevm_vfio_dracut_output(hosts, monkeypatch):
 EXITED = "/usr/bin/dracut --force %s %s exited with status 1: " % (_image(OLD), OLD)
 
 
+def test_bluevm_vfio_escape_advice():
+    # The kernel compares the name with the underscore, and check knows the
+    # start by the same argument
+    words = vfio.escape_advice().split('"')
+    assert vfio._blacklisted(["quiet", words[1]])  # pylint: disable=protected-access
+    assert words[3] == "linux"
+
+
 @pytest.mark.parametrize(
     ("status", "said", "wanted"),
     [
