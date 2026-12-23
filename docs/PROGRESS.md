@@ -332,9 +332,9 @@ Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah 
 
 ## Fase 5: Integrasi Looking Glass
 
-- [x] Rancangan rinci selesai 23 Desember 2026: [docs/rancangan/FASE5-LOOKING-GLASS.md](rancangan/FASE5-LOOKING-GLASS.md) versi 3.1, dengan fakta platform di [FASE5-FAKTA-PLATFORM.md](rancangan/FASE5-FAKTA-PLATFORM.md). Empat review dan satu pemeriksaan ulang; tidak ada temuan terbuka. Client B7 dan B8-rc1 dibangun dan dijalankan di container Fedora 45 (428 percobaan terekam), tanpa Windows dan tanpa kartu grafis sungguhan. **Belum ada kodenya**, dan belum ada yang dicoba di PC acuan. Bagian kodenya ([urutan dan ketergantungan](rancangan/FASE5-LOOKING-GLASS.md#12-slices)):
+- [x] Rancangan rinci selesai 23 Desember 2026: [docs/rancangan/FASE5-LOOKING-GLASS.md](rancangan/FASE5-LOOKING-GLASS.md) versi 3.1, dengan fakta platform di [FASE5-FAKTA-PLATFORM.md](rancangan/FASE5-FAKTA-PLATFORM.md). Empat review dan satu pemeriksaan ulang; tidak ada temuan terbuka. Client B7 dan B8-rc1 dibangun dan dijalankan di container Fedora 45 (428 percobaan terekam), tanpa Windows dan tanpa kartu grafis sungguhan. Kodenya baru dimulai (L1), dan belum ada yang dicoba di PC acuan. Bagian kodenya ([urutan dan ketergantungan](rancangan/FASE5-LOOKING-GLASS.md#12-slices)):
   - [ ] L0: pemilik membangun client Looking Glass B7 di Fedora dengan panduan (tanpa kode blueVM). Di container sudah berhasil dalam 47 detik.
-  - [ ] L1: fakta tentang berkas shared memory (`lgshm.py`).
+  - [x] L1: fakta tentang berkas shared memory (`lgshm.py`): siapa pemiliknya, siapa yang boleh memakainya, dan keadaannya dalam sepuluh istilah tetap, tanpa pernah membuka isinya. Digabung 23 Desember 2026 dan lulus tes sintetis. Pemeriksa independen menulis ulang aturannya dari rancangan dan membandingkan 1,7 juta kombinasi: tidak ada perbedaan. Satu celah tes dan dua nit sudah diperbaiki. Belum dipakai bagian lain, dan belum pernah melihat berkas yang asli.
   - [ ] L2a dan L2b: menemukan, menjalankan, dan mengawasi client, dengan pesan untuk setiap kegagalan (`lookingglass.py`).
   - [ ] L3: perintah `bluevm-host setup-looking-glass`, sesudah S9 dan S12.
   - [ ] L4: pemeriksaan sebelum Start dan isi tab Setup.
@@ -344,7 +344,7 @@ Uji mutasi ronde 3 dijalankan agen perbaikan dan diulang oleh verifier terpisah 
   - [ ] L9: hasil dari PC acuan dengan Windows sungguhan.
 - [ ] Deteksi Looking Glass client dan versinya (L2a).
 - [ ] Tombol **Buka layar VM** dan opsi membukanya otomatis (L5, L6).
-- [~] Ukuran shared memory dihitung otomatis dari resolusi. Rumusnya ada di `profile.py`, dan wizard sudah memakainya untuk resolusi yang dipilih; berkas aslinya baru dibandingkan di L1 dan L4.
+- [~] Ukuran shared memory dihitung otomatis dari resolusi. Rumusnya ada di `profile.py`, dan wizard sudah memakainya untuk resolusi yang dipilih; berkas aslinya baru dibandingkan di L4.
 - [-] Modul kernel KVMFR (`/dev/kvmfr0`): tidak masuk versi pertama (keputusan O-L3, menunggu hasil pengukuran di PC acuan).
 - [ ] Panduan pemasangan Looking Glass host di Windows (L8).
 
