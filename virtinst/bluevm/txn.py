@@ -2093,9 +2093,10 @@ class _Run:
         env.package_scan = lambda: busy_programs(_hostinspect().package_managers(env).busy)
         if not found.commands and not found.daemons:
             return [], []
+        # Shown with the result, when the user can do something about it
         note = _(
-            "Updates started in GNOME Software or with dnf while this runs can fail; start them "
-            "again afterwards."
+            "Updates started in GNOME Software or with dnf in the meantime may have failed; start "
+            "them again."
         )
         return [], [note]
 

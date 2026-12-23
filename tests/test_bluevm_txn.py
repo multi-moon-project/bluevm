@@ -4665,8 +4665,8 @@ def test_bluevm_txn_package_manager_busy(hosts, ops):
 
 
 UPDATES_NOTE = (
-    "Updates started in GNOME Software or with dnf while this runs can fail; start them again "
-    "afterwards."
+    "Updates started in GNOME Software or with dnf in the meantime may have failed; start them "
+    "again."
 )
 
 
