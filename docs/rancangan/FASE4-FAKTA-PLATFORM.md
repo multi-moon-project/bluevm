@@ -1440,6 +1440,43 @@ monitor or GNOME.
 - Evidence for F9.39 to F9.43: the transcripts of both runs, kept outside this repository (`transcripts/owner.*`,
   `transcripts/gui*`).
 
+**F9.45 What a change that is cut off leaves behind.** (high; VM, 63 trials with `setup-vfio`, `remove-vfio` and `rollback`)
+- Ctrl-C, SIGTERM, SIGQUIT and a closed terminal while dracut works: exit 6, and everything is as before. The same signals
+  during a rollback do not stop it: it finishes.
+- `kill -9` with an orphaned dracut: the record stays open. Until dracut has ended `setup-vfio` gives exit 8 and `rollback`
+  exit 11; after that the rollback gives 0, or 10 when dracut ended while it waited, and then 0 at the next try.
+- A loss of power while `setup-vfio` builds an image is harmless, because dracut itself freezes and thaws `/boot`: the VM
+  starts, `check` names the open record, and `rollback` undoes it. The images that blueVM put back itself were only
+  synchronised: a cut within about 30 seconds after a rollback started the old image, and with two kernels ended in a kernel
+  panic until another entry had been started once.
+- A full `/boot`, one that is mounted read-only or not mounted at all, configuration files that cannot be written, a file of
+  somebody else at blueVM's place: refused or restored, never a half change.
+- Root can use the reserved blocks of ext4. A rollback still worked with 61 MiB "available" in `df`, and failed only when
+  the reserved part was used up as well.
+- After `dnf remove` of the package the configuration, the state and the binding of the card stay. A new installation sees
+  the history and can undo it. The manual commands of the guide bring two kernels back in about two minutes.
+
+**F9.46 The ways back at the start of the computer.** (high; VM)
+- `module_blacklist=vfio_pci`, typed once into the GRUB editor: function .0 is on nouveau, .1 on snd_hda_intel, no unit fails,
+  `check` names the cause, and the next normal start is on vfio-pci again. It also works when the rescue entry is dead.
+- From that start `rollback` works, from the rescue entry `remove-vfio`.
+- Starting the rescue entry, or an entry with an edited line, changes neither `grubby --default-index` nor the default kernel.
+- A dead rescue entry can be made again while early binding is off: its three files are removed, then
+  `kernel-install add <version> /lib/modules/<version>/vmlinuz`, one to two minutes. The image of the running kernel is built
+  again too. Tried as root, not in the form with `sudo`.
+
+**F9.47 Other programs while blueVM changes boot files.** (high; VM)
+- dnf through a pipe fails at once with "Rpm transaction failed.", exit 1, and installs nothing. dnf on a terminal waits and
+  then installs, and the image of a kernel that comes that way has the configuration. The other way round `setup-vfio` and
+  `rollback` refuse with exit 8.
+- `systemd-inhibit --list` shows `bluevm-host 0 root ... shutdown:sleep ... block`. Root's `systemctl reboot` and `shutdown -r now`
+  answer "Operation denied due to active block inhibitor", and logind refuses the power key.
+- Times: with one kernel `setup-vfio` took 94 s on a quiet PC, 27 s of it dracut; with two kernels 195 to 283 s on a busy one.
+  `/var/tmp` held 323 MB of dracut's files at one look. `/boot` must have 1.2 times the size of the image plus 16 MiB free.
+- Read on the reference PC as a normal user: its image has 161,915,391 bytes, the rescue image 274,724,947, and `/boot` (ext4,
+  1946 MiB) has 1360 MiB free. By that formula `setup-vfio` needs about 201 MiB there.
+- Evidence for F9.45 to F9.47: the transcripts of the drills, kept outside this repository (`transcripts/drills*`).
+
 ### What stays open
 
 - **Needs root or a restart on the reference PC:** its real boot entries, grubenv and grub.cfg, unified kernel images,
