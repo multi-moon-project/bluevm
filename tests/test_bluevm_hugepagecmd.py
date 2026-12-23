@@ -17,6 +17,7 @@ violation, and that fails the test.
 import builtins
 import errno
 import fcntl
+import fractions
 import functools
 import io
 import os
@@ -2822,6 +2823,38 @@ def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, comm
     (result,) = _capacity(host, host.libvirt)
     assert "(low-memory)" in result.detail
     assert result.advice == "Close applications or other VMs."
+
+
+@pytest.mark.parametrize(
+    ("mib", "video_kib"),
+    [(8490, 0), (24576, 576 * 1024), (24576, 500)],
+    ids=["vm", "qemu-gib", "qemu-mib"],
+)
+def test_bluevm_hugepagecmd_check_capacity_sizes(tmp_path, mib, video_kib):
+    # One KiB too little: the numbers never seem to fit, like those of the
+    # hook (S6-GUI-2)
+    video = "<devices><video><model type='vga' vram='%d'/></video></devices>" % video_kib
+    xml = domain_xml(gib=mib / 1024).replace("<devices/>", video)
+    needed = (mib + 512) * 1024 + video_kib
+    host = Host(tmp_path, 64 * GIB, 64 * GIB)
+    host.libvirt.domains = [FakeDomain(UUID, "win11", xml=xml)]
+    text = re.compile(
+        r"\((?P<code>[a-z-]+)\)\. ([0-9.]+) ([GM])iB of .* plus about ([0-9.]+) ([GM])iB for QEMU "
+        r"are needed; the host has ([0-9.]+) (G)iB .* must keep ([0-9.]+) (G)iB\."
+    )
+    for code, keep in (("host-too-small", 4 * GIB), ("low-memory", 2 * GIB)):
+        floor = needed + keep
+        host.builder.meminfo(floor - 1 if code == "host-too-small" else 64 * GIB, floor - 1)
+        (result,) = _capacity(host, host.libvirt)
+        found = text.search(result.detail)
+        assert found.group("code") == code
+        sizes = [fractions.Fraction(size) for size in found.groups()[1::2]]
+        units = [{"G": GIB, "M": 1024}[unit] for unit in found.groups()[2::2]]
+        vm, qemu, has, must = [size * unit for size, unit in zip(sizes, units)]
+        assert must == keep
+        assert floor - 1 - GIB / 10 < has < floor <= vm + qemu + must < floor + GIB / 5
+        host.builder.meminfo(64 * GIB if code == "low-memory" else floor, floor)
+        assert "VM 'win11': fits; " in _capacity(host, host.libvirt)[0].detail
 
 
 @pytest.mark.parametrize(

@@ -169,17 +169,18 @@ def hook_error_text(error):
     return HOOK_CODE_TEXT[error.code]() % error.fields
 
 
-def _size_text(kib):
+def _size_text(kib, up=False):
     """
     A size of memory or of a page. Rounded down, so that the text never shows
-    more memory than there is; a number without a fraction of GiB is exact.
+    more memory than there is, or ``up`` for memory that is needed; a number
+    without a fraction of GiB is exact.
     """
     if kib < 1024:
         return "%d KiB" % kib
     if kib < _GIB_KIB:
-        return "%d MiB" % (kib // 1024)
+        return "%d MiB" % (-(-kib // 1024) if up else kib // 1024)
     if kib % _GIB_KIB:
-        return "%d.%d GiB" % divmod(kib * 10 // _GIB_KIB, 10)
+        return "%d.%d GiB" % divmod(-(-kib * 10 // _GIB_KIB) if up else kib * 10 // _GIB_KIB, 10)
     return "%d GiB" % (kib // _GIB_KIB)
 
 
@@ -248,10 +249,10 @@ class _Fit:
         self.most_gib = max(0, host_kib // _GIB_KIB)
         after = max(0, numbers["available_after_kib"])
         self._texts = {
-            "need": _size_text(needed * page_kib),
-            "more": _size_text(self.shortfall * page_kib),
+            "need": _size_text(needed * page_kib, up=True),
+            "more": _size_text(self.shortfall * page_kib, up=True),
             "pages": _pages_text(self.shortfall, page_kib),
-            "overhead": _size_text(overhead_kib),
+            "overhead": _size_text(overhead_kib, up=True),
             "total": _size_text(meminfo["MemTotal"]),
             "left": _size_text(max(0, numbers["host_left_kib"])),
             "available": _size_text(meminfo["MemAvailable"]),
