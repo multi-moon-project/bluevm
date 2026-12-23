@@ -786,8 +786,8 @@ the second part derived)
 - Sources: LV docs/kbase/qemu-passthrough-security.rst , policy query on the reference PC (selinux-policy 45.23-1.fc45)
 - Design: the label of the prepared file (L-D6).
 
-**F4.8 systemd-tmpfiles can create the file with owner, mode and label.** (source and scratch test high; as root at boot
-unverified)
+**F4.8 systemd-tmpfiles can create the file with owner, mode and label.** (high; as root and at boot in a VM, not yet on the
+reference PC)
 - A line of type `f` creates the file exclusively. If it exists as a regular file, owner, group and mode are set
   again and the content is kept. A line of type `t` sets extended attributes, `security.selinux` included. For one
   path the order of the operations is fixed: `f` first, then `t`.
@@ -797,9 +797,18 @@ unverified)
   no file. With `--graceful` the file is made without the ownership.
 - The installed policy lets `systemd_tmpfiles_t` relabel from `tmpfs_t` and `user_tmp_t` to `svirt_image_t`. Started
   from a root shell the program stays in `unconfined_t`, which may do the same.
+- As root in a Fedora 45 VM (23 December 2026; the same versions, SELinux enforcing) the two lines of section 6.1 gave
+  `qemu:wheel`, 0660, `svirt_image_t` and size 0 at once, and again after a restart, without an AVC. An empty file that
+  root had made with `O_EXCL` was taken over with the same inode. So was a regular file of somebody else, content included.
+- Exit codes there: 0; 1 when the tmpfiles.d file is missing; 65 for a wrong line, an unknown user or an unknown group; 73
+  when the path is a link, a folder, a FIFO or a socket ("exists and is not a regular file"), and when the policy does not
+  know the label. Every message is one line on stderr and begins with the file and its line number, or names the path.
+- An exit code says less than it seems. With 65 the other lines have run all the same, so the file can be there. With 73 for a
+  link or a folder the `t` line has still set the label on it. Exit 0 also comes when the file is not there and only the `t`
+  line exists.
 - Sources: SD src/tmpfiles/tmpfiles.c , SD man/tmpfiles.d.xml , tests and policy query on the reference PC
-  (systemd 262-3.fc45)
-- Design: the two lines of section 6.1. HL-2 covers the run as root and at boot.
+  (systemd 262-3.fc45) , a recording of 20 cases as root in a VM, kept outside this repository
+- Design: the two lines of section 6.1. HL-2 covers the run on the reference PC.
 
 **F4.9 At boot two services create files below /dev before any user can log in.** (high)
 - `systemd-tmpfiles-setup-dev-early.service` runs `systemd-tmpfiles --prefix=/dev --create --boot --graceful`,
@@ -808,6 +817,10 @@ unverified)
 - The same lines also run in between: a trigger of the systemd package calls `systemd-tmpfiles --create` after every
   package change that touches /usr/lib/tmpfiles.d, blueVM's own updates included. A line of type `f` takes over an
   existing regular file and sets owner and mode without asking who made it.
+- Seen in the VM of F4.8: a healthy Fedora 45 has two messages of systemd-tmpfiles in the journal of every boot ("Duplicate line
+  for path ..." about Fedora's own files). So only a line that names Looking Glass's file means something. When the user `qemu`
+  does not exist, the early service makes the file as `root:wheel` with the right mode and label, the journal has
+  "Failed to resolve user", and no unit fails.
 - Sources: unit files on the reference PC (systemd 262-3.fc45) , `rpm -q --filetriggers systemd` there ,
   SD src/tmpfiles/tmpfiles.c (fd_set_perms)
 - Design: the file exists at every boot without a new service (L-D6). When it is missing or different in between, the
@@ -820,6 +833,9 @@ unverified)
 - Of two files with the same NAME only one is read. A file in /etc/tmpfiles.d or /run/tmpfiles.d replaces the one in
   /usr/local/lib/tmpfiles.d, and that one replaces the one in /usr/lib/tmpfiles.d (tested with
   `systemd-tmpfiles --root=... --cat-config` on scratch files).
+- Seen in the VM of F4.8: a line of a type that takes patterns, such as `z /dev/shm/looking* 0600 root root -`, runs after the
+  `f` line and wins, whatever the name of its file is, and nothing is logged. With the file as an argument only that file is
+  read, so a conflict shows only at the next boot.
 - On the reference PC no file names /dev/shm, and `/usr/local/lib/tmpfiles.d` does not exist yet. The policy lets
   `systemd_tmpfiles_t` read files with the label `lib_t`, which this place gets.
 - Sources: tmpfiles.d(5) of systemd 262-3.fc45, test, `matchpathcon` and policy query on the reference PC
@@ -1159,8 +1175,8 @@ unverified)
 
 1. Do the build and the window of B7 also work on the owner's own computer, with GNOME Shell 51.0 and the driver of the
    integrated GPU? In containers both worked (F1.11, F6.1).
-2. Do the two tmpfiles.d lines give the right owner, mode and label when root runs them in /dev/shm and at boot
-   (F4.8), and does a VM start with that file without an SELinux denial?
+2. Do the two tmpfiles.d lines give the right owner, mode and label on the reference PC too, as they did in a VM as root and
+   at boot (F4.8), and does a VM start with that file without an SELinux denial?
 3. Is the plain file fast enough at 1920x1080 and 144 Hz on the Ryzen 5 5500GT (F5.4, F5.5)? This decides whether kvmfr is
    ever worth its price (F5.2, F5.3).
 4. Which refresh rates does Windows offer on the second input of the real monitor, and does Windows keep that display when
