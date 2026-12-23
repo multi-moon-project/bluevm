@@ -212,7 +212,7 @@ class _Parameters:
     reasons: why bluevm-host cannot change them (BootSnapshot.reasons).
     problems: bootargs.boot_problems(), for which grubby must not run. Then
     there are no reasons: a repair takes the only one away too.
-    entries: the arguments of each boot entry, none when they are not known,
+    entries: the arguments of each boot entry, None when they are not known,
     as without root. default_entry: those of the default one, or None.
     known: every list of arguments that this run can read.
     """
@@ -234,11 +234,11 @@ class _Parameters:
         self.reasons = [] if problems else boot.reasons
         self.problems = problems
         # With a reason these may not be the entries that the host boots
-        entries = [] if boot.reasons else boot.entries or []
-        default = [entry.args for entry in entries if entry.index == boot.default_index]
-        self.entries = [entry.args for entry in entries]
+        entries = None if boot.reasons else boot.entries
+        default = [entry.args for entry in entries or () if entry.index == boot.default_index]
+        self.entries = None if entries is None else [entry.args for entry in entries]
         self.default_entry = default[0] if default else None
-        self.known = [*places.values(), *self.entries]
+        self.known = [*places.values(), *(self.entries or ())]
 
 
 def _grubby_command(params, remove, add=None):
@@ -252,12 +252,12 @@ def _grubby_command(params, remove, add=None):
     for arg in remove:
         copies = max(args.count(arg) for args in params.known) if "=" in arg else 1
         names += [arg] * copies
-    command = "sudo grubby --update-kernel=ALL"
+    command = "grubby --update-kernel=ALL"
     if names:
         command += ' --remove-args="%s"' % " ".join(names)
     if add:
         command += ' --args="%s"' % add
-    return command
+    return bootargs.typed_command(command, [*params.files, *(params.entries or ())])
 
 
 def _change_advice(params, remove, add=None):
@@ -278,13 +278,15 @@ def _change_advice(params, remove, add=None):
 
 
 def _repair_first(params, advice):
-    """``advice``, or what has to be repaired before grubby can follow it"""
+    """``advice``, or what has to come before somebody runs its grubby command"""
     if params.reasons == [hostinspect.REASON_NO_ENTRIES]:
         return _mount_boot_advice()
-    if not params.problems:
-        return advice
-    repairs = [problem.advice for problem in params.problems]
-    return " ".join([*repairs, _("Then run 'sudo bluevm-host check' again.")])
+    if params.problems:
+        repairs = [problem.advice for problem in params.problems]
+        return " ".join([*repairs, _("Then run 'sudo bluevm-host check' again.")])
+    if params.entries is None and not params.reasons:
+        return bootargs.ask_root_advice()
+    return advice
 
 
 def _settings(params, covered, entry=None):
@@ -303,7 +305,7 @@ def _settings(params, covered, entry=None):
         found = " ".join(arg for arg in args if arg.partition("=")[0] in keys)
         lines.append("%s: %s" % (place, printable(found) or _("none")))
     shown = {arg for args in places.values() for arg in args}
-    others = dict.fromkeys(arg for args in params.entries for arg in args if arg not in shown)
+    others = dict.fromkeys(arg for args in params.entries or () for arg in args if arg not in shown)
     others = [arg for arg in others if arg in covered or arg.partition("=")[0] in covered]
     if others:
         lines.append("%s: %s" % (_("boot entries"), printable(" ".join(others))))

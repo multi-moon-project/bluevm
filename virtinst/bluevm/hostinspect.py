@@ -21,6 +21,7 @@ docs/rancangan/FASE4-BLUEVM-HOST.md, section 4.1, has the design.
 """
 
 import fnmatch
+import itertools
 import os
 import re
 import shlex
@@ -104,6 +105,9 @@ _PLAIN_GRUB_ARGS_RE = re.compile(r"""GRUB_CMDLINE_LINUX=(?:"([^"\\$`&]*)"|'([^'"
 _GRUB_ARGS_NAME_RE = re.compile(r"(?<![\w${])GRUB_CMDLINE_LINUX(?!\w)")
 # Where a shell splits a value; it does not look at the quotes inside
 _SHELL_WORD_RE = re.compile(r"[^ \t\n]+")
+# A first word that "echo", which grubby hands the arguments to, takes for
+# its own option and drops
+_ECHO_OPTION_RE = re.compile(r"-[neE]+")
 
 _GRUB_DEFAULTS = "/etc/default/grub"
 _ETC_CMDLINE = "/etc/kernel/cmdline"
@@ -126,6 +130,8 @@ _INIT_ENVIRON = "/proc/1/environ"
 # What the kernel command line and the shell split at; str.split() would
 # also split at spaces that are not ASCII
 _SPACES = " \t\n\r\x0b\x0c"
+# What stands for a byte that errors="replace" could not decode
+_NOT_UTF8 = "\ufffd"
 
 # A command that cannot give an answer: missing, not trusted, failed, timed
 # out or not startable
@@ -414,11 +420,15 @@ def _may_expand(word, names):
 def _damaged_args(hostfs, text, lost):
     """The arguments in ``text`` that damaged_args_problem() is about"""
     names = [".", "..", *hostfs.listdir("/")]
-    damaged = []
-    for arg in _split_cmdline(text):
+    args = _split_cmdline(text)
+    # The change can take the arguments of the IOMMU before them away
+    first = [arg for arg in args if arg.partition("=")[0] not in IOMMU_KEYS]
+    damaged = list(itertools.takewhile(_ECHO_OPTION_RE.fullmatch, first))
+    for arg in args:
         words = _SHELL_WORD_RE.findall(arg)
         if (
             set(arg) & set(lost)
+            or arg.count('"') % 2
             or " ".join(words) != arg
             or any(_may_expand(word, names) for word in words)
             or any(word.partition("=")[0] in IOMMU_KEYS for word in words[1:])
@@ -432,9 +442,10 @@ def damaged_args_problem(hostfs, code, hostpath, lines, lost=""):
     The FileProblem of the arguments that grubby changes whatever it has to
     do, or None: those with a character of ``lost``, and those with a word
     that its shell, which runs in /, takes for a pattern. It does not look
-    at quotes: it puts one space between the words of a value, and takes
-    each of them for an argument. ``lines``: {the name of a place in
-    ``hostpath``: its arguments as they are written there}.
+    at quotes: it puts one space between the words of a value, takes each of
+    them for an argument, and adds its own ones behind a quote that is still
+    open. A -n, -e or -E that comes first is lost. ``lines``: {the name of a
+    place in ``hostpath``: its arguments as they are written there}.
     """
     parts = []
     for place, text in lines.items():
@@ -482,7 +493,9 @@ def _defaults_problem(hostfs):
         return link
     plain = _plain_grub_args(_raw_lines(hostfs, _GRUB_DEFAULTS))
     if parse_cmdline(plain) == args:
-        return damaged_args_problem(hostfs, code, _GRUB_DEFAULTS, {"GRUB_CMDLINE_LINUX": plain})
+        # sed replaces the line only up to a byte that is not UTF-8
+        lines = {"GRUB_CMDLINE_LINUX": plain}
+        return damaged_args_problem(hostfs, code, _GRUB_DEFAULTS, lines, lost=_NOT_UTF8)
     message = _(
         "GRUB_CMDLINE_LINUX in %(path)s is not one plain line with a quoted value, and "
         "grubby would damage it."

@@ -29,6 +29,7 @@ import glob
 import hashlib
 import inspect
 import io
+import itertools
 import json
 import os
 import re
@@ -2029,10 +2030,11 @@ FakeRpm.DEFAULT["packages"][
 FakeRpm.DEFAULT["files"]["/usr/bin/grubby"] = "grubby"
 
 
-def _root_text(env, hostpath):
+def _root_text(env, hostpath, errors="strict"):
     """The text of a file in the fake root, or None when it does not exist"""
+    local = os.path.join(env.root, hostpath.lstrip("/"))
     try:
-        with open(os.path.join(env.root, hostpath.lstrip("/")), encoding="utf-8") as f:
+        with open(local, encoding="utf-8", errors=errors) as f:
             return f.read()
     except FileNotFoundError:
         return None
@@ -2118,10 +2120,12 @@ class FakeGrubby:
     kernel exits 1.
 
     It is a shell script that works on words, in / because bluevm-host runs
-    it there: a word that is a pattern becomes the names that match it, and
-    blanks in quotes become one space. sed writes the line of an entry and
-    of GRUB_CMDLINE_LINUX, where "&" stands for the old line and a backslash
-    is lost, as it is where the shell reads /etc/kernel/cmdline.
+    it there: a word that is a pattern becomes the names that match it,
+    blanks in quotes become one space, and a -n, -e or -E in front of all
+    others is lost. sed writes each line of an entry that starts with the
+    letters "options", and that of GRUB_CMDLINE_LINUX up to a byte that is
+    not UTF-8. "&" stands for the old line there, and a backslash is lost,
+    as it is where the shell reads /etc/kernel/cmdline.
 
     script() sets what the state file /.fake/grubby.json holds:
     fail: calls that exit 1 for root too, "info" and "default-index".
@@ -2166,18 +2170,18 @@ class FakeGrubby:
     def _local(self, hostpath):
         return os.path.join(self.env.root, hostpath.lstrip("/"))
 
-    def _read(self, hostpath):
+    def _read(self, hostpath, errors="strict"):
         """The text of a host file, or None when it does not exist"""
-        return _root_text(self.env, hostpath)
+        return _root_text(self.env, hostpath, errors)
 
-    def _write(self, hostpath, text):
+    def _write(self, hostpath, text, errors="strict"):
         """Write a host file; an existing one keeps its mode"""
         local = self._local(hostpath)
         mode = stat.S_IMODE(os.stat(local).st_mode) if os.path.exists(local) else 0o644
         if not os.path.isdir(os.path.dirname(local)):
             os.mkdir(os.path.dirname(local))
             os.chmod(os.path.dirname(local), 0o755)
-        with open(local, "w", encoding="utf-8") as f:
+        with open(local, "w", encoding="utf-8", errors=errors) as f:
             f.write(text)
         os.chmod(local, mode)
 
@@ -2220,7 +2224,12 @@ class FakeGrubby:
                 paths = sorted(glob.glob(pattern))
                 names = [start + os.path.relpath(path, self.env.root) for path in paths]
             found += names or [word]
-        return found
+        return self._echoed(found)
+
+    @staticmethod
+    def _echoed(words):
+        """``words`` without the first ones that "echo" takes for its own options"""
+        return list(itertools.dropwhile(re.compile("-[neE]+").fullmatch, words))
 
     def default_index(self, entries):
         """The index of the default entry, or -1 when it names none"""
@@ -2268,20 +2277,25 @@ class FakeGrubby:
                 text = re.sub(r"(^|\s)%s(\s|$|=\S*)" % item, " ", text)
         for item in add:
             text = re.sub(r"(^|\s)%s(\s|$|=\S*)" % item.partition("=")[0], " ", text)
-        return text.split() + list(add)
+        return FakeGrubby._echoed(text.split() + list(add))
 
     @staticmethod
-    def _by_sed(line, new):
-        """What "s/^.*/<new>/" makes of ``line``; escapes such as \\n are not known here"""
-        return re.sub(r"\\(.)|&", lambda match: match.group(1) or line, new)
+    def _by_sed(start, new, line):
+        """
+        What "s/^<start>.*/<new>/" makes of ``line``. "." is no byte that is
+        not UTF-8; escapes such as \\n are not known here.
+        """
+        old = re.match(re.escape(start) + "[^\udc80-\udcff]*", line)
+        if old is None:
+            return line
+        new = re.sub(r"\\(.)|&", lambda match: match.group(1) or old.group(), new)
+        return new + line[old.end() :]
 
     def _set_options(self, entry, args):
         new = "options " + " ".join(args)
-        lines = [
-            self._by_sed(line, new) if re.match(r"options(\s|$)", line) else line
-            for line in self._read(entry["path"]).split("\n")
-        ]
-        self._write(entry["path"], "\n".join(lines))
+        lines = self._read(entry["path"]).split("\n")
+        text = "\n".join(self._by_sed("options", new, line) for line in lines)
+        self._write(entry["path"], text)
 
     @staticmethod
     def _sourced(text):
@@ -2315,16 +2329,13 @@ class FakeGrubby:
         The new value goes between double quotes as it is, so a value with
         quotes breaks the file, and so does one with "&"
         """
-        text = self._read(self.GRUB_DEFAULTS) or ""
+        text = self._read(self.GRUB_DEFAULTS, "surrogateescape") or ""
         args = self._expanded(self._sourced(text).split())
         if not args:
             return
         new = 'GRUB_CMDLINE_LINUX="%s"' % " ".join(self.update_args(args, remove, add))
-        lines = [
-            self._by_sed(line, new) if line.startswith("GRUB_CMDLINE_LINUX=") else line
-            for line in text.split("\n")
-        ]
-        self._write(self.GRUB_DEFAULTS, "\n".join(lines))
+        lines = [self._by_sed("GRUB_CMDLINE_LINUX=", new, line) for line in text.split("\n")]
+        self._write(self.GRUB_DEFAULTS, "\n".join(lines), "surrogateescape")
 
     def _write_errors(self, hostpath, unwritable, write, *args):
         """Call ``write(*args)`` unless ``hostpath`` is unwritable; returns the text on stderr"""

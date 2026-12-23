@@ -680,6 +680,8 @@ THEN_SETUP_IOMMU = (
     "setup-iommu'."
 )
 BY_TOOL = "%s with the tool of the distribution, then restart the computer."
+# Without root nobody has looked at what grubby would change
+ASK_ROOT = "Run 'sudo bluevm-host check': it can read the boot entries and names the command."
 LAST_GRUB_ARGUMENT = (
     "bluevm-host does not change this, because GRUB_CMDLINE_LINUX in /etc/default/grub would have "
     "no argument left, and grubby adds none to an empty value, so the change could not be undone."
@@ -1074,8 +1076,9 @@ ENTRY_RULES = {
 def _iommu_answers(vendor, places, finding, change, entry=None, others=""):
     """
     What the check says about a row of IOMMU_RULES or ENTRY_RULES, as
-    _facts(): on a host that bluevm-host can change, without root ("user")
-    and as "root", and on an "ostree" host. ``entry``: the extra arguments
+    _facts(): on a host that bluevm-host can change, without root ("user"),
+    as "root" and as root that does not know which entry is the default one
+    ("no-default"), and on an "ostree" host. ``entry``: the extra arguments
     of the default boot entry, for the finding "stale". ``others``: what
     only other boot entries have.
     """
@@ -1107,23 +1110,32 @@ def _iommu_answers(vendor, places, finding, change, entry=None, others=""):
     if finding == "setup":
         detail = AMD_OFF % tokens if vendor == "amd" else INTEL_OFF
         answer = (ERROR, detail, RUN_SETUP_IOMMU, "setup-iommu")
-        return {"user": answer, "root": answer, "ostree": (ERROR, detail + ostree, by_tool, None)}
+        other = (ERROR, detail + ostree, by_tool, None)
+        return {"user": answer, "root": answer, "no-default": answer, "ostree": other}
     if finding == "refused":
         header = AMD_REFUSED if vendor == "amd" else INTEL_REFUSED
+        root = (ERROR, settings(header, only_others=others), by_command, None)
         return {
-            "user": (ERROR, settings(header), by_command, None),
-            "root": (ERROR, settings(header, only_others=others), by_command, None),
+            "user": (ERROR, settings(header), ASK_ROOT, None),
+            "root": root,
+            "no-default": root,
             "ostree": (ERROR, settings(header) + ostree, by_tool, None),
         }
     if finding in ("restart", "stale"):
         detail = AMD_RESTART % tokens if vendor == "amd" else INTEL_RESTART
         restart = "Restart the computer."
-        user = (WARNING, detail, "%s If the IOMMU stays off: %s" % (restart, by_command), None)
-        root = (WARNING, detail, restart, None)
+        answers = {
+            who: (WARNING, detail, "%s If the IOMMU stays off: %s" % (restart, advice), None)
+            for who, advice in (
+                ("user", ASK_ROOT),
+                ("no-default", by_command),
+                ("ostree", by_tool),
+            )
+        }
+        answers["root"] = (WARNING, detail, restart, None)
         if finding == "stale":
-            root = (ERROR, settings(ENTRY_DIFFERS, entry, others), by_command, None)
-        other = (WARNING, detail, "%s If the IOMMU stays off: %s" % (restart, by_tool), None)
-        return {"user": user, "root": root, "ostree": other}
+            answers["root"] = (ERROR, settings(ENTRY_DIFFERS, entry, others), by_command, None)
+        return answers
     if finding == "inactive":
         advice = "Read the kernel messages about it: sudo journalctl -k -b | grep '%s'"
         advice = advice % {"amd": "AMD-Vi", "intel": "DMAR"}[vendor]
@@ -1141,10 +1153,10 @@ def _iommu_answers(vendor, places, finding, change, entry=None, others=""):
         }
         types = "Default domain type of the IOMMU groups: DMA-FQ (translated) for 11 groups."
         answer = (OK, "The IOMMU is on. %s\n%s" % (needs[vendor], types), None, None)
-    answers = dict.fromkeys(("user", "root", "ostree"), answer)
+    answers = dict.fromkeys(("user", "root", "no-default", "ostree"), answer)
     if finding == "lost":
         detail = LOST % "; ".join(settings("").split("\n")[1:]) + "\n" + types
-        answers["user"] = (WARNING, detail, RESTART_AND_SETUP, None)
+        answers["user"] = answers["no-default"] = (WARNING, detail, RESTART_AND_SETUP, None)
         # Root sees that a restart changes nothing: the boot entries have the
         # arguments of this boot
         answers["root"] = (WARNING, detail, by_command, None)
@@ -1158,7 +1170,7 @@ def _with_mkconfig(answers, dropped):
     """
     answers = dict(answers)
     if dropped:
-        for who in ("user", "root"):
+        for who in ("user", "root", "no-default"):
             status, detail, *rest = answers[who]
             answers[who] = (status, detail + "\n" + MKCONFIG % dropped, *rest)
     return answers
@@ -1188,17 +1200,18 @@ def test_bluevm_setupcheck_iommu_rules(tmp_path, name):
         # Then those of the default entry are changed too
         _boot_entries(builder, places[1] if places[2] is None else places[2], places[0])
     assert _facts(_one(root, "iommu-params")) == answers["root"]
-    # Root that cannot read the default entry is told what the user is told,
-    # but without the entries no command may change them
-    for call in ("default-index", "info"):
-        fakes.FakeGrubby(root).script(fail=[call])
-        facts = _facts(_one(root, "iommu-params"))
-        if call == "info" and finding in ("setup", "refused", "restart"):
-            assert (facts[0], facts[3]) == (answers["user"][0], None)
-            assert "Find out why 'sudo grubby --info=ALL' fails." in facts[2]
-            assert "--update-kernel" not in facts[2]
-        else:
-            assert facts == answers["user"], call
+    # Root that does not know the default entry still names the command, but
+    # without the entries no command may change them
+    fakes.FakeGrubby(root).script(fail=["default-index"])
+    assert _facts(_one(root, "iommu-params")) == answers["no-default"]
+    fakes.FakeGrubby(root).script(fail=["info"])
+    facts = _facts(_one(root, "iommu-params"))
+    if finding in ("setup", "refused", "restart"):
+        assert (facts[0], facts[3]) == (answers["user"][0], None)
+        assert "Find out why 'sudo grubby --info=ALL' fails." in facts[2]
+        assert "--update-kernel" not in facts[2]
+    else:
+        assert facts == answers["user"]
     builder.write("/run/ostree-booted", "")
     for env in (root, user):
         assert _facts(_one(env, "iommu-params")) == answers["ostree"]
@@ -1389,12 +1402,19 @@ def _turned_on(vendor, booted):
     return values[-1:] in ([ON], [ON_IGFX_OFF]) and "iommu=off" not in booted
 
 
-def _follow_advice(result, vendor, host):
+def _follow_advice(result, vendor, host, check):
     """
-    Do what ``result`` advises to the arguments of ``host``, and restart
-    from its first boot entry. False when setup-iommu refuses because of a
-    boot entry, which then changes nothing.
+    Do what ``result`` of ``check`` advises to the arguments of ``host``, and
+    restart from its first boot entry. False when setup-iommu refuses
+    because of a boot entry, which then changes nothing.
     """
+    if result.advice.startswith("Restart the computer."):
+        host["booted"] = host["entries"][0]
+        if _turned_on(vendor, host["booted"]):
+            return True
+    if result.advice.endswith(ASK_ROOT):
+        as_root = check(host["booted"], host["etc"], host["grub"], host["entries"])
+        return _follow_advice(as_root, vendor, host, check)
     remove = add = ()
     command = re.search(r"Run '(sudo grubby [^']*)'", result.advice)
     if result.action:
@@ -1407,10 +1427,6 @@ def _follow_advice(result, vendor, host):
         remove = options.pop("--remove-args", "").split()
         add = options.pop("--args", "").split()
         assert not options
-    if result.advice.startswith("Restart the computer."):
-        host["booted"] = host["entries"][0]
-        if _turned_on(vendor, host["booted"]):
-            return True
     # An update of ALL entries creates a missing /etc/kernel/cmdline from
     # the last one (F2.1)
     host["etc"] = _grubby(host["entries"][-1] if host["etc"] is None else host["etc"], remove, add)
@@ -1438,7 +1454,8 @@ def test_bluevm_setupcheck_iommu_advice_ends(monkeypatch, vendor, euid):
         for _round in range(rounds):
             entries = None if euid else host["entries"]
             result = check(host["booted"], host["etc"], host["grub"], entries)
-            followed = _follow_advice(result, vendor, host)
+            assert "grubby" not in result.advice or entries, before
+            followed = _follow_advice(result, vendor, host, check)
             if not followed or _turned_on(vendor, host["booted"]):
                 break
         else:
@@ -1541,8 +1558,8 @@ def test_bluevm_setupcheck_iommu_last_grub_argument(tmp_path, args):
         assert _facts(_one(env, "iommu-params")) == expected
     builder.grub_defaults(GRUB_CMDLINE_LINUX='"%s"' % args)
     command = BY_COMMAND % (' --remove-args="%s"' % args)
-    for env in (root, user):
-        expected = (ERROR, detail + "\n" + LAST_GRUB_ARGUMENT, command, None)
+    for env, advice in ((root, command), (user, ASK_ROOT)):
+        expected = (ERROR, detail + "\n" + LAST_GRUB_ARGUMENT, advice, None)
         assert _facts(_one(env, "iommu-params")) == expected
     # Where bluevm-host changes nothing at all, only that is said
     builder.write("/run/ostree-booted", "")

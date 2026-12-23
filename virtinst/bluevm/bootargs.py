@@ -138,13 +138,33 @@ def _grubby_options(target, remove, add):
     return options
 
 
-def _shown_command(remove, add):
-    """The grubby command for every boot entry as the user types it; never translated"""
-    words = ["sudo", "grubby"]
+def typed_command(command, lists):
+    """
+    The grubby ``command`` as the user types it, never translated. ``lists``
+    are the arguments that it changes: grubby's shell looks for a pattern
+    among them in the directory where the user is, and only the names in /
+    are known to match none.
+    """
+    if any(set(arg) & set("*?[") for args in lists for arg in args):
+        return "cd / && sudo " + command
+    return "sudo " + command
+
+
+def _shown_command(remove, add, lists):
+    """typed_command() of the call for every boot entry"""
+    words = ["grubby"]
     for option in _grubby_options("ALL", remove, add):
         name, value = option.split("=", 1)
         words.append(option if value == "ALL" else '%s="%s"' % (name, value))
-    return " ".join(words)
+    return typed_command(" ".join(words), lists)
+
+
+def ask_root_advice():
+    """
+    The advice in place of a grubby command as long as the boot entries are
+    not known: nobody can say then whether grubby would damage them
+    """
+    return _("Run 'sudo bluevm-host check': it can read the boot entries and names the command.")
 
 
 ##############
@@ -237,8 +257,8 @@ def _entry_problems(hostfs, entries):
     """
     The FileProblems of the ``entries`` that are a link or that grubby would
     damage. It does not see the arguments of an entry with a tab after
-    "options", and loses them; it writes the arguments of two such lines
-    into both of them; and not every argument comes back as it was.
+    "options", and loses them; it writes the arguments into every line that
+    starts with these letters; and not every argument comes back as it was.
     """
     problems = []
     misread = []
@@ -250,11 +270,11 @@ def _entry_problems(hostfs, entries):
         options = []
         try:
             lines = hostfs.read_bytes(_entry_path(name)).split(b"\n")
-            options = [line for line in lines if line.split()[:1] == [b"options"]]
+            options = [line for line in lines if line.lstrip().startswith(b"options")]
         except OSError as e:
             log.info("Could not read the boot entry %s: %s", printable(name), e)
-        whole = len(options) == 1 and bool(_setting(entry.args, "root"))
-        if not whole or os.path.basename(name) != name:
+        whole = [line.split()[0] for line in options] == [b"options"]
+        if not whole or not _setting(entry.args, "root") or os.path.basename(name) != name:
             misread.append(printable(name))
         else:
             written[name] = options[0].decode("utf-8", errors="replace").partition("options")[2]
@@ -426,8 +446,9 @@ def setup_refusals(env):
     engine: whoever offers the command asks here first
     """
     snapshot = inspect_iommu(env)
-    refusals = plan_setup_iommu(snapshot).refusals
-    return [*snapshot.blocked, *refusals[len(snapshot.general) :]]
+    plan = plan_setup_iommu(snapshot)
+    engine = txn.plan_refusals(env, txn.TxStore(env), OPERATION, plan)
+    return [*snapshot.general, *engine, *plan.refusals[len(snapshot.general) :]]
 
 
 def lost_at_restart(env):
@@ -521,7 +542,10 @@ class _Planner:
         ) % {"parameters": " ".join(dropped)}
         if self.refusals or self.snapshot.blocked or self.snapshot.problems:
             return [text]
-        command = _shown_command([], _updated([], [], dropped))
+        if self.snapshot.entries is None:
+            # As root it names the command
+            return [text + " " + self._then_run()]
+        command = self._command([], _updated([], [], dropped))
         return [text + " " + _("Then run '%(command)s'.") % {"command": command}]
 
     def lost_at_restart(self):
@@ -609,7 +633,7 @@ class _Planner:
         if all(setting == [_PASSTHROUGH] for setting in files or [booted]):
             entry = self.default_entry
             if entry is not None and _setting(entry.args, "iommu") != [_PASSTHROUGH]:
-                command = _shown_command([], [_PASSTHROUGH])
+                command = self._command([], [_PASSTHROUGH])
                 self._refuse_default(_run_advice(command), ["iommu"])
             if booted == [_PASSTHROUGH]:
                 return step, _("iommu=pt is already set.")
@@ -638,7 +662,7 @@ class _Planner:
         # Only this boot has it, as after a rollback, or only the entries
         entry = self.default_entry
         if entry is not None and _setting(entry.args, "iommu") == [_PASSTHROUGH]:
-            return _run_advice(_shown_command([], [_PASSTHROUGH]))
+            return _run_advice(self._command([], [_PASSTHROUGH]))
         return _("Restart the computer.") + " " + self._then_run()
 
     def _is_configured(self, args):
@@ -848,6 +872,11 @@ class _Planner:
 
     # The way out
 
+    def _command(self, remove, add):
+        """The command for what grubby changes, which is not the list of this boot"""
+        lists = [*self.files, *(entry.args for entry in self.entries)]
+        return _shown_command(remove, add, lists)
+
     def _removable(self):
         """The arguments that turn the IOMMU off wherever they are"""
         return [arg for arg in _OFF[self.vendor] if any(arg in args for args in self.known)]
@@ -859,14 +888,16 @@ class _Planner:
         restart this command has an answer. ``stale``: only the default boot
         entry differs from the files, so the command gives it what they have.
         """
+        if self.snapshot.entries is None:
+            return ask_root_advice()
         remove = []
         for arg in self._removable():
             # --remove-args drops one match for each time it names key=value
             remove += [arg] * max(args.count(arg) for args in self.known)
         if self.vendor == "amd":
-            return _run_advice(_shown_command(remove, []))
+            return _run_advice(self._command(remove, []))
         if any(_has_word(args, "igfx_off") for args in self.known):
-            advice = _run_advice(_shown_command(remove, [self._wanted(True)]))
+            advice = _run_advice(self._command(remove, [self._wanted(True)]))
             return (
                 advice
                 + " "
@@ -876,13 +907,13 @@ class _Planner:
                 )
             )
         if stale:
-            return _run_advice(_shown_command(remove, [self._wanted(False)]))
+            return _run_advice(self._command(remove, [self._wanted(False)]))
         if any(_setting(args, "intel_iommu") for args in self.known):
             # The bare key drops every value
             remove = ["intel_iommu"] + remove
         return _(
             "Run '%(command)s', restart the computer, then run 'sudo bluevm-host setup-iommu'."
-        ) % {"command": _shown_command(remove, [])}
+        ) % {"command": self._command(remove, [])}
 
     def _by_tool(self):
         """What the user has to set and to remove without grubby"""
@@ -984,6 +1015,11 @@ class _BootState:
         self.grub = hostinspect.grub_cmdline(env.hostfs)
         if self.grub is None and not env.hostfs.exists(_GRUB_DEFAULTS):
             self.grub = []
+
+    def lists(self):
+        """The arguments of every place that has some"""
+        places = [entry.args for entry in self.entries.values()]
+        return places + [args for args in (self.cmdline, self.grub) if args]
 
 
 class KernelArgsStep(txn.Step):
@@ -1139,12 +1175,10 @@ class KernelArgsStep(txn.Step):
     def snapshot(self, env, txdir):
         now = _BootState(env)
         entries = list(now.entries.values())
-        lists = [entry.args for entry in entries]
-        lists += [args for args in (now.cmdline, now.grub) if args]
         if (
             hostinspect.cmdline_problems(env.hostfs)
             or _entry_problems(env.hostfs, entries)
-            or any(self.mismatch(args) for args in lists)
+            or any(self.mismatch(args) for args in now.lists())
         ):
             # The planner saw nothing of this, but package managers could
             # still work then
@@ -1169,16 +1203,18 @@ class KernelArgsStep(txn.Step):
             "seed": entries[-1].args if now.cmdline is None else None,
         }
         rescue = [entry.title or entry.entry_id for entry in entries if _is_rescue(entry.kernel)]
-        self._recovery_lines = self._recovery_text(rescue[0] if rescue else None)
+        command = _shown_command(self.add, self.given_back, now.lists())
+        self._recovery_lines = self._recovery_text(rescue[0] if rescue else None, command)
         self.recovery = {
             "text": " ".join(self._recovery_lines),
             "inverse": ["grubby", *_grubby_options("ALL", self.add, self.given_back)],
         }
 
-    def _recovery_text(self, rescue):
+    def _recovery_text(self, rescue, command):
         """
         The lines for a computer that does not start after the change.
-        ``rescue`` is the title of the rescue entry, None without one.
+        ``rescue`` is the title of the rescue entry, None without one, and
+        ``command`` the undo without bluevm-host.
         """
         names = {"added": " ".join(self.add), "missing": " ".join(self.given_back)}
         again = _("make the same change there.")
@@ -1215,7 +1251,7 @@ class KernelArgsStep(txn.Step):
             _('3. After logging in, run "sudo bluevm-host rollback %(txid)s".')
             % {"txid": self.transaction.txid},
             _("4. If bluevm-host or /var/lib/bluevm is gone, run instead: %(command)s")
-            % {"command": _shown_command(self.add, self.given_back)},
+            % {"command": command},
         ]
 
     def apply(self, env, txdir):
@@ -1472,11 +1508,12 @@ class KernelArgsStep(txn.Step):
             return []
         cmdline = hostinspect.etc_cmdline(env.hostfs)
         try:
-            undone = self._is_undone(_BootState(env))
+            now = _BootState(env)
+            undone, lists = self._is_undone(now), now.lists()
         except _READ_ERRORS as e:
             log.info("The boot entries are not known: %s", e)
-            undone = False
-        commands = [] if undone else [_shown_command(self.add, self.given_back)]
+            undone, lists = False, filter(None, self._earlier().values())
+        commands = [] if undone else [_shown_command(self.add, self.given_back, lists)]
         paths = [_GRUB_DEFAULTS] if env.hostfs.exists(_GRUB_DEFAULTS) else []
         if self.before["cmdline"] is not None:
             paths.append(_ETC_CMDLINE)

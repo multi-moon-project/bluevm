@@ -49,8 +49,8 @@ EXIT_BUSY = 11
 # A command that ended like this did not do its job, and Operation.by_hand()
 # may tell how to do it
 _NOT_DONE = (EXIT_FAILED_RESTORED, EXIT_RESTORE_INCOMPLETE, EXIT_BUSY)
-# The refusals of the engine for the records of other runs
-_RECORD_REFUSALS = ("open-transaction", "record-invalid")
+# The refusals of the engine in spite of which by_hand() still helps
+_ENGINE_REFUSALS = ("open-transaction", "record-invalid", "no-restorecon")
 
 JSON_FORMAT = 1
 
@@ -606,6 +606,10 @@ def plan_lines(plan):
             )
             if refusal.advice:
                 lines.append("    " + _("How to fix: %s") % printable(refusal.advice))
+        if plan.notes:
+            # Some of them tell what a change does: nobody may take it for done
+            lines.append(_("About these changes:"))
+            lines += ["  " + printable(note) for note in plan.notes]
         return lines
     lines = [_("bluevm-host will make these changes:"), ""]
     for change in plan.changes:
@@ -647,8 +651,8 @@ def _by_hand(env, op, result=None):
 
 
 def _advise_by_hand(env, op, plan):
-    """Add _by_hand() to the last refusal of ``plan`` for the record of another run"""
-    blocked = [refusal for refusal in plan.refusals if refusal.code in _RECORD_REFUSALS]
+    """Add _by_hand() to the last one of _ENGINE_REFUSALS in ``plan``"""
+    blocked = [refusal for refusal in plan.refusals if refusal.code in _ENGINE_REFUSALS]
     way = _by_hand(env, op) if blocked else []
     if way:
         blocked[-1].advice = " ".join([blocked[-1].advice] + way)

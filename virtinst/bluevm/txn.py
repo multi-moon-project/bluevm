@@ -1932,6 +1932,42 @@ def container_refusal(env):
     )
 
 
+def _gets_label(change):
+    """
+    True when the engine labels what ``change`` is about: not what goes or
+    stays, and no image that dracut builds
+    """
+    undo = change.params.get("undo")
+    if change.kind == "initramfs":
+        return undo == "restore"
+    if change.action == "ensure":
+        # An undo looks at the label of what is back already
+        return undo in (None, "done")
+    return change.action in ("create", "update")
+
+
+def label_refusal(env, plan):
+    """
+    Refusal "no-restorecon" when nothing can set the SELinux labels that
+    ``plan`` needs, or None. Without a journal the store needs some too
+    (TxStore.ensure_layout()).
+    """
+    if not plan.changes or plan.satisfied or not env.labeler.enabled():
+        return None
+    if env.hostfs.exists(JOURNAL) and not any(_gets_label(change) for change in plan.changes):
+        return None
+    try:
+        env.labeler.tool()
+    except hostrun.ToolMissing as e:
+        purpose = _("bluevm-host needs it for the SELinux labels of the files that it writes.")
+        advice = _(
+            "Install restorecon with 'sudo dnf install policycoreutils'. If dnf says that it is "
+            "installed already, run 'sudo dnf reinstall policycoreutils'."
+        )
+        return Refusal("no-restorecon", "%s %s" % (e, purpose), advice)
+    return None
+
+
 def _is_boot(plan):
     """True for a plan that changes kernel arguments or initramfs images"""
     kinds = {step.kind for step in plan.steps} | {change.kind for change in plan.changes}
@@ -2121,19 +2157,23 @@ def _unreadable_refusal(error):
 
 def plan_refusals(env, store, operation, plan):
     """
-    The refusals of the open and invalid records for the preview of
-    ``plan``, without the lock: from the records for root, else as far as
-    the journal shows them. apply() looks again under the lock.
+    label_refusal() and the refusals of the open and invalid records for
+    the preview of ``plan``, without the lock: from the records for root,
+    else as far as the journal shows them. apply() looks at these again
+    under the lock.
     """
+    label = label_refusal(env, plan)
+    refusals = [label] if label is not None else []
     try:
         entries = store.records() if env.privileged else store.journal()
     except HostWriteError as e:
-        return [_unreadable_refusal(e)]
+        return [_unreadable_refusal(e), *refusals]
     except JournalUnreadable as e:
         log.info("No open transaction can be seen: %s", e)
-        return []
+        return refusals
     change_ids = [change.change_id for change in plan.changes]
-    return blocking_refusals(entries, change_ids, overlapping_only=operation in EMERGENCY_EXITS)
+    overlapping_only = operation in EMERGENCY_EXITS
+    return blocking_refusals(entries, change_ids, overlapping_only) + refusals
 
 
 def _refused(plan, refusals, state=None, txid=None):
@@ -2535,8 +2575,8 @@ def _close(env, store, txid, dry_run, expect, confirm, find, run_locked):
         return _settle(env, store, txid, found, find)
     if found.done is not None:
         return found.done
-    refusal = container_refusal(env)
-    refusals = found.plan.refusals + ([refusal] if refusal is not None else [])
+    refusals = [container_refusal(env), label_refusal(env, found.plan)]
+    refusals = found.plan.refusals + [each for each in refusals if each is not None]
     if refusals:
         return _refused(found.plan, refusals, found.state, txid)
     if dry_run:

@@ -39,6 +39,8 @@ import types
 import pytest
 
 from tests import bluevm_fakes as fakes
+from tests import test_bluevm_hooks as hooktests
+from tests import test_bluevm_vfio as vfiotests
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from tests.bluevm_propcheck import KNOWN_UNMAINTAINED
@@ -4537,6 +4539,125 @@ def test_bluevm_txn_inspection_missing(hosts, monkeypatch):
     ):
         _run(env, *argv, wanted=hostcli.EXIT_ERROR)
         assert fakes.tree_snapshot(env.root) == before
+
+
+RESTORECON = "/usr/bin/restorecon"
+NO_RESTORECON = (
+    "no-restorecon",
+    "restorecon is missing, or it is not a file in /usr/bin or /usr/sbin that only root can "
+    "change. bluevm-host needs it for the SELinux labels of the files that it writes.",
+    "Install restorecon with 'sudo dnf install policycoreutils'. If dnf says that it is installed "
+    "already, run 'sudo dnf reinstall policycoreutils'.",
+)
+
+
+def test_bluevm_txn_no_restorecon(hosts, ops):
+    # A refusal, not a change that fails half way
+    _exits(ops)
+    env = hosts()
+    build = fakes.SysfsBuilder(env.root, env)
+    build.remove(RESTORECON)
+    for each in (env, _as_user(env)):
+        for command, _yes in (MIXED, EXIT_A):
+            for option in ("--dry-run", "--yes"):
+                assert _refusals(each, command, option) == [NO_RESTORECON]
+    assert not os.path.lexists(_local(env, txn.STATE_DIR))
+    # bluevm-host does not run one that others can change
+    build.write(RESTORECON, "", mode=0o777)
+    assert _refusals(env, *MIXED) == [NO_RESTORECON]
+    changes = _other(env).changes
+    ops.plans["test-other"] = lambda env: txn.Plan("test-other", changes, satisfied=True)
+    assert _run(env, *OTHER_CHANGE) == "Nothing to do.\n"
+    # Without SELinux nobody needs it
+    env = hosts(selinux="disabled")
+    fakes.SysfsBuilder(env.root, env).remove(RESTORECON)
+    _run(env, "rollback", _apply(env, *MIXED), "--yes")
+
+
+@pytest.mark.usefixtures("ops")
+def test_bluevm_txn_no_restorecon_and_records(hosts):
+    # What else is in the way stands before it
+    env = _open_mixed(hosts())
+    fakes.SysfsBuilder(env.root, env).remove(RESTORECON)
+    user = _as_user(env)
+
+    def codes(each):
+        return [code for code, *_texts in _refusals(each, *OTHER_CHANGE)]
+
+    for each in (env, user):
+        assert codes(each) == ["open-transaction", "no-restorecon"]
+    _put(env, txn.JOURNAL, "{", 0o644)
+    assert codes(user) == ["no-restorecon"]
+    os.chmod(_local(env, txn.STATE_DIR), 0o775)
+    assert codes(env) == ["records-unreadable", "no-restorecon"]
+
+
+def _needs_labels(env, *argv):
+    """
+    True when ``argv`` fails on this host without restorecon: the engine
+    refuses it then, and only then
+    """
+    fakes.SysfsBuilder(env.root, env).remove(RESTORECON)
+    make = _copies(env)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(txn, "label_refusal", lambda _env, _plan: None)
+        code, _out, _err = fakes.run_cli(make(), argv)
+    if code == hostcli.EXIT_OK:
+        _run(make(), *argv)
+        return False
+    failed = (hostcli.EXIT_ERROR, hostcli.EXIT_FAILED_RESTORED, hostcli.EXIT_RESTORE_INCOMPLETE)
+    assert code in failed
+    assert _refusals(make(), *argv) == [NO_RESTORECON]
+    return True
+
+
+def test_bluevm_txn_needs_labels(hosts, ops):
+    # Not for what only goes: an emergency exit works without restorecon
+    _exits(ops)
+    ops.images()
+    env = hosts(prepare=_with_images)
+    created, removed, changed = [_apply(env, *argv) for argv in (OTHER_CHANGE, EXIT_B, IMAGES)]
+    make = _copies(env)
+    needed = {
+        MIXED: True,
+        IMAGES: True,
+        EXIT_A: False,
+        ("rollback", created, "--yes"): False,
+        ("rollback", removed, "--yes"): True,
+        ("rollback", changed, "--yes"): True,
+        ("rollback", changed, "--abandon", "--yes"): False,
+    }
+    assert {argv: _needs_labels(make(), *argv) for argv in needed} == needed
+    # As long as there is no journal, the directories of the store get theirs
+    for argv in needed:
+        env = make()
+        os.unlink(_local(env, txn.JOURNAL))
+        assert _needs_labels(env, *argv), argv
+
+
+@pytest.mark.parametrize("name", ["vfio", "hooks"])
+def test_bluevm_txn_needs_labels_commands(tmp_path, monkeypatch, name):
+    # The ways out of blueVM work as they did, also the one that lets dracut
+    # build every image again
+    monkeypatch.setattr(os, "fsync", lambda fd: None)
+    if name == "vfio":
+        env = vfiotests.Hosts(tmp_path)(selinux="enforcing").env
+        setup, remove = "setup-vfio", "remove-vfio"
+    else:
+        env = hooktests.Hosts(tmp_path)()
+        setup, remove = "install-hooks", "remove-hooks"
+    _run(env, setup, "--yes")
+    make = _copies(env)
+    txid = _only_txid(env)
+    assert not _needs_labels(make(), remove, "--yes")
+    # Only the undo of setup-vfio brings something back: the earlier images
+    assert _needs_labels(make(), "rollback", txid, "--yes") == (name == "vfio")
+    env = make()
+    _run(env, remove, "--yes")
+    make = _copies(env)
+    [removal] = [name for name in fakes.txid_dirs(env.root) if name != txid]
+    assert _needs_labels(make(), setup, "--yes")
+    assert _needs_labels(make(), "rollback", removal, "--yes")
 
 
 #############

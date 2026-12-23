@@ -267,7 +267,7 @@ def _demo_plan(snapshot, _args):
         refusal = _Refusal(
             "demo-refused", _("The demo cannot run here \x1b[2J."), _("Do something else.")
         )
-        return _Plan(refusals=[refusal])
+        return _Plan(refusals=[refusal], notes=[_("Restart required \x1b[2J.")])
     changes = [] if snapshot["present"] else [_Change(DEMO_TARGET, _SCENARIO["content"])]
     return _Plan(
         changes,
@@ -1126,12 +1126,16 @@ def test_bluevm_hostcli_refusal(tmp_path, demo):
     env = fakes.make_env(tmp_path)
     code, out, _err = fakes.assert_read_only(env, [DEMO, "-y"])
     assert code == hostcli.EXIT_REFUSED
-    assert out == (
+    refused = (
         "bluevm-host cannot make these changes:\n"
         "\n"
         "  Refused (demo-refused): The demo cannot run here \\x1b[2J.\n"
         "    How to fix: Do something else.\n"
     )
+    assert out == refused + "About these changes:\n  Restart required \\x1b[2J.\n"
+    plan = _demo_plan({"present": False}, None)
+    plan.notes = []
+    assert hostcli.plan_lines(plan) == refused.splitlines()
     # Also as a dry run, without root, and with --json
     env.euid = 1000
     code, out, _err = fakes.assert_read_only(env, [DEMO, "--dry-run", "--json"])
@@ -1145,6 +1149,7 @@ def test_bluevm_hostcli_refusal(tmp_path, demo):
         }
     ]
     assert obj["plan"]["changes"] == []
+    assert obj["plan"]["notes"] == ["Restart required \x1b[2J."]
     assert not demo["applied"]
 
 

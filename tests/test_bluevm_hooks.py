@@ -917,10 +917,12 @@ def test_bluevm_hooks_from_source(hosts):
     record = _record(env, txid)
     assert (record["from_source"], record["argv"][1]) == (True, "--from-source")
     # Files of another user than root; the plan of an ordinary user says so
-    # too. Nobody runs such a virtqemud to ask for its version either.
+    # too. Nobody runs such a virtqemud to ask for its version either, nor
+    # such a restorecon.
     env = hosts(trusted_uid=os.getuid() + 1, euid=1000)
     refusals = _refusals(env, "install-hooks")
-    assert [code for code, *_rest in refusals] == ["no-libvirt", "from-source-required"]
+    codes = ["no-libvirt", "from-source-required", "no-restorecon"]
+    assert [code for code, *_rest in refusals] == codes
     assert refusals[1][1] == text
 
 
@@ -1668,12 +1670,18 @@ def test_bluevm_hooks_remove_error(hosts, broken):
         return hosts(broken_host)
 
     env = host(_installed)
-    code, _out, err = fakes.run_cli(env, REMOVE)
-    assert (code, _names(env, QEMU_D)) == (hostcli.EXIT_ERROR, ["bluevm"])
-    assert err.startswith("Unexpected error: ")
-    assert err.endswith(" %s\n" % BY_HAND_LINE)
-    message = _json(env, *REMOVE, wanted=hostcli.EXIT_ERROR)["error"]["message"]
-    assert message.endswith(" " + BY_HAND_LINE)
+    if broken == "restorecon":
+        # Only the new directories of the store need it, but there are none yet
+        _message, advice = _refusal(env, "remove-hooks", "no-restorecon")
+        assert advice.endswith(" " + BY_HAND_LINE)
+    else:
+        code, _out, err = fakes.run_cli(env, REMOVE)
+        assert code == hostcli.EXIT_ERROR
+        assert err.startswith("Unexpected error: ")
+        assert err.endswith(" %s\n" % BY_HAND_LINE)
+        message = _json(env, *REMOVE, wanted=hostcli.EXIT_ERROR)["error"]["message"]
+        assert message.endswith(" " + BY_HAND_LINE)
+    assert _names(env, QEMU_D) == ["bluevm"]
     # Also when nobody can trust the directories, but not for a file of
     # somebody else, nor when the hook is gone
     _code, out, err = fakes.run_cli(host(UNSAFE["link-qemu.d"]), REMOVE)

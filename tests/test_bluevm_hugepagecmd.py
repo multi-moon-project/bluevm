@@ -1048,7 +1048,7 @@ def test_bluevm_hugepagecmd_alloc_too_small_advice(tmp_path, total, wish, advice
     code, out, _err = host.read("alloc", *wish, "--dry-run")
     assert code == hostcli.EXIT_REFUSED
     assert "Refused (host-too-small): " in out
-    assert out.endswith("    How to fix: %s\n" % advice)
+    assert "    How to fix: %s\n" % advice in out
     found = re.search(r"at most (\d+) GiB on", advice)
     most = int(found.group(1)) if found else 16
     if "too little" not in advice:
@@ -1059,12 +1059,16 @@ def test_bluevm_hugepagecmd_alloc_too_small_advice(tmp_path, total, wish, advice
 
 def test_bluevm_hugepagecmd_alloc_memory_texts(tmp_path):
     host = Host(tmp_path, 28 * GIB, 20 * GIB)
+    undo = (
+        "About these changes:\n"
+        "  Undo: 'sudo bluevm-host hugepages free', or a restart of the computer.\n"
+    )
     assert host.read(*DEFAULT, "--dry-run")[:2] == (
         hostcli.EXIT_REFUSED,
         "bluevm-host cannot make these changes:\n\n"
         "  Refused (host-too-small): 24 GiB of huge pages plus about 512 MiB for QEMU are needed; "
         "the host has 28 GiB of memory and must keep 4 GiB.\n"
-        "    How to fix: Reserve less, for example with --profile balanced.\n",
+        "    How to fix: Reserve less, for example with --profile balanced.\n" + undo,
     )
     host.builder.meminfo(30 * GIB, 26 * GIB)
     assert host.read(*DEFAULT, "--dry-run")[:2] == (
@@ -1073,7 +1077,7 @@ def test_bluevm_hugepagecmd_alloc_memory_texts(tmp_path):
         "  Refused (low-memory): 24 GiB of free memory for 12288 pages of 2 MiB plus about 512 MiB "
         "for QEMU are needed; the host has 26 GiB available and must keep 2 GiB.\n"
         "    How to fix: Close applications, reserve less, or run the command right after a "
-        "restart of the computer.\n",
+        "restart of the computer.\n" + undo,
     )
     # Only what the pool lacks has to come out of the free memory
     host.builder.hugepage_pool(SIZE, 1024, 1024)
@@ -1103,11 +1107,11 @@ def test_bluevm_hugepagecmd_alloc_big_pages(host):
     host.builder.hugepage_pool(GIB_PAGE)
     code, out, _err = host.read(*argv, "--dry-run")
     assert code == hostcli.EXIT_REFUSED
-    assert out.endswith(
+    assert (
         "  Refused (no-hugetlbfs-mount): No hugetlbfs for huge pages of 1 GiB is mounted.\n"
         "    How to fix: Use the default page size, or mount a hugetlbfs with the option "
         "pagesize=1048576K. %s\n" % RESTART_LIBVIRT
-    )
+    ) in out
     host.mount("pagesize=2M", "pagesize=1G")
     code, out, _err = host.run(*argv, "-y")
     assert code == 0
