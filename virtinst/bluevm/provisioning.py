@@ -1532,15 +1532,6 @@ def _video_models(guest):
     return [video.model for video in guest.devices.video]
 
 
-def has_emulated_display(guest):
-    """
-    Whether the console window has a picture: ``guest`` has a video device
-    with another model than "none". While the VM runs its live XML counts,
-    else the stored one.
-    """
-    return any(model != "none" for model in _video_models(guest))
-
-
 def _actions(guest, record, record_state, current, active, read_only, mode, start_done):
     actions = {}
 
@@ -3656,7 +3647,8 @@ def start_confirmation(guest, host_keeps_text, gate):
         details.append(
             _(
                 "If the remote host stops responding, use that host's own console and run "
-                "'virsh -c %(uri)s destroy %(vm)s' there. Write it down before the first start."
+                "'sudo virsh -c %(uri)s destroy %(vm)s' there. Write it down before the first "
+                "start."
             )
             % names
         )
@@ -3664,7 +3656,7 @@ def start_confirmation(guest, host_keeps_text, gate):
         details.append(
             _(
                 "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), "
-                "log in, and run 'virsh -c %(uri)s destroy %(vm)s'. Write it down before the "
+                "log in, and run 'sudo virsh -c %(uri)s destroy %(vm)s'. Write it down before the "
                 "first start."
             )
             % names

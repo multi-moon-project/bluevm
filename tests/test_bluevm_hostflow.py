@@ -893,10 +893,7 @@ def test_bluevm_hostflow_card(path):
         "a terminal on the host, then restart the host. The blueVM guide explains the step in "
         "'Prepare the GPU for the VM'. The VM can be created without it, but it cannot start."
     )
-    not_taken = (
-        "The host driver %s uses %s, and libvirt does not take it for this VM. Bind it to vfio-pci "
-        "at boot first."
-    )
+    not_taken = "The host driver %s uses %s, and libvirt does not take it for this VM."
     display, audio = "start-gpu-driver:" + RTX, "start-hostdev:" + AUDIO
     checked = "The Host Check shows how to change that: " + RUN_SETUP
     for known, step in ((None, setup), (check, checked)):

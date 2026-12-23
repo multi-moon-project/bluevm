@@ -1589,7 +1589,7 @@ def test_bluevm_provisioning_evaluate_restore_display():
 
 
 def test_bluevm_provisioning_has_emulated_display():
-    """L2a of FASE5: with which video devices the console window shows a picture"""
+    """L2a of FASE5, gui-13: with which video devices the console window shows a picture"""
     conn = wizard_conn()
     guest, record = _install_guest(conn)
     assert has_emulated_display(guest)
@@ -1602,10 +1602,11 @@ def test_bluevm_provisioning_has_emulated_display():
         (vga + vga, True),
         (vga + none, True),
         (none + vga, True),
+        (none + none, False),
         ("", False),
     ]:
         xml = "<domain type='kvm'><devices>%s</devices></domain>" % videos
-        assert has_emulated_display(parse_guest(conn, xml)) == expected, videos
+        assert has_emulated_display(parse_guest(conn, xml)) is expected, videos
 
 
 def test_bluevm_provisioning_evaluate_result_wording():
@@ -1742,22 +1743,6 @@ def test_bluevm_provisioning_evaluate_display_hint():
     direct, direct_record = _install_guest(conn, looking_glass=False)
     view = evaluate(direct, direct_record, STATE_RUNNING, True, live_guest=live)
     assert view.display_hint is None
-
-
-def test_bluevm_provisioning_has_emulated_display():
-    """gui-13: the console has a picture with any video device but "none" """
-    conn = wizard_conn()
-    vga = "<video><model type='vga'/></video>"
-    none = "<video><model type='none'/></video>"
-    qxl = "<video><model type='qxl'/></video>"
-    for devices, expected in (
-        (vga, True),
-        (none, False),
-        (none + qxl, True),
-        (none + none, False),
-        ("", False),
-    ):
-        assert has_emulated_display(_mini_guest(conn, devices)) is expected, devices
 
 
 def test_bluevm_provisioning_console_after_start():
@@ -5616,8 +5601,8 @@ def test_bluevm_provisioning_start_confirmation():
     [recovery] = [line for line in confirmation.details if "virsh" in line]
     assert recovery == (
         "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, "
-        "and run 'virsh -c qemu:///system destroy win11-nvidia'. Write it down before the first "
-        "start."
+        "and run 'sudo virsh -c qemu:///system destroy win11-nvidia'. Write it down before the "
+        "first start."
     )
     assert "The host keeps" not in _all_text(start_confirmation(guest, None, gate))
 
@@ -5627,7 +5612,7 @@ def test_bluevm_provisioning_start_confirmation():
     assert confirmation.checkbox_required
     assert "keeps its own display, disks and input" in confirmation.checkbox
     assert (
-        "If the remote host stops responding, use that host's own console and run 'virsh -c "
+        "If the remote host stops responding, use that host's own console and run 'sudo virsh -c "
         "qemu:///system destroy win11-nvidia' there. Write it down before the first start."
     ) in confirmation.details
 
@@ -5663,8 +5648,8 @@ def test_bluevm_provisioning_start_confirmation():
 def test_bluevm_provisioning_start_confirmation_name(name, typed):
     """gui-6: the command has the name of the VM, or the UUID where virsh could misread it"""
     for variant, command in (
-        (VARIANT_MAIN, "'virsh -c qemu:///system destroy %s'"),
-        (VARIANT_REMOTE, "'virsh -c qemu:///system destroy %s' there"),
+        (VARIANT_MAIN, "'sudo virsh -c qemu:///system destroy %s'"),
+        (VARIANT_REMOTE, "'sudo virsh -c qemu:///system destroy %s' there"),
     ):
         guest, _record = _install_guest(wizard_conn(variant))
         guest.name = name
