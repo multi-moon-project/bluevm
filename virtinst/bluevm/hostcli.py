@@ -401,18 +401,27 @@ def _not_authorized(error):
         libvirt.VIR_ERR_AUTH_CANCELLED,
         libvirt.VIR_ERR_AUTH_FAILED,
         libvirt.VIR_ERR_AUTH_UNAVAILABLE,
+        # libvirt waits 30 s for the answer of polkit, also while it asks
+        libvirt.VIR_ERR_DBUS_SERVICE,
     )
 
 
-def _libvirt_error(error):
+def _libvirt_error(error, password=False):
+    """The result without libvirt, which may have asked a user for a ``password``"""
     detail = printable(str(error)) or _("Could not connect to %s.") % hostrun.SYSTEM_URI
-    if isinstance(error, hostrun.LibvirtTimeout):
+    if isinstance(error, hostrun.LibvirtTimeout) and password:
+        advice = _(
+            "If the desktop asked for the password of an administrator, enter it within 30 "
+            "seconds, or run 'sudo bluevm-host check'. If it did not ask, libvirt is busy; a VM "
+            "may be starting. Try again later."
+        )
+    elif isinstance(error, hostrun.LibvirtTimeout):
         # libvirt is there: it answers no list while a VM start waits for its hook
         advice = _("libvirt is busy; a VM may be starting. Try again later.")
     elif _not_authorized(error):
         advice = _(
-            "This check asks libvirt, which asks for the password of an administrator. Enter it, "
-            "or run 'sudo bluevm-host check'."
+            "This check asks libvirt, which asks for the password of an administrator. Enter it "
+            "within 30 seconds, or run 'sudo bluevm-host check'."
         )
     else:
         advice = _(
@@ -478,7 +487,7 @@ def collect_check_results(env, setup_only=False):
         except Exception as e:
             # Unreachable, or too slow: no further libvirt call in this run
             log.debug("libvirt is not usable", exc_info=True)
-            results = [_libvirt_error(e)]
+            results = [_libvirt_error(e, password=conn is None and not env.privileged)]
             conn = None
     return results + run_providers(env, conn)
 

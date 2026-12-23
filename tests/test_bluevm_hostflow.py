@@ -38,7 +38,7 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcli, hostrun, txn, vfio
+from virtinst.bluevm import hostcli, hostrun, profile, txn, vfio, wizard
 
 RTX = fakes.SysfsBuilder.RTX
 AUDIO = fakes.SysfsBuilder.RTX_AUDIO
@@ -54,7 +54,6 @@ INCOMPLETE = hostcli.EXIT_RESTORE_INCOMPLETE
 REFUSED = hostcli.EXIT_REFUSED
 NEEDS_ROOT = hostcli.EXIT_NEEDS_ROOT
 PLAN_CHANGED = hostcli.EXIT_PLAN_CHANGED
-BUSY = hostcli.EXIT_BUSY
 
 PAGE_KIB = 2048
 COMPAREDIR = os.path.join(utils.DATADIR, "bluevm", "compare")
@@ -330,13 +329,33 @@ class VMs:
         """virsh create: the same for a VM without a definition"""
         return self._start(xml, lambda: self.conn.createXML(xml, 0))
 
+    def create_together(self, *xmls):
+        """
+        "virsh create" of several VMs at the same time. The hook prepares the
+        host for all of them before any has its pages, and the last one gets
+        them first.
+        """
+        errors = []
+        for xml, prepared in reversed([(xml, self._prepare(xml)) for xml in xmls]):
+            create = functools.partial(self.conn.createXML, xml, 0)
+            errors.append(self._launch(xml, create, prepared))
+        return errors[::-1]
+
     def _start(self, xml, create):
+        return self._launch(xml, create, self._prepare(xml))
+
+    def _prepare(self, xml):
+        """The start up to the answer of the hook, which is its (exit status, message)"""
+        return self.hook(xml, ET.fromstring(xml).findtext("name"), "prepare", "begin", "-")
+
+    def _launch(self, xml, create, prepared):
+        """The rest of the start, until QEMU runs"""
         domain = ET.fromstring(xml)
         name = domain.findtext("name")
         pages = int(domain.findtext("memory")) // PAGE_KIB
         if domain.find("memoryBacking/hugepages") is None:
             pages = 0
-        code, error = self.hook(xml, name, "prepare", "begin", "-")
+        code, error = prepared
         if code == 0:
             error = self._device_error(domain)
         if not error:
@@ -566,6 +585,13 @@ GIB_KIB = 1 << 20
 # MemAvailable of the real PC when part A was run, with many programs open
 BUSY_KIB = 18303260
 VM = "win11"
+# What the real libvirt adds to its <os> when the VM is defined
+FIRMWARE = (
+    "<loader readonly='yes' secure='yes' type='pflash' format='qcow2'>"
+    "/usr/share/edk2/ovmf/OVMF_CODE_4M.secboot.qcow2</loader>"
+    "<nvram template='/usr/share/edk2/ovmf/OVMF_VARS_4M.secboot.qcow2' templateFormat='qcow2' "
+    "format='qcow2'>/var/lib/libvirt/qemu/nvram/%s_VARS.qcow2</nvram>"
+) % VM
 DRILL = "bluevm-drill-do-not-start"
 HOST_DRIVERS = ["nouveau", "snd_hda_intel"]
 DESIGN = os.path.join(utils.TOPDIR, "docs", "rancangan", "FASE4-BLUEVM-HOST.md")
@@ -581,6 +607,15 @@ class PC(Host):
     def __init__(self, path, **kwargs):
         super().__init__(path, fakes.B550, fakes.b550_env, fakes.b550_connect())
         self.build.pc(**kwargs)
+        # Where section 14 has the exit statuses that exit_after() gave
+        self.named = set()
+
+    def exit_after(self, words):
+        """The exit status that section 14 names right after ``words``"""
+        pattern = re.escape(words) + r" \(?exits? ([0-9]+)"
+        [found] = re.finditer(pattern, _checklist())
+        self.named.add(found.start(1))
+        return int(found.group(1))
 
     def boot(self, entry=None, typed=""):
         """
@@ -615,14 +650,20 @@ class PC(Host):
         self.run("install-hooks", "--yes")
 
     def add_vm(self):
-        """The VM that the wizard makes, with the balanced profile"""
+        """
+        The VM that the wizard makes, with the balanced profile and the
+        largest shared memory that Looking Glass can get there
+        """
         with open(os.path.join(COMPAREDIR, "wizard-install.xml"), encoding="utf-8") as f:
             xml = f.read()
+        shmem = max(profile.looking_glass_shmem_mib(*size) for size in wizard.LG_RESOLUTIONS)
         for old, new in (
             ('<domain type="kvm">', '<domain type="test">'),
             ("<name>win11-nvidia<", "<name>%s<" % VM),
             (">%d<" % (24 * GIB_KIB), ">%d<" % (16 * GIB_KIB)),
             ('profile="default"', 'profile="balanced"'),
+            ('<size unit="M">32<', '<size unit="M">%d<' % shmem),
+            ("</os>", FIRMWARE + "</os>"),
         ):
             assert old in xml
             xml = xml.replace(old, new)
@@ -666,13 +707,17 @@ class PC(Host):
         for tag in ("memory", "currentMemory"):
             domain.find(tag).text = str(gib * GIB_KIB)
         del domain.find("os").attrib["firmware"]
-        _drop(domain.find("os"), "firmware", "loader", "nvram")
-        _drop(domain.find("devices"), "disk", "hostdev", "interface", "filesystem", "shmem", "tpm")
+        firmware = _to_remove("remove the `firmware` attribute and the")
+        devices = _to_remove("- remove every")
+        _drop(domain.find("os"), *firmware)
+        _drop(domain.find("devices"), *devices)
         if plain:
-            _drop(domain, "metadata", "memoryBacking")
+            _drop(domain, *_to_remove("and also remove"))
         xml = ET.tostring(domain, encoding="unicode")
         left = re.search("`grep -nE '([^']+)' <copy>` must print nothing", _checklist()).group(1)
         assert re.findall(left, xml) == []
+        # It finds whatever the owner forgets to remove
+        assert [tag for tag in firmware + devices if not re.search(left, "<%s>" % tag)] == []
         return xml.replace("</devices>", device + "</devices>")
 
     def fedora_ssd(self):
@@ -739,6 +784,12 @@ def _checklist():
         return re.search(r"(?ms)^## 14\. .*?(?=^## )", f.read()).group(0)
 
 
+def _to_remove(words):
+    """The XML elements that section 14 lists right after ``words``"""
+    [listed] = re.findall(re.escape(words) + "((?:(?:,| and)? `<[a-zA-Z]+>`)+)", _checklist())
+    return re.findall("<([a-zA-Z]+)>", listed)
+
+
 def _says(output, *texts):
     """A command says the ``texts``, and section 14 quotes them"""
     for text in texts:
@@ -749,8 +800,9 @@ def _says(output, *texts):
 def _part_a(pc):
     """Step 11, and what the installation after part A says"""
     checkout = pc.checkout()
-    assert pc.check(ERRORS, user=True, **checkout).actions() == {BINDING: "setup-vfio"}
-    check = pc.check(ERRORS, **checkout)
+    both = pc.exit_after("Both")
+    assert pc.check(both, user=True, **checkout).actions() == {BINDING: "setup-vfio"}
+    check = pc.check(both, **checkout)
     _says(check.text, "Running as root from", "which is not owned by root")
     assert check.actions() == {BINDING: "setup-vfio", "hook": "install-hooks"}
     assert check.found("host-devices")[0]["detail"].splitlines() == [
@@ -812,7 +864,7 @@ def _part_c(pc):
     _not_bound(pc, ["nouveau", VFIO], "The rescue entry was started")
     # The default entry is another one now, as if the menu had saved the choice
     pc.build.default_entry("rescue")
-    assert "After a normal restart %s stays with its host driver" % RTX in pc.check(ERRORS).text
+    _says(pc.check(ERRORS).text, "After a normal restart", "stays with its host driver")
     pc.build.default_entry(KERNEL)
     assert "After a normal restart" not in pc.check(ERRORS).text
     pc.reboot()
@@ -839,7 +891,8 @@ def _assert_bound(pc):
     assert pc.nodes() == ["card0", "renderD128"]
     # Before part D the missing hook is the only thing that is left to do
     problems = [] if os.path.exists(pc.local(HOOK)) else [("hook", "warning")]
-    for check in (pc.check(user=True), pc.check(WARNINGS if problems else 0)):
+    wanted = pc.exit_after("it still") if problems else 0
+    for check in (pc.check(user=True), pc.check(wanted)):
         assert check.status(BINDING) == ["ok", "info"]
         _says(check.text, "The rescue entry is the fallback")
     assert check.problems() == problems
@@ -893,13 +946,16 @@ def _part_d(pc):
     # 6
     plain = "bluevm-drill-plain"
     lines = len(pc.vms.journal)
-    assert pc.vms.create(pc.drill(plain, 2, plain=True)) is None
+    copy = pc.drill(plain, 2, plain=True)
+    ignored = pc.exit_after("the hook ignores the domain and")
+    assert pc.vms.hook(copy, plain, "prepare", "begin", "-") == (ignored, "")
+    assert pc.vms.create(copy) is None
     assert (pc.pool(), pc.ledgers(), len(pc.vms.journal)) == (0, [], lines)
     pc.vms.destroy(plain)
 
     # 7
     _assert_ready(pc)
-    assert "Needs root to check: /etc/libvirt/hooks." in pc.check(user=True).text
+    _says(pc.check(user=True).text, "Needs root to check: /etc/libvirt/hooks.")
 
 
 def _assert_ready(pc):
@@ -922,7 +978,8 @@ def _assert_ready(pc):
 def _part_e(pc):
     # 1, and with the least memory that part D names for a start
     pc.build.meminfo(pc.build.MEMORY_KIB, BUSY_KIB)
-    assert "needs 16.0 GiB of free memory" in pc.vms.start(VM)
+    assert pc.vms.start(VM)
+    _says(pc.vms.journal[-2], "low-memory")
     assert (pc.pool(), pc.ledgers()) == (0, [])
     enough = re.search("when it shows less than ([0-9]+) kB", _checklist()).group(1)
     pc.build.meminfo(pc.build.MEMORY_KIB, int(enough))
@@ -938,7 +995,8 @@ def _part_e(pc):
 
     # 3
     names = ["bluevm-drill-a", "bluevm-drill-b"]
-    assert [pc.vms.create(pc.drill(name, 4)) for name in names] == [None, None]
+    copies = [pc.drill(name, 4) for name in names]
+    assert pc.vms.create_together(*copies) == [None, None]
     pages = [(pc.pool(), len(pc.ledgers()))]
     for name in names:
         pc.vms.destroy(name)
@@ -977,21 +1035,27 @@ def _signals(pc):
     """Step 5: setup-vfio is cancelled twice while dracut runs, and then killed"""
     pc.run("remove-vfio", answer="y")
     before = pc.tree()
+    restored = pc.exit_after("then the change is restored;")
     for signum in (signal.SIGINT, signal.SIGHUP):
         cancel = DuringDracut(lambda env, signum=signum: setattr(env, "cancel", signum))
-        out = pc.run("setup-vfio", wanted=RESTORED, answer="y", faults=cancel)
+        out = pc.run("setup-vfio", wanted=restored, answer="y", faults=cancel)
         assert _cancelled_by(signum) in out
         assert pc.tree() == before
     assert len(pc.transactions("setup-vfio", "failed-restored")) == 2
 
     orphan = Orphan(pc)
-    pc.run("setup-vfio", wanted=REFUSED, answer="y")
+    refused = pc.exit_after("a second `setup-vfio` is refused with")
+    pc.run("setup-vfio", wanted=refused, answer="y")
     pc.seams["monotonic"].slept.clear()
-    pc.run("rollback", "--last", wanted=BUSY, answer="y")
+    busy = pc.exit_after("`sudo bluevm-host rollback --last`")
+    pc.run("rollback", "--last", wanted=busy, answer="y")
     assert sum(pc.seams["monotonic"].slept) == pytest.approx(30)
+    # test_bluevm_hostflow_killed has the rollback that ends like this
+    assert pc.exit_after("If this rollback") == PLAN_CHANGED
     orphan.end()
-    pc.run("setup-vfio", wanted=REFUSED, answer="y")
-    pc.run("rollback", "--last", answer="y")
+    refused = pc.exit_after("Afterwards `setup-vfio` is still refused")
+    pc.run("setup-vfio", wanted=refused, answer="y")
+    pc.run("rollback", "--last", wanted=pc.exit_after("If it"), answer="y")
     assert pc.tree() == before
     assert not [name for name in os.listdir(pc.local("/boot")) if name.endswith(".tmp")]
     _setup_again(pc)
@@ -1049,15 +1113,17 @@ def _guard(pc):
     storage = ("holds host storage", "host-storage")
     keyboard = ("carries a keyboard of the host", "host-input")
     refused = [
-        (_pci_device(address), *storage),
-        (_nvme_disk(address), *storage),
-        *((_block_disk(path), *storage) for path in disk + esp),
-        (_usb_device(pc.build.KEYBOARD_ID), *keyboard),
-        (_usb_device(pc.build.MOUSE_ID), *keyboard),
+        (_pci_device(address), "a PCI hostdev with `managed='no'` gives", *storage),
+        (_nvme_disk(address), "holds that address gives", *storage),
+        *((_block_disk(path), "a path from above, give", *storage) for path in disk + esp),
+        (_usb_device(pc.build.KEYBOARD_ID), "The USB keyboard as a hostdev gives", *keyboard),
+        # Section 14 says that the mouse does the same as this adapter
+        (_usb_device(pc.build.MOUSE_ID), "adapter as a USB hostdev gives", *keyboard),
     ]
-    for device, sentence, code in refused:
+    for device, words, sentence, code in refused:
         status, error = _by_hand(pc, pc.drill(DRILL, 2, device), "prepare", "begin", "-")
-        assert (status, pc.pool(), pc.ledgers()) == (1, 0, [])
+        wanted = pc.exit_after("%s `%s`," % (words, code))
+        assert (status, pc.pool(), pc.ledgers()) == (wanted, 0, [])
         _says(error, sentence)
         _says(pc.vms.journal[-1], code)
 
@@ -1068,7 +1134,9 @@ def _guard(pc):
     pc.vms.undefine(DRILL)
 
     joystick = pc.drill(DRILL, 2, _usb_device(pc.build.JOYSTICK_ID))
-    assert _by_hand(pc, joystick, "prepare", "begin", "-") == (0, "")
+    allowed = pc.exit_after("link in `/dev/input/by-path/` is allowed,")
+    assert pc.exit_after("If a device that must be refused gives") == allowed
+    assert _by_hand(pc, joystick, "prepare", "begin", "-") == (allowed, "")
     assert pc.pool() == 1024
     assert _by_hand(pc, joystick, "release", "end", "-") == (0, "")
     assert (pc.pool(), pc.ledgers()) == (0, [])
@@ -1092,17 +1160,19 @@ def _part_e8(pc):
     assert not os.path.exists(pc.local(_image()))
     # The records of part C that are not its business any more
     assert len(older) == 1
-    out = pc.run("rollback", older[0], wanted=REFUSED, answer="y")
+    refused = pc.exit_after("(from part C) is refused with")
+    out = pc.run("rollback", older[0], wanted=refused, answer="y")
     assert applied in out
-    refusals = pc.json("rollback", older[0], wanted=REFUSED)["plan"]["refusals"]
+    refusals = pc.json("rollback", older[0], wanted=refused)["plan"]["refusals"]
     _says(refusals[0]["code"], "later-transaction")
+    nothing = pc.exit_after('print "Nothing to do"')
     for txid in pc.transactions("setup-vfio", "rolled-back"):
-        _says(pc.run("rollback", txid, answer="y"), "Nothing to do")
+        _says(pc.run("rollback", txid, wanted=nothing, answer="y"), "Nothing to do")
     # "rollback --last" would take the hook away
     last = pc.json("rollback", "--last", "--dry-run")["plan"]
     assert last["changes"][0]["target"] == HOOK
 
-    out = pc.run("rollback", applied, answer="y")
+    out = pc.run("rollback", applied, wanted=pc.exit_after("with its TXID"), answer="y")
     assert "Skip %s (kernel removed since the change)" % KERNEL in out
     assert not any(pc.early(kver) for kver in UPDATES)
     _setup_again(pc)
@@ -1209,6 +1279,13 @@ def test_bluevm_hostflow_checklist(path):
     commands = _commands()
     assert {"sudo bluevm-host setup-vfio", "sudo %s --self-test" % HOOK} <= commands
     assert commands - pc.typed == set()
+    # Every exit status that section 14 names was the one of its command
+    left = [
+        _checklist()[found.start() - 60 : found.end()]
+        for found in re.finditer(r"\bexits? ([0-9]+)", _checklist())
+        if found.start(1) not in pc.named
+    ]
+    assert left == []
     # Only polkit asks for its password, so nobody can try this here
     assert re.findall("`(pkexec bluevm-host[^`]*)`", _checklist()) == ["pkexec bluevm-host check"]
 
@@ -1363,6 +1440,28 @@ def test_bluevm_hostflow_cancelled(path, command, signum):
     pc.run(command, answer="y")
     pc.reboot()
     assert pc.drivers() == ([VFIO, VFIO] if command == "setup-vfio" else HOST_DRIVERS)
+
+
+def test_bluevm_hostflow_cancelled_wait(path):
+    # libvirt gives install-hooks no answer, and the owner does not want to
+    # wait. "history" says at which step it ended, and the hook is gone again.
+    pc = PC(path)
+    before = pc.tree()
+    env = pc.env(answer="y")
+
+    def no_answer():
+        env.cancel = signal.SIGINT
+        raise ConnectionRefusedError("no answer")
+
+    env.connect = no_answer
+    out = "".join(pc.call(env, "install-hooks", wanted=RESTORED))
+    assert _cancelled_by(signal.SIGINT) in out
+    assert pc.tree() == before
+    history = pc.run("history", pc.newest("install-hooks", "failed-restored"))
+    assert re.findall(r"(?m)^\d\. .*: ([a-z]+)$", history) == ["undone"] * 3 + ["failed"]
+    # Nothing is in the way of the next one
+    pc.run("install-hooks", answer="y")
+    assert pc.check(ERRORS).status("hook") == ["ok"]
 
 
 def test_bluevm_hostflow_killed(path):
@@ -1649,7 +1748,7 @@ def test_bluevm_hostflow_pages(path):
     pc.build.meminfo(pc.build.MEMORY_KIB, 17 * GIB_KIB)
     out = pc.run("hugepages", "alloc", "--profile", "balanced", wanted=REFUSED, answer="y")
     assert "(low-memory)" in out
-    assert "needs 16.0 GiB of free memory" in pc.vms.start(VM)
+    assert pc.vms.start(VM)
     assert pc.vms.journal[-2].endswith("(low-memory)")
     assert (pc.pool(), pc.ledgers()) == (0, [])
 
@@ -1709,12 +1808,41 @@ def test_bluevm_hostflow_no_records(path, gone):
         assert "--abandon" not in out
 
 
-@pytest.mark.parametrize("reason", ["CANCELLED", "FAILED", "UNAVAILABLE"])
-def test_bluevm_hostflow_password(path, reason):
+def test_bluevm_hostflow_record_vanishes(path):
+    # A record that goes while it is read is a damaged one, not one that never
+    # was: its directory is still there
+    pc = PC(path)
+    pc.run("setup-vfio", "--yes")
+    env = pc.env()
+    read = env.writer.read
+
+    def gone(hostpath):
+        os.unlink(pc.local(hostpath))
+        return read(hostpath)
+
+    env.writer.read = gone
+    assert txn.TxStore(env).load(pc.newest("setup-vfio"))["state"] == "invalid"
+
+
+# What libvirt says when polkit does not let a user in, by its error code. The
+# last one comes when 30 s go by without an answer.
+NOT_LET_IN = {
+    "VIR_ERR_AUTH_CANCELLED": "authentication cancelled: user cancelled authentication process",
+    "VIR_ERR_AUTH_FAILED": "authentication failed: access denied by policy",
+    "VIR_ERR_AUTH_UNAVAILABLE": "authentication unavailable: no polkit agent available to "
+    "authenticate action 'org.libvirt.unix.manage'",
+    "VIR_ERR_DBUS_SERVICE": "error from service: Timeout was reached",
+}
+
+
+@pytest.mark.parametrize("code", list(NOT_LET_IN))
+def test_bluevm_hostflow_password(path, code):
     # Without sudo the desktop asks for a password, because the owner is not
-    # in the libvirt group. Nobody has to install libvirt when it gets none.
-    error = libvirt.libvirtError("no")
-    error.err = (getattr(libvirt, "VIR_ERR_AUTH_" + reason), 0, "no password", 0, "", *[None] * 4)
+    # in the libvirt group. Nobody has to install libvirt when it gets none,
+    # or gets it too late.
+    message = NOT_LET_IN[code]
+    error = libvirt.libvirtError(message)
+    error.err = (getattr(libvirt, code), 0, message, 0, "", *[None] * 4)
     pc = PC(path)
 
     def refuse():
@@ -1722,8 +1850,37 @@ def test_bluevm_hostflow_password(path, reason):
 
     check = pc.check(ERRORS, user=True, connect=refuse)
     assert check.status("libvirt") == ["error"]
+    if code == "VIR_ERR_DBUS_SERVICE":
+        _says(check.text, message)
     password, next_step = check.advice()
-    assert "or run 'sudo bluevm-host check'." in password
+    assert "Enter it within 30 seconds, or run 'sudo bluevm-host check'." in password
     assert "dnf install" not in check.text
     # The other checks do not need libvirt
     assert "sudo bluevm-host setup-vfio" in next_step
+
+
+def test_bluevm_hostflow_no_answer(path):
+    # libvirt answers nothing at all. Only a user is told about the password,
+    # and only at the connection: whoever has one needs no password any more.
+    pc = PC(path)
+
+    def second_call(fn, seconds):
+        # The connection is made, and the host checks take too long
+        if fn == pc.seams["connect"]:
+            return fn()
+        raise hostrun.LibvirtTimeout("no answer within %s s" % seconds)
+
+    advice = {}
+    for user in (True, False):
+        for name, deadline in (
+            ("connect", fakes.InlineDeadline(timeouts=2)),
+            ("lists", second_call),
+        ):
+            check = pc.check(ERRORS, user=user, call_with_deadline=deadline)
+            assert check.status("libvirt") == ["error"]
+            advice[user, name] = check.advice()[0]
+    busy = "libvirt is busy; a VM may be starting. Try again later."
+    password = advice.pop((True, "connect"))
+    assert set(advice.values()) == {busy}
+    assert "enter it within 30 seconds, or run 'sudo bluevm-host check'." in password
+    assert password.endswith("If it did not ask, " + busy)

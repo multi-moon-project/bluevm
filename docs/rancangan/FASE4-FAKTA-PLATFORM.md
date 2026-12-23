@@ -760,6 +760,12 @@ driverctl 0.121-3.fc45, gnome-boxes 50.0-8.fc45, sdubby 1.0-15.fc45. The referen
 - /usr/share/polkit-1/rules.d/50-libvirt.rules allows members to manage system libvirt without a password
   (`org.libvirt.unix.manage`).
 - Checked: both files on the reference PC (libvirt-daemon-common-12.6.0-2.fc45).
+- For everybody else polkit asks for a password, and libvirt waits 30 seconds for its answer. After that the call of
+  the client ends with VIR_ERR_DBUS_SERVICE, `error from service: Timeout was reached`, also when the password comes
+  later.
+- Checked (23 Dec 2026, libvirt-libs-12.6.0-2.fc45): `virPolkitCheckAuth()` on a private message bus whose polkit
+  never answers came back after 30.0 seconds with this error. The limit is a constant in the call, and virtqemud
+  hands the error on as it is (both read in the machine code). The dialog of GNOME was not tried.
 - Sources: https://gitlab.com/libvirt/libvirt/-/raw/master/libvirt.spec.in ,
   https://gitlab.com/libvirt/libvirt/-/raw/master/src/remote/libvirtd.rules
 
