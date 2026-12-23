@@ -19,10 +19,12 @@ no undo brings that back.
 docs/rancangan/FASE5-LOOKING-GLASS.md, section 6, has the design.
 """
 
+import errno
 import fnmatch
 import os
 import re
 import shlex
+import stat
 
 from . import hostcli
 from . import hostinspect
@@ -64,7 +66,7 @@ TMPFILES_DIRS = (
 _TOOL = "systemd-tmpfiles"
 _SHM_DIR = os.path.dirname(SHM_PATH)
 # The types of lines that also change everything below their path
-_RECURSIVE_TYPES = frozenset("AHTZ")
+_RECURSIVE_TYPES = frozenset("AHKTZ")
 _ESCAPE_RE = re.compile(r"\\x([0-9a-fA-F]{2})")
 _BRACES_RE = re.compile(r"\{([^{}]*)\}")
 
@@ -100,7 +102,8 @@ def _facts_text(facts, owner=None, group=None):
         printable(facts.label or _("none")),
     )
     if facts.nlink > 1:
-        text += ", " + _("%(count)d names") % {"count": facts.nlink}
+        names = ngettext("%(count)d name", "%(count)d names", facts.nlink)
+        text += ", " + names % {"count": facts.nlink}
     if facts.has_acl:
         text += ", " + _("an access control list")
     return text
@@ -148,16 +151,26 @@ def _no_state():
     return txn.RecordInvalid(_("a step does not say what was there before."))
 
 
+def _valid_state(state):
+    """True for what _state() gives"""
+    if not isinstance(state, dict) or not isinstance(state.get("exists"), bool):
+        return False
+    if not state["exists"]:
+        return True
+    numbers = [state.get(name) for name in ("mode", "uid", "gid", "size", "links")]
+    return (
+        state.get("ftype") in ("file", "other")
+        and all(isinstance(each, int) and not isinstance(each, bool) for each in numbers)
+        and isinstance(state.get("acl"), bool)
+        # None is a file without a label
+        and isinstance(state.get("label", 0), (str, type(None)))
+    )
+
+
 def _loaded_state(data, name):
     """What _state() gave for the field ``name`` of a step's JSON, or None"""
     state = data.get(name)
-    if state is None:
-        return None
-    valid = isinstance(state, dict) and isinstance(state.get("exists"), bool)
-    if valid and state["exists"]:
-        valid = state.get("ftype") in ("file", "other")
-        valid = valid and isinstance(state.get("label"), (str, type(None)))
-    if not valid:
+    if state is not None and not _valid_state(state):
         raise _no_state()
     return state
 
@@ -195,12 +208,14 @@ def _own_lines(env, text=None):
 class SharedMemoryStep(txn.Step):
     """
     Put a new shared memory file in the place of the one that is there, and
-    let systemd prepare it with the lines in TMPFILES_CONF.
+    let systemd prepare it with the lines in TMPFILES_CONF. With ``keep``
+    the file is prepared already and stays as it is: then the step is only
+    there for the undo.
 
-    Its undo comes after those of the other steps, because those lines
-    decide. Without them the file goes. When they are still there, because
-    this transaction did not write them, it is made again from them. A file
-    that a program has open stays: a running VM would lose its picture.
+    The undo comes after those of the other steps, because the lines decide.
+    Without them the file goes. When there are lines from before this
+    transaction, it is made again from them. A file that a program has open
+    stays: a running VM would lose its picture.
 
     What others did to the file is never drift: QEMU changes its size, and a
     restart takes it away. Only a file that cannot be examined is in the way
@@ -210,8 +225,9 @@ class SharedMemoryStep(txn.Step):
     kind = "shared-memory"
     derived = True
 
-    def __init__(self):
+    def __init__(self, keep=False):
         super().__init__()
+        self.keep = keep
         # True for a step of a record. The computer may have been started
         # since that was written.
         self.from_record = False
@@ -222,8 +238,9 @@ class SharedMemoryStep(txn.Step):
 
     def is_started(self):
         """
-        Also after a crash that came between the lines and this step: a
-        restart has made the file from them
+        In a record also when the step of the lines is. After a crash
+        between the two, a restart has made the file from them. And without
+        them a file that this step kept has to go too.
         """
         lines = [step for step in self.transaction.steps if step.target == TMPFILES_CONF]
         return super().is_started() or (
@@ -247,6 +264,8 @@ class SharedMemoryStep(txn.Step):
             "label": SHM_LABEL,
             "before": before,
         }
+        if self.keep:
+            return self._line("ensure", params, _("Keep %(path)s, which is prepared already"))
         if facts.exists:
             summary = _("Remove %(path)s and make it anew, empty")
         else:
@@ -263,12 +282,23 @@ class SharedMemoryStep(txn.Step):
 
     def apply(self, env, txdir):
         self.untouched = True
+        if self.keep:
+            facts = _known_facts(env)
+            if self._wrong(env, facts):
+                raise txn.StepFailed(self._changed_text(SHM_PATH))
+            self.after = _state(facts)
+            return
         if not _own_lines(env, TMPFILES_TEXT):
             raise txn.StepFailed(self._changed_text(TMPFILES_CONF))
         # First, so that a missing tool leaves the old file
         tool = hostrun.resolve_tool(env, _TOOL)
-        with self._changing():
-            made = env.writer.make_shared_memory()
+        try:
+            with self._changing():
+                made = env.writer.make_shared_memory()
+        except HostWriteError as e:
+            if e.errno != errno.EEXIST:
+                raise
+            raise txn.StepFailed("%s %s" % (e, _("Run the command again."))) from e
         facts = self._prepare(env, tool, made)
         self.after = _state(facts)
         if facts.size or self._wrong(env, facts):
@@ -328,6 +358,20 @@ class SharedMemoryStep(txn.Step):
                 return before.exists and trusted
         return _own_lines(env)
 
+    def _got_to(self, env, facts):
+        """
+        False when the file, which is not prepared, is still the one from
+        before the change
+        """
+        if facts.exists and _state(facts) == self.before:
+            return False
+        # A step that kept the file is untouched too, but it has an "after"
+        if self.before is not None and (self.after is not None or not self.untouched):
+            return True
+        # An undo that was killed while it made the file again leaves this
+        # one, which only root can open
+        return (facts.uid, facts.mode, facts.size) == (env.trusted_uid, 0o600, 0)
+
     def _fate(self, env, lines):
         """
         (what the undo does with the file, the Holders of it): "keep",
@@ -336,10 +380,8 @@ class SharedMemoryStep(txn.Step):
         is there then.
         """
         facts = _known_facts(env)
-        if facts.exists and _state(facts) == self.before:
-            return "same", []
-        if (self.before is None or self.untouched) and self._wrong(env, facts):
-            # Not made from the lines either: see is_started()
+        # A prepared one is made from the lines, whoever did it: see is_started()
+        if self._wrong(env, facts) and not self._got_to(env, facts):
             return "same", []
         if facts.exists and not facts.is_regular:
             return "keep", []
@@ -359,7 +401,8 @@ class SharedMemoryStep(txn.Step):
             notes.append(text if lines else text + " " + _("It disappears at the next restart."))
         elif fate == "keep":
             notes.append(_not_a_file_text() + " " + _("It is left as it is."))
-        if fate != "same" and self.before is not None and self.before["exists"]:
+        stays = fate == "same" or (fate == "keep" and self.untouched)
+        if not stays and self.before is not None and self.before["exists"]:
             text = _("The earlier content of %(path)s does not come back.")
             notes.append(text % {"path": SHM_PATH})
         return notes
@@ -392,19 +435,30 @@ class SharedMemoryStep(txn.Step):
 
     def _make_again(self, env):
         """
-        Prepare a new file as the next restart would. Without one QEMU makes
-        its own, so a failure leaves no file and is no problem of the undo.
+        Prepare a new file as the next restart would. A failure leaves no
+        file, and then QEMU makes its own. So it is no problem of the undo,
+        and neither is an old file that nobody can remove now. Only a new
+        one that stays without being prepared is: no VM can use it.
         """
+        made = None
         try:
             made = env.writer.make_shared_memory()
             self._prepare(env, hostrun.resolve_tool(env, _TOOL), made)
         except Exception as e:
             log.info("%s was not made again: %s", SHM_PATH, e, exc_info=True)
-            env.writer.remove_shared_memory()
             text = _(
                 "%(path)s could not be made again; systemd tries it at the next restart too: "
                 "%(error)s"
             )
+            try:
+                env.writer.remove_shared_memory()
+            except (HostWriteError, OSError):
+                if made is not None:
+                    raise
+                text = _(
+                    "%(path)s could not be made again and stays as it is until the next restart: "
+                    "%(error)s"
+                )
             self.messages.append(text % {"path": SHM_PATH, "error": e})
 
     def verify_undone(self, env):
@@ -466,24 +520,28 @@ class SharedMemoryStep(txn.Step):
 def _directories(env):
     """
     (TMPFILES_DIR is there, why bluevm-host cannot write where it has to, as
-    HostWriteErrors)
+    HostWriteErrors, the directories that this user cannot open)
     """
-    there, problems = True, []
-    try:
-        os.close(hostwrite.open_trusted_dir(env, TMPFILES_DIR))
-    except HostWriteError as e:
-        if (e.reason, e.hostpath) == ("missing", TMPFILES_DIR):
-            there = False
-        else:
-            problems.append(e)
-    except PermissionError as e:
-        # Then this user cannot see what is in it either
-        log.info("Could not open %s: %s", TMPFILES_DIR, e)
-    try:
-        os.close(hostwrite.open_sticky_dir(env, _SHM_DIR))
-    except HostWriteError as e:
-        problems.append(e)
-    return there, problems
+    there, problems, closed = True, [], []
+    for path, open_dir in (
+        (TMPFILES_DIR, hostwrite.open_trusted_dir),
+        (_SHM_DIR, hostwrite.open_sticky_dir),
+    ):
+        try:
+            env.hostfs.check_access(path, "list")
+            os.close(open_dir(env, path))
+        except PermissionError as e:
+            if env.privileged:
+                raise
+            log.info("Could not open %s: %s", path, e)
+            closed.append(path)
+        except HostWriteError as e:
+            if (e.reason, e.hostpath) == ("missing", TMPFILES_DIR):
+                there = False
+            elif str(e) not in map(str, problems):
+                # The way to both begins at the same directory
+                problems.append(e)
+    return there, problems, closed
 
 
 def _alternatives(pattern):
@@ -542,8 +600,10 @@ class OtherLines:
         files = {}
         for directory in TMPFILES_DIRS:
             for name in self._names(hostfs, directory):
-                if name.endswith(".conf") and not name.startswith("."):
-                    files.setdefault(name, directory + "/" + name)
+                path = directory + "/" + name
+                usual = name.endswith(".conf") and not name.startswith(".")
+                if usual and self._counts(hostfs, path):
+                    files.setdefault(name, path)
         first = files.pop(os.path.basename(TMPFILES_CONF), TMPFILES_CONF)
         if os.path.dirname(first) in TMPFILES_DIRS[: TMPFILES_DIRS.index(TMPFILES_DIR)]:
             self.replacing = first
@@ -566,6 +626,22 @@ class OtherLines:
             self.unreadable.append(directory)
             return []
 
+    @staticmethod
+    def _counts(hostfs, path):
+        """
+        False when systemd passes over ``path``, as over a directory and a
+        link to nothing. Then a file with the same name in a later directory
+        counts. A link to /dev/null switches that one off.
+        """
+        try:
+            mode = hostfs.lstat(hostfs.resolve(path)).st_mode
+        except FileNotFoundError:
+            return False
+        except (OSError, ValueError):
+            # Then it cannot be read either
+            return True
+        return stat.S_ISREG(mode) or stat.S_ISCHR(mode)
+
 
 class SetupFacts:
     """
@@ -573,19 +649,21 @@ class SetupFacts:
 
     privileged: this run is root. container: a refusal or None.
     has_dir: TMPFILES_DIR is there. unsafe: why bluevm-host cannot write
-    where it has to, as HostWriteErrors. config: the vfio.ConfigFile of
-    TMPFILES_CONF. others: the OtherLines. uid, gid: the ids that the shared
-    memory file gets, None when there is no such account. selinux:
-    hostinspect.selinux_state(). shm: the ShmFacts of the file. owner,
-    group: names for its ids, or None. holders: who has it open, None
+    where it has to, as HostWriteErrors. closed: the directories that this
+    user cannot open. config: the vfio.ConfigFile of TMPFILES_CONF. hidden:
+    only root can read that file. others: the OtherLines. uid, gid: the ids
+    that the shared memory file gets, None when there is no such account.
+    selinux: hostinspect.selinux_state(). shm: the ShmFacts of the file.
+    owner, group: names for its ids, or None. holders: who has it open, None
     without root. no_tool: why systemd-tmpfiles cannot run, or None.
     """
 
     def __init__(self, env):
         self.privileged = env.privileged
         self.container = txn.container_refusal(env)
-        self.has_dir, self.unsafe = _directories(env)
+        self.has_dir, self.unsafe, self.closed = _directories(env)
         self.config = vfio.read_config(env, TMPFILES_CONF)
+        self.hidden = self.config.denied and not env.privileged
         self.others = OtherLines(env.hostfs)
         self.uid, self.gid = _file_ids(env)
         self.selinux = hostinspect.selinux_state(env.hostfs)
@@ -677,7 +755,7 @@ def _lines_refusals(facts):
     refusals = []
     # What an unsafe directory holds does not say much
     unsafe = any(TMPFILES_CONF.startswith(error.hostpath) for error in facts.unsafe)
-    if facts.config.problem is not None and not unsafe:
+    if facts.config.problem is not None and not facts.hidden and not unsafe:
         advice = _("Look at the file, and move it away if it is not needed.")
         refusals.append(txn.Refusal("foreign-file", facts.config.problem, advice))
     if facts.others.replacing is not None:
@@ -720,11 +798,15 @@ def _file_refusals(facts):
     return refusals
 
 
-def _root_notes(facts, prepare):
-    """What only root can check"""
-    what = []
-    if facts.others.unreadable and not facts.privileged:
-        what.append(_("the lines for systemd in %s") % ", ".join(facts.others.unreadable))
+def _unknown_notes(facts, prepare):
+    """What this run could not check"""
+    unread = facts.others.unreadable + ([TMPFILES_CONF] if facts.hidden else [])
+    if facts.privileged:
+        text = _("The lines for systemd in %s cannot be read and were not checked.")
+        return [text % ", ".join(unread)] if unread else []
+    what = [_("the directory %s") % path for path in facts.closed]
+    if unread:
+        what.append(_("the lines for systemd in %s") % ", ".join(unread))
     if prepare and facts.shm.exists and facts.holders is None:
         what.append(_("which programs have %s open") % SHM_PATH)
     return [_("Needs root to check: %(what)s.") % {"what": each} for each in what]
@@ -754,10 +836,11 @@ def plan_setup(facts, _args):
         changes.append(steps[-1].change(facts.config.data))
         backup_bytes = len(facts.config.data or b"")
     prepare = not facts.prepared
-    if prepare:
-        steps.append(SharedMemoryStep())
+    if prepare or steps:
+        # What becomes of a prepared file depends on the lines: see its undo
+        steps.append(SharedMemoryStep(keep=not prepare))
         changes.append(steps[-1].change(facts.shm, facts.owner, facts.group))
-    unknown = _root_notes(facts, prepare)
+    unknown = _unknown_notes(facts, prepare)
     refusals = _host_refusals(facts) + _lines_refusals(facts)
     refusals += _file_refusals(facts) if prepare else []
     if refusals:

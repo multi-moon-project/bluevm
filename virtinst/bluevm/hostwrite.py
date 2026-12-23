@@ -1062,7 +1062,11 @@ class HostWriter:
             self._unlink_shared_memory(directory, path)
             self._point("create", path)
             with _os_errors(path):
-                fd = os.open(os.path.basename(path), _TEMP_FLAGS, 0o600, dir_fd=directory)
+                try:
+                    fd = os.open(os.path.basename(path), _TEMP_FLAGS, 0o600, dir_fd=directory)
+                except FileExistsError as e:
+                    text = _("Another program made %(path)s at the same moment.")
+                    raise HostWriteError(path, "io", text % {"path": path}, e.errno) from e
             try:
                 st = os.fstat(fd)
             finally:

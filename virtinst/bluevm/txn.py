@@ -2841,13 +2841,21 @@ def _later_refusals(record, others):
     return [Refusal("later-transaction", message, _("Roll back the later one first."))]
 
 
+def _drift_advice(tx):
+    """What to do when the rollback would undo changes by others"""
+    names = {"command": _abandon_command(tx.txid)}
+    remove = "remove-" + tx.record["operation"].partition("-")[2]
+    if remove not in hostcli.SUBCOMMANDS:
+        return _("Check the file, then run '%(command)s'.") % names
+    names["remove"] = "sudo bluevm-host " + remove
+    return _("Check the file, then run '%(command)s' or '%(remove)s'.") % names
+
+
 def _inverse_plan(env, tx):
     """The changes, notes and drift refusals of a rollback"""
     started = tx.started()
     refusals = []
-    advice = _("Check the file, then run '%(command)s' or the matching remove command.") % {
-        "command": _abandon_command(tx.txid)
-    }
+    advice = _drift_advice(tx)
     for step in started:
         for problem in step.drift(env):
             own = isinstance(problem, Refusal)

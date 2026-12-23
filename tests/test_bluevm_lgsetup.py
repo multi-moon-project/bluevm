@@ -16,6 +16,7 @@ The shared memory file of every test lies below a fake root, never in the
 # pylint: disable=use-implicit-booleaness-not-comparison
 
 import builtins
+import dataclasses
 import errno
 import json
 import os
@@ -73,6 +74,7 @@ WANTED = "owner qemu, group wheel, mode 0660, SELinux label " + LABEL
 AFTER = "After the change: " + WANTED
 IN_USE = "/dev/shm/looking-glass stays as it is, because it is in use: qemu-system-x86 (pid 4242)."
 DISAPPEARS = "It disappears at the next restart."
+KEEP = "Keep /dev/shm/looking-glass, which is prepared already"
 NOT_PREPARED = "systemd did not prepare /dev/shm/looking-glass as it should: "
 
 
@@ -90,6 +92,8 @@ def _build(root, selinux):
         build.mkdir(path)
     build.mkdir("/dev/shm", 0o1777)
     build.write("/dev/shm/other", b"of another program")
+    # Stands for the device, which only root could make
+    build.write("/dev/null", b"")
     build.write("/usr/lib/tmpfiles.d/x11.conf", "D! /tmp/.X11-unix 1777 root root 10d\n")
     build.write("/proc/1/comm", "systemd\n")
     for name in ("restorecon", "systemd-tmpfiles"):
@@ -250,6 +254,24 @@ def _qemus_file(host):
     host.shm.put(MARKER * 100, 0o644, label=QEMU_LABEL)
 
 
+def _without_lines(host):
+    """A prepared file and no lines, as a rollback leaves it to a running VM"""
+    host.shm.put(MARKER * 100, 0o660, label=LABEL)
+
+
+def _other_lines(host):
+    """A prepared file, and lines of blueVM that would make another one"""
+    host.build.write(CONF, OLDER)
+    _without_lines(host)
+
+
+def _deny(host, *paths):
+    """From now on ``host`` cannot read ``paths`` either: (path, kind) of a deny set"""
+    usual = () if host.env.privileged else hostrun.ROOT_ONLY_PATHS
+    xattrs = fakes.FakeXattrs(host.env)
+    host.env.hostfs = hostfs.HostFS(host.env.root, deny=[*usual, *paths], getxattr=xattrs)
+
+
 def _codes(plan):
     return [refusal["code"] for refusal in plan["refusals"]]
 
@@ -383,7 +405,10 @@ def test_bluevm_lgsetup_confirmation(hosts):
     host = hosts()
     start = host.tree()
     host.run(NAME, wanted=hostcli.EXIT_NOT_CONFIRMED)
-    host.both()[1].run(*RUN, wanted=hostcli.EXIT_NEEDS_ROOT)
+    obj = host.both()[1].json(*RUN, wanted=hostcli.EXIT_NEEDS_ROOT)
+    # The GUI has no button for it
+    command = "sudo bluevm-host setup-looking-glass --yes --json"
+    assert obj["error"]["message"] == "Needs root: run '%s'." % command
     assert host.tree() == start
     for answer, wanted in (("n", hostcli.EXIT_NOT_CONFIRMED), ("y", hostcli.EXIT_OK)):
         host = hosts(tty_answers=[answer])
@@ -418,33 +443,94 @@ def test_bluevm_lgsetup_plan_satisfied_any_size(hosts, size):
         (lambda host: os.chmod(host.path(CONF), 0o600), [(CONF_ID, "update")]),
         (lambda host: host.build.remove(CONF), [(CONF_ID, "create")]),
         (lambda host: host.build.remove(DIR), [(DIR_ID, "create"), (CONF_ID, "create")]),
-        (lambda host: host.build.remove(SHM), [(SHM_ID, "ensure")]),
-        (lambda host: os.chmod(host.path(SHM), 0o640), [(SHM_ID, "ensure")]),
-        (lambda host: os.chmod(host.path(SHM), 0o4660), [(SHM_ID, "ensure")]),
-        (lambda host: host.shm.set(label=QEMU_LABEL), [(SHM_ID, "ensure")]),
-        (lambda host: host.shm.set(label=LABEL + ":c1"), [(SHM_ID, "ensure")]),
-        (lambda host: host.shm.set(label=None), [(SHM_ID, "ensure")]),
-        (lambda host: host.shm.set(acl="an ACL"), [(SHM_ID, "ensure")]),
-        (
-            lambda host: os.link(host.path(SHM), host.path("/dev/shm/second-name")),
-            [(SHM_ID, "ensure")],
-        ),
-        (lambda host: host.env.nss.names.update(qemu=(1, 1)), [(SHM_ID, "ensure")]),
-        (lambda host: host.env.nss.groups.update(wheel=(1, [])), [(SHM_ID, "ensure")]),
+        (lambda host: host.build.remove(SHM), []),
+        (lambda host: os.chmod(host.path(SHM), 0o640), []),
+        (lambda host: os.chmod(host.path(SHM), 0o4660), []),
+        (lambda host: host.shm.set(label=QEMU_LABEL), []),
+        (lambda host: host.shm.set(label=LABEL + ":c1"), []),
+        (lambda host: host.shm.set(label=None), []),
+        (lambda host: host.shm.set(acl="an ACL"), []),
+        (lambda host: os.link(host.path(SHM), host.path("/dev/shm/second-name")), []),
+        (lambda host: host.env.nss.names.update(qemu=(1, 1)), []),
+        (lambda host: host.env.nss.groups.update(wheel=(1, [])), []),
     ],
 )
 def test_bluevm_lgsetup_plan_repairs(hosts, disturb, wanted):
-    # Whatever is not as section 6.5 says is put right, and nothing else
+    # Whatever is not as section 6.5 says is put right, and nothing else. A
+    # prepared file stays when only the lines are wrong. It is in the plan,
+    # because the rollback of the lines decides about it too.
     host = hosts()
     host.run(*RUN)
+    inode = host.inode()
     disturb(host)
-    assert _changes(host.plan()) == wanted
+    plan = host.plan()
+    assert _changes(plan) == [*wanted, (SHM_ID, "ensure")]
+    assert (plan["changes"][-1]["summary"] == KEEP) == bool(wanted)
     # The test cannot give a file to somebody else
     host.env.nss = fakes.FakeNSS()
     host.run(*RUN)
     assert (host.read(CONF), host.mode(CONF)) == (TEXT, 0o644)
     assert host.prepared()
+    if wanted:
+        assert host.inode() == inode
     assert _satisfied(host.plan())
+
+
+@pytest.mark.parametrize(
+    ("uid", "gid", "wanted"),
+    [(107, 10, True), (10, 107, False), (108, 10, False), (107, 108, False)],
+)
+def test_bluevm_lgsetup_owner_and_group(hosts, monkeypatch, uid, gid, wanted):
+    # The user id of qemu and the group id of wheel, not the group of qemu
+    # and not the two the wrong way round. All files of a test have the same
+    # owner, so the facts say another one.
+    host = hosts(_lines_only)
+    host.env.nss = fakes.FakeNSS(names={"qemu": (107, 108)}, groups={"wheel": (10, [])})
+    host.shm.put(mode=0o660, label=LABEL)
+    facts = dataclasses.replace(host.facts(), uid=uid, gid=gid)
+    monkeypatch.setattr(lgshm, "read_shm_facts", lambda _hostfs: facts)
+    assert _satisfied(host.plan()) == wanted
+    problems = lgsetup.SharedMemoryStep().verify_applied(host.env)
+    state = "owner %d, group %d, mode 0660, SELinux label %s." % (uid, gid, LABEL)
+    assert problems == ([] if wanted else [NOT_PREPARED + state])
+
+
+def test_bluevm_lgsetup_plan_keeps_a_prepared_file(hosts, monkeypatch):
+    # Only the lines are written, whoever uses the file. A run that fails
+    # leaves it too.
+    host = hosts(_without_lines)
+    host.open()
+    start, inode = host.tree(), host.inode()
+    plan = host.plan()
+    assert _changes(plan) == [(DIR_ID, "create"), (CONF_ID, "create"), (SHM_ID, "ensure")]
+    assert (plan["changes"][-1]["summary"], _details(plan)) == (KEEP, [])
+    assert plan["notes"] == [ADMINISTRATORS, NO_RESTART]
+    with monkeypatch.context() as patch:
+        patch.setattr(lgsetup.SharedMemoryStep, "verify_applied", lambda _step, _env: ["Wrong."])
+        assert host.fail() == ["The change failed: Wrong.", "The previous state was restored."]
+    assert (host.tree(), host.inode()) == (start, inode)
+    txid = host.apply()
+    assert (host.read(SHM), host.inode(), host.calls()) == (MARKER * 100, inode, [])
+    step = host.record(txid)["steps"][-1]
+    assert (step["status"], step["untouched"]) == ("applied", True)
+    assert step["before"] == step["after"]
+
+
+def test_bluevm_lgsetup_kept_file_changed_meanwhile(hosts, monkeypatch):
+    # The plan promised that the file stays, and it is not prepared any more
+    host = hosts(_without_lines)
+    real = lgsetup.SharedMemoryStep.snapshot
+
+    def snapshot(step, env, txdir):
+        real(step, env, txdir)
+        os.chmod(host.path(SHM), 0o666)
+
+    monkeypatch.setattr(lgsetup.SharedMemoryStep, "snapshot", snapshot)
+    assert host.fail() == [
+        "The change failed: %s was changed by another program." % SHM,
+        "The previous state was restored.",
+    ]
+    assert (host.read(CONF), host.read(SHM), host.mode(SHM)) == (None, MARKER * 100, 0o666)
 
 
 def test_bluevm_lgsetup_plan_shows_existing_file(hosts):
@@ -485,6 +571,17 @@ def test_bluevm_lgsetup_plan_shows_existing_file(hosts):
     assert "group %s," % group in _details(host.plan())[0]
     host.shm.set(label=None)
     assert _details(host.plan())[0].endswith("SELinux label none")
+
+
+def test_bluevm_lgsetup_count_of_names(hosts, monkeypatch):
+    # Some languages have several plural forms, and the number decides
+    plural = "<%d>"
+    monkeypatch.setattr(
+        builtins, "ngettext", lambda _one, many, count: plural % count + many, raising=False
+    )
+    host = hosts(_qemus_file)
+    os.link(host.path(SHM), host.path("/dev/shm/second-name"))
+    assert _details(host.plan())[0].endswith(", <2>2 names")
 
 
 @pytest.mark.parametrize("prepare", [None, _qemus_file, _older])
@@ -532,7 +629,7 @@ def test_bluevm_lgsetup_change_ids(hosts):
     # class has nothing else
     assert txn.OPERATION_CHANGE_IDS[NAME] == IDS
     found = set()
-    for prepare in (None, _with_dir, _older, _qemus_file):
+    for prepare in (None, _with_dir, _older, _qemus_file, _without_lines):
         host = hosts(prepare)
         ids = [change["id"] for change in host.plan()["changes"]]
         txid = host.apply()
@@ -727,6 +824,85 @@ def test_bluevm_lgsetup_refusal_table(hosts, code, prepare, message, advice):
         assert word not in texts
 
 
+def test_bluevm_lgsetup_refused_directories(hosts):
+    # Each of the two gets its refusal, and what is wrong above both only one
+    host = hosts(lambda host: host.build.mkdir(DIR, 0o775))
+    os.chmod(host.path("/dev/shm"), 0o777)
+    host.build.write(CONF, "f %s 0666 root root\n" % SHM)
+    for each in host.both():
+        assert _refusals(each.plan(wanted=REFUSED)) == [
+            (
+                "unsafe-path",
+                DIR + " is not safe to use: its group can write to it.",
+                DIRECTORIES,
+            ),
+            (
+                "unsafe-path",
+                "/dev/shm is not safe to use: every user can remove the files of others there.",
+                RESTART,
+            ),
+        ]
+    both = hosts().both()
+    os.chmod(both[0].env.root, 0o775)
+    for each in both:
+        refusals = _refusals(each.plan(wanted=REFUSED))
+        assert [refusal for refusal in refusals if refusal[0] == "unsafe-path"] == [
+            ("unsafe-path", "/ is not safe to use: its group can write to it.", DIRECTORIES)
+        ]
+
+
+def test_bluevm_lgsetup_closed_shm(hosts):
+    # Only root can open /dev/shm: that is no reason to refuse, and no error
+    host = hosts()
+    root, user = host.both()
+    _deny(user, ("/dev/shm", hostfs.DENY_LINK))
+    plan = user.plan()
+    assert plan["notes"][2:] == ["Needs root to check: the directory /dev/shm."]
+    assert not plan["complete_view"]
+    assert plan["digest"] == root.plan()["digest"]
+    # Root does not go on with a directory that it could not check
+    _deny(root, ("/dev/shm", hostfs.DENY_LINK))
+    start = host.tree()
+    code, _out, err = fakes.run_cli(root.env, RUN)
+    assert (code, "Permission denied: '/dev/shm'" in err) == (hostcli.EXIT_ERROR, True)
+    assert host.tree() == start
+
+
+def test_bluevm_lgsetup_closed_lines(hosts, monkeypatch):
+    # A normal user cannot read the lines, and root can go on
+    host = hosts(_with_dir)
+    root, user = host.both()
+    _deny(user, (DIR, hostfs.DENY_DIR))
+    plan = user.plan()
+    assert plan["notes"][2:] == [
+        "Needs root to check: the directory %s." % DIR,
+        "Needs root to check: the lines for systemd in %s, %s." % (DIR, CONF),
+    ]
+    assert not plan["complete_view"]
+    root.run(*RUN, "--expect-plan", plan["digest"])
+    # The lines of blueVM with a wrong mode: root sees that, so it asks again
+    os.chmod(host.path(CONF), 0o600)
+    _deny(user, (CONF, hostfs.DENY_FILE))
+    plan = user.plan()
+    assert plan["notes"][2:] == ["Needs root to check: the lines for systemd in %s." % CONF]
+    assert not plan["complete_view"]
+    root.run(*RUN, "--expect-plan", plan["digest"], wanted=hostcli.EXIT_PLAN_CHANGED)
+    root.run(*RUN)
+    assert (host.read(CONF), host.mode(CONF)) == (TEXT, 0o644)
+
+    # Nobody else can look for root, and root cannot help with a bad disk
+    def failing(_path):
+        raise OSError(errno.EIO, os.strerror(errno.EIO))
+
+    _deny(root, (CONF, hostfs.DENY_FILE))
+    _deny(user)
+    monkeypatch.setattr(user.env.hostfs, "read_bytes", failing)
+    for each in (root, user):
+        [(code, message, advice)] = _refusals(each.plan(wanted=REFUSED))
+        assert (code, advice) == ("foreign-file", LOOK)
+        assert message.startswith(CONF + " cannot be read: ")
+
+
 def test_bluevm_lgsetup_refused_in_use(hosts):
     # Only root can see it. The program is never harmed, nor its picture.
     host = hosts(_qemus_file)
@@ -764,14 +940,17 @@ def test_bluevm_lgsetup_refused_several(hosts):
         host.build.mkdir(SHM)
         host.build.remove(TOOL)
 
-    assert _codes(hosts(prepare).plan(wanted=REFUSED)) == [
-        "container",
-        "no-selinux",
-        "foreign-file",
-        "other-tmpfiles-entry",
-        "not-a-file",
-        "no-systemd-tmpfiles",
-    ]
+    for each, unknown in zip(hosts(prepare).both(), ([], [ROOT_OPEN])):
+        plan = each.plan(wanted=REFUSED)
+        assert _codes(plan) == [
+            "container",
+            "no-selinux",
+            "foreign-file",
+            "other-tmpfiles-entry",
+            "not-a-file",
+            "no-systemd-tmpfiles",
+        ]
+        assert (plan["notes"], plan["complete_view"]) == (unknown, not unknown)
     host = hosts(lambda host: host.shm.put(b"", 0o660, label=LABEL))
     host.build.remove(TOOL)
     host.run(*RUN)
@@ -865,6 +1044,7 @@ def _other(name, text):
         ("T /dev/shm - - - - user.a=b", True),
         ("H /dev/shm - - - - +C", True),
         ("A+ /dev/shm - - - - u:user:rw", True),
+        ("K+ /dev/shm - - - - cap_chown=ep", True),
         ("Z /dev/shm/looking-glass", True),
         ("Z /dev/shm/looking-glass/below", False),
         ("Z /dev/shm2", False),
@@ -875,6 +1055,7 @@ def _other(name, text):
         ("a /dev/shm - - - - u:user:rw", False),
         ("t /dev/shm - - - - user.a=b", False),
         ("h /dev/shm - - - - +C", False),
+        ("k /dev/shm - - - - cap_chown=ep", False),
         ("e /dev/shm - - - 10d", False),
         # No line about it
         ("# f /dev/shm/looking-glass 0660 user kvm -", False),
@@ -957,27 +1138,73 @@ def test_bluevm_lgsetup_other_tmpfiles_entry_text(hosts):
 
 
 def test_bluevm_lgsetup_other_tmpfiles_entry_unreadable(hosts):
-    # A normal user cannot read every file: said, and not in the digest
-    host = hosts(_other("/etc/tmpfiles.d/secret.conf", "d /run/secret\n"))
-    user = host.both()[1]
-    user.env.hostfs = hostfs.HostFS(
-        host.env.root,
-        deny=[
-            *hostrun.ROOT_ONLY_PATHS,
-            ("/etc/tmpfiles.d/secret.conf", hostfs.DENY_FILE),
-            ("/run/tmpfiles.d", hostfs.DENY_DIR),
-        ],
-        getxattr=fakes.FakeXattrs(host.env),
-    )
+    # A normal user cannot read every file, not even on every Fedora 45:
+    # said, and not in the digest
+    audit = "/usr/lib/tmpfiles.d/audit.conf"
+    host = hosts(_other(audit, "d /run/secret\n"))
+    host.build.symlink("/etc/tmpfiles.d/link.conf", "/srv/closed/link.conf")
+    host.build.write("/srv/closed/link.conf", "d /run/secret\n")
     host.build.mkdir("/run/tmpfiles.d")
+    root, user = host.both()
+    denied = [
+        (audit, hostfs.DENY_FILE),
+        ("/run/tmpfiles.d", hostfs.DENY_DIR),
+        ("/srv/closed", hostfs.DENY_DIR),
+    ]
+    places = "/run/tmpfiles.d, %s, /etc/tmpfiles.d/link.conf" % audit
+    _deny(user, *denied)
     plan = user.plan()
-    assert plan["notes"][-1] == (
-        "Needs root to check: the lines for systemd in /run/tmpfiles.d, "
-        "/etc/tmpfiles.d/secret.conf."
-    )
+    assert plan["notes"][2:] == ["Needs root to check: the lines for systemd in %s." % places]
     assert not plan["complete_view"]
-    assert plan["digest"] == host.plan()["digest"]
-    assert host.plan()["complete_view"]
+    assert plan["digest"] == root.plan()["digest"]
+    assert root.plan()["complete_view"]
+    # Nobody else can look for root, say on a damaged disk
+    _deny(root, *denied)
+    unread = "The lines for systemd in %s cannot be read and were not checked." % places
+    plan = root.plan()
+    assert (plan["notes"][2:], plan["complete_view"]) == ([unread], False)
+    root.run(*RUN)
+    assert root.run(*RUN) == "Nothing to do.\n" + unread + "\n"
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda host, path: host.build.mkdir(path),
+        lambda host, path: host.build.symlink(path, "/etc/tmpfiles.d"),
+        lambda host, path: host.build.symlink(path, "/etc/missing"),
+        lambda host, path: (host.build.mkdir(os.path.dirname(path)), os.mkfifo(host.path(path))),
+    ],
+)
+def test_bluevm_lgsetup_other_tmpfiles_entry_no_file(hosts, make):
+    # systemd passes over a name that leads to no file. It does not hide a
+    # file in a later directory, not even that of blueVM, and nobody has to
+    # read it.
+    host = hosts(lambda host: make(host, "/etc/tmpfiles.d/x.conf"))
+    make(host, "/run/tmpfiles.d/bluevm-looking-glass.conf")
+    for each in host.both():
+        plan = each.plan()
+        assert (plan["notes"], plan["complete_view"]) == ([ADMINISTRATORS, NO_RESTART], True)
+    host.build.write("/usr/lib/tmpfiles.d/x.conf", "f %s 0600 user user -\n" % SHM)
+    [refusal] = host.plan(wanted=REFUSED)["refusals"]
+    assert "/usr/lib/tmpfiles.d/x.conf, line 1" in refusal["message"]
+
+
+def test_bluevm_lgsetup_other_tmpfiles_entry_masked(hosts, monkeypatch):
+    # A link to the real /dev/null hides the file in a later directory
+    host = hosts(_other("/usr/lib/tmpfiles.d/x.conf", "f %s 0600 user user -\n" % SHM))
+    host.build.symlink("/etc/tmpfiles.d/x.conf", "/dev/null")
+    real = host.env.hostfs.lstat
+
+    def lstat(path):
+        st = real(path)
+        if path != "/dev/null":
+            return st
+        return os.stat_result((stat.S_IFCHR | 0o666, *st[1:]))
+
+    monkeypatch.setattr(host.env.hostfs, "lstat", lstat)
+    found = lgsetup.OtherLines(host.env.hostfs)
+    assert (found.lines, found.replacing, found.unreadable) == ([], None, [])
 
 
 ##############
@@ -1024,7 +1251,8 @@ def _spy(monkeypatch):
 
 def test_bluevm_lgsetup_never_reads_the_file(hosts, monkeypatch):
     # It can hold pictures of the Windows desktop
-    host, failing, kept = [hosts(prepare) for prepare in (_qemus_file, _upgraded, _lines_only)]
+    prepared = (_qemus_file, _upgraded, _lines_only, _without_lines)
+    host, failing, kept, ready = map(hosts, prepared)
     root, user = host.both()
     seen = _spy(monkeypatch)
     with open(host.path(SHM), "rb"):
@@ -1043,12 +1271,15 @@ def test_bluevm_lgsetup_never_reads_the_file(hosts, monkeypatch):
     kept.open()
     kept.undo(txid)
     assert os.path.exists(kept.path(SHM))
+    ready.undo(ready.apply())
     assert seen == []
 
 
 def test_bluevm_lgsetup_no_content_in_backups(hosts, tmp_path):
     log_path = str(tmp_path / "bluevm-host.log")
     host = hosts(_upgraded, log_path=log_path)
+    # The backup is that of the lines
+    assert host.plan()["backup_bytes"] == len(OLDER)
     txid = host.apply()
     out = host.run("history", txid) + host.run("rollback", txid, "--dry-run")
     host.undo(txid)
@@ -1062,7 +1293,6 @@ def test_bluevm_lgsetup_no_content_in_backups(hosts, tmp_path):
             with open(os.path.join(directory, name), "rb") as f:
                 assert MARKER not in f.read(), name
             names.append(name)
-    # The backup is that of the lines
     assert sorted(names) == ["0-0.bin", "apply.log", "journal.json", "record.json", "undo.log"]
 
 
@@ -1158,6 +1388,10 @@ def test_bluevm_lgsetup_wrong_label_undoes(hosts, monkeypatch, old, new, error):
     assert host.tree() == start
 
 
+# Of a file as the lines want it
+MINE = "owner %d, group %d, mode 0660, SELinux label %s." % (os.getuid(), os.getgid(), LABEL)
+
+
 def _swap(host):
     """Another file, exactly as the lines want it"""
     local = host.path(SHM)
@@ -1186,6 +1420,9 @@ def _replace_by_directory(host):
         (lambda host: host.shm.set(acl="an ACL"), LABEL + ", an access control list."),
         (lambda host: host.shm.grow(4096), LABEL + ", 4096 B."),
         (lambda host: os.chmod(host.path(SHM), 0o666), "mode 0666, SELinux label " + LABEL),
+        # Another owner: the test cannot give a file to somebody else
+        (lambda host: host.env.nss.names.update(qemu=(1, 1)), MINE),
+        (lambda host: host.env.nss.groups.update(wheel=(1, [])), MINE),
     ],
 )
 def test_bluevm_lgsetup_checks_the_result(hosts, monkeypatch, disturb, error):
@@ -1377,7 +1614,10 @@ def test_bluevm_lgsetup_name_taken_meanwhile(hosts, make):
 
     host.env.faults = Acting("create", take)
     messages = host.fail()
-    assert messages[0] == "The change failed: %s: File exists" % SHM
+    assert messages[0] == (
+        "The change failed: Another program made %s at the same moment. Run the command again."
+        % SHM
+    )
     assert host.calls() == []
     assert not os.path.lexists(host.path("/dev/shm/target"))
     assert not os.path.exists(host.path(DIR))
@@ -1549,9 +1789,51 @@ def test_bluevm_lgsetup_rollback_while_in_use(hosts):
     assert (host.inode(), host.facts().size) == (inode, 4096)
     assert not os.path.exists(host.path(DIR))
     # The user changes his mind: only the lines are missing
-    assert _changes(host.plan()) == [(DIR_ID, "create"), (CONF_ID, "create")]
+    assert _changes(host.plan()) == [(DIR_ID, "create"), (CONF_ID, "create"), (SHM_ID, "ensure")]
     host.run(*RUN)
     assert host.inode() == inode
+
+
+@pytest.mark.usefixtures("restarts")
+@pytest.mark.parametrize("restart", [False, True])
+def test_bluevm_lgsetup_rollback_of_a_kept_file(hosts, restart):
+    # The first rollback had to leave its file, and the second run found it
+    # prepared. Once no program has it open, it goes with the lines.
+    host = hosts()
+    first = host.apply()
+    host.shm.grow(4096)
+    host.open()
+    host.undo(first)
+    inode = host.inode()
+    txid = host.apply()
+    assert (host.inode(), host.facts().size, len(host.calls())) == (inode, 4096, 1)
+    plan = host.plan("rollback", txid)
+    assert _changes(plan) == [(CONF_ID, "remove"), (DIR_ID, "remove"), (SHM_ID, "ensure")]
+    assert plan["notes"] == [IN_USE + " " + DISAPPEARS]
+    host.build.remove("/proc/4242")
+    if restart:
+        host.build.simulate_reboot(host.env.clock())
+        assert host.prepared()
+    plan = host.plan("rollback", txid)
+    assert _changes(plan) == [(CONF_ID, "remove"), (DIR_ID, "remove"), (SHM_ID, "remove")]
+    assert plan["notes"] == [GONE]
+    assert host.undo(txid) == [GONE, txid + " was rolled back."]
+    assert not os.path.exists(host.path(DIR))
+    assert os.listdir(host.path("/dev/shm")) == ([] if restart else ["other"])
+
+
+def test_bluevm_lgsetup_rollback_of_changed_lines(hosts):
+    # Only the lines were repaired, and what they said before comes back: for
+    # the shared memory file too, as after a restart
+    host = hosts(_other_lines)
+    txid = host.apply()
+    assert (host.read(CONF), host.read(SHM), host.calls()) == (TEXT, MARKER * 100, [])
+    plan = host.plan("rollback", txid)
+    assert _changes(plan) == [(CONF_ID, "update"), (SHM_ID, "create")]
+    assert plan["notes"] == [GONE]
+    assert host.undo(txid) == [GONE, txid + " was rolled back."]
+    facts = host.facts()
+    assert (host.read(CONF), facts.mode, facts.label, facts.size) == (OLDER, 0o640, LABEL, 0)
 
 
 def test_bluevm_lgsetup_rollback_opened_meanwhile(hosts):
@@ -1644,6 +1926,53 @@ def test_bluevm_lgsetup_rollback_cannot_make_it_again(hosts, monkeypatch, how):
     assert not os.path.lexists(host.path(SHM))
 
 
+@pytest.mark.parametrize("how", ["unsafe", "directory"])
+def test_bluevm_lgsetup_rollback_cannot_replace_it(hosts, how):
+    # Nobody can remove what is there. It stays until the next restart, and
+    # that is no reason to keep the record open and block every other change.
+    host = hosts(_lines_only)
+    txid = host.apply()
+    inode = host.inode()
+    if how == "unsafe":
+        os.chmod(host.path("/dev/shm"), 0o777)
+        error = "/dev/shm is not safe to use: every user can remove the files of others there."
+    else:
+        host.env.faults = Acting("create", lambda: host.build.mkdir(SHM))
+        error = "Another program made %s at the same moment." % SHM
+    assert host.undo(txid) == [
+        GONE,
+        "%s could not be made again and stays as it is until the next restart: %s" % (SHM, error),
+        txid + " was rolled back.",
+    ]
+    if how == "unsafe":
+        assert (host.inode(), host.prepared()) == (inode, True)
+    assert host.read(CONF) == TEXT
+    host.run(*OTHER)
+
+
+def test_bluevm_lgsetup_rollback_leaves_half_a_file(hosts, monkeypatch):
+    # A new file without its group and its label is no use to anybody, so
+    # the user has to hear of it
+    host = hosts(_lines_only)
+    txid = host.apply()
+    with monkeypatch.context() as patch:
+        _after_tmpfiles(patch, lambda: os.chmod(host.path("/dev/shm"), 0o777))
+        host.env.runner = fakes.FakeRunner(host.env)
+        host.env.nss.names.clear()
+        result = host.json("rollback", txid, "--yes", wanted=INCOMPLETE)["result"]
+    assert result["state"] == "rollback-failed"
+    assert result["manual_steps"] == [
+        "sudo rm -f " + SHM,
+        "sudo systemd-tmpfiles --create " + CONF,
+        "sudo bluevm-host rollback " + txid,
+    ]
+    assert host.mode(SHM) == 0o600
+    os.chmod(host.path("/dev/shm"), 0o1777)
+    host.env.runner, host.env.nss = fakes.FakeRunner(host.env), fakes.FakeNSS()
+    host.undo(txid)
+    assert host.prepared()
+
+
 @pytest.mark.parametrize("how", ["mode", "marker", "owner"])
 def test_bluevm_lgsetup_rollback_untrusted_lines(hosts, monkeypatch, how):
     # root never lets systemd run lines that somebody else could have written
@@ -1690,6 +2019,16 @@ def test_bluevm_lgsetup_rollback_of_a_directory(hosts):
     assert host.read(SHM + "/a file") == b"text"
 
 
+def test_bluevm_lgsetup_rollback_of_edited_lines(hosts):
+    # There is no command that removes them: the advice names none
+    host = hosts()
+    txid = host.apply()
+    host.build.write(CONF, TEXT + b"# mine\n")
+    [(code, message, advice)] = _refusals(host.plan("rollback", txid, wanted=REFUSED))
+    assert (code, CONF in message) == ("drift", True)
+    assert advice == ("Check the file, then run 'sudo bluevm-host rollback %s --abandon'." % txid)
+
+
 def test_bluevm_lgsetup_rollback_unreadable(hosts, monkeypatch):
     # "Cannot tell" is not "gone"
     host = hosts()
@@ -1711,6 +2050,27 @@ def test_bluevm_lgsetup_rollback_unreadable(hosts, monkeypatch):
     assert host.prepared()
     host.undo(txid)
     assert host.tree() == start
+
+
+def test_bluevm_lgsetup_rollback_of_a_step_that_did_nothing(hosts, monkeypatch):
+    # It was refused, and the lines could not go at once. What became of the
+    # file of QEMU since then is nothing that the rollback has to undo.
+    host = hosts(_qemus_file)
+    real = lgsetup.SharedMemoryStep.snapshot
+
+    def snapshot(step, env, txdir):
+        real(step, env, txdir)
+        host.build.remove(TOOL)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lgsetup.SharedMemoryStep, "snapshot", snapshot)
+        host.env.faults = fakes.FaultPlan().at("undo:1:undo", path=CONF)
+        host.fail(INCOMPLETE)
+    [txid] = fakes.txid_dirs(host.env.root)
+    host.shm.grow(1 << 20)
+    facts = host.facts()
+    assert host.undo(txid) == [txid + " was rolled back."]
+    assert (host.facts(), host.read(CONF)) == (facts, None)
 
 
 def test_bluevm_lgsetup_rollback_when_the_lines_do_not_go(hosts):
@@ -1811,6 +2171,11 @@ def test_bluevm_lgsetup_abandon(hosts):
     assert not [line for line in change["details"] if "sudo" in line]
 
 
+def _recorded(**fields):
+    """The state of a shared memory file in a record, with other values for ``fields``"""
+    return dict(fakes.STEP_SAMPLES["shared-memory"]["after"], **fields)
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -1818,10 +2183,18 @@ def test_bluevm_lgsetup_abandon(hosts):
         {"before": {}},
         {"before": {"exists": 1}},
         {"before": "absent"},
-        {"before": {"exists": True, "ftype": "file", "label": 7}},
-        {"before": {"exists": True, "ftype": "link", "label": None}},
-        {"before": {"exists": True, "label": None}},
-        {"after": {"exists": True, "ftype": "file", "label": ["x"]}},
+        {"before": _recorded(exists=1)},
+        {"before": _recorded(ftype="link")},
+        {"before": _recorded(label=7)},
+        {"before": _recorded(mode="0660")},
+        {"before": _recorded(uid=None)},
+        {"before": _recorded(gid=True)},
+        {"before": _recorded(acl=None)},
+        {"after": _recorded(ftype=None)},
+        {"after": _recorded(label=["x"])},
+        {"after": _recorded(size=1.5)},
+        {"after": _recorded(links="1")},
+        {"after": _recorded(acl=0)},
         {"after": {"exists": None}},
         {"status": "applying", "before": None},
         {"status": "snapshotted", "before": None},
@@ -1830,11 +2203,28 @@ def test_bluevm_lgsetup_abandon(hosts):
 )
 def test_bluevm_lgsetup_record_validation(fields):
     # A damaged record never leads the root process
-    sample = dict(fakes.STEP_SAMPLES["shared-memory"], index=0)
+    sample = dict(fakes.STEP_SAMPLES["shared-memory"], index=0, before=_recorded(label=None))
     step = lgsetup.SharedMemoryStep.from_json(sample)
     assert step.to_json() == sample
     with pytest.raises(txn.RecordInvalid):
         lgsetup.SharedMemoryStep.from_json(dict(sample, **fields))
+
+
+@pytest.mark.parametrize("name", list(fakes.STEP_SAMPLES["shared-memory"]["after"]))
+def test_bluevm_lgsetup_record_without_a_field(hosts, name):
+    # The commands say that the record is damaged, and do not end in an error
+    host = hosts(_qemus_file)
+    txid = host.apply()
+    good = host.record(txid)
+    for field in ("before", "after"):
+        record = json.loads(json.dumps(good))
+        del record["steps"][-1][field][name]
+        host.build.write(txn.TxStore.txdir(txid) + "/" + txn.RECORD_NAME, json.dumps(record))
+        out = host.run("history", txid)
+        assert "State: invalid\n" in out
+        assert "Problem: a step does not say what was there before.\n" in out
+        plan = host.plan("rollback", txid, wanted=REFUSED)
+        assert _codes(plan) == ["record-invalid"]
 
 
 def test_bluevm_lgsetup_record_of_an_early_end():
@@ -1980,16 +2370,46 @@ def test_bluevm_lgsetup_crash_after_the_lines(hosts):
     assert [path for path in changed if path.startswith(("/dev", "/etc", "/usr"))] == []
 
 
+def _killed(host, argv, point, path):
+    """The host that a crash of ``argv`` leaves at ``point`` of ``path``"""
+    host.env.faults = fakes.FaultPlan().at(point, path=path, crash=True)
+    fakes.run_cli(host.env, argv, expect_crash=True)
+    root = os.path.join(tempfile.mkdtemp(dir=os.path.dirname(host.env.root)), "root")
+    os.rename(host.env.faults.frozen, root)
+    return Host(fakes.recover(root))
+
+
+def test_bluevm_lgsetup_crash_of_the_rollback_too(hosts):
+    # The change ended before it came to the shared memory file, and its
+    # rollback while it made that again. What is there now is not the file
+    # from before the change, and only root can open it.
+    host = _killed(hosts(_other_lines), RUN, "fsync-dir", CONF)
+    [txid] = fakes.txid_dirs(host.env.root)
+    host = _killed(host, ("rollback", txid, "--yes"), "runner:before", "*systemd-tmpfiles*")
+    assert host.mode(SHM) == 0o600
+    host.undo(txid)
+    assert (host.read(CONF), host.mode(SHM), host.facts().label) == (OLDER, 0o640, LABEL)
+
+
 @pytest.mark.usefixtures("restarts")
 @pytest.mark.parametrize("run", ["apply", "rollback"])
-@pytest.mark.parametrize("prepare", [None, _qemus_file, _upgraded])
+@pytest.mark.parametrize(
+    ("prepare", "wanted"),
+    [
+        (None, {"none"}),
+        (_qemus_file, {"none", "earlier"}),
+        (_without_lines, {"none", "earlier"}),
+        (_upgraded, {"older lines", "earlier"}),
+        (_other_lines, {"older lines", "earlier"}),
+    ],
+)
 @pytest.mark.parametrize("restart", [False, True])
-def test_bluevm_lgsetup_crash_then_rollback(hosts, prepare, run, restart):
+def test_bluevm_lgsetup_crash_then_rollback(hosts, prepare, wanted, run, restart):
     # The shared memory file after a crash at any point and the rollback, at
     # once or after the restart that a crash of the computer means. None is
     # left that root made and did not finish, or that has no lines.
     host = hosts(prepare)
-    start = host.tree()
+    start, earlier = host.tree(), host.facts()
     make, argv = _copies(host), RUN
     txid = host.apply()
     if run == "rollback":
@@ -2017,15 +2437,13 @@ def test_bluevm_lgsetup_crash_then_rollback(hosts, prepare, run, restart):
             found.add("none")
         elif crashed.read(SHM):
             assert crashed.read(SHM) == MARKER * 100, point
-            assert crashed.facts().label == QEMU_LABEL, point
+            assert crashed.facts() == earlier, point
             found.add("earlier")
         else:
             assert crashed.facts().mode == 0o640, point
             assert crashed.facts().label == LABEL, point
             found.add("older lines")
         shutil.rmtree(os.path.dirname(root))
-    wanted = {None: {"none"}, _qemus_file: {"none", "earlier"}}
-    wanted = wanted.get(prepare, {"older lines", "earlier"})
     if restart or run == "rollback":
         # /dev/shm is empty after a restart, and the change took it away
         wanted = wanted - {"earlier"}

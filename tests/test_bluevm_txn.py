@@ -3451,18 +3451,19 @@ def test_bluevm_txn_rollback_last_older(hosts, ops):
     assert fakes.host_tree(env.root) == start
 
 
-@pytest.mark.usefixtures("ops")
-def test_bluevm_txn_drift(hosts):
+def test_bluevm_txn_drift(hosts, ops):
     env = hosts()
     txid = _apply(env, *MIXED)
     _put(env, HOOK, "#!/usr/bin/false\n# edited\n", 0o755)
     host = fakes.host_tree(env.root)
     [(code, message, advice)] = _refusals(env, "rollback", txid, "--yes")
     assert (code, message) == ("drift", "%s was changed after bluevm-host changed it." % HOOK)
-    assert advice == (
-        "Check the file, then run 'sudo bluevm-host rollback %s --abandon' or the matching "
-        "remove command." % txid
-    )
+    abandon = "sudo bluevm-host rollback %s --abandon" % txid
+    assert advice == "Check the file, then run '%s'." % abandon
+    # Some operations have a command that removes what they wrote
+    ops.add("remove-mixed", _other)
+    [(_code, _message, advice)] = _refusals(env, "rollback", txid, "--yes")
+    assert advice == "Check the file, then run '%s' or 'sudo bluevm-host remove-mixed'." % abandon
     # Another program's directory at the path of a file is drift too, and
     # so is a file at the path of a directory
     os.unlink(_local(env, HOOK))

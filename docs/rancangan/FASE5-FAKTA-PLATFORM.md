@@ -847,12 +847,15 @@ reference PC)
   error. "Files in /etc/tmpfiles.d are reserved for the local administrator."
 - Of two files with the same NAME only one is read. A file in /etc/tmpfiles.d or /run/tmpfiles.d replaces the one in
   /usr/local/lib/tmpfiles.d, and that one replaces the one in /usr/lib/tmpfiles.d (tested with
-  `systemd-tmpfiles --root=... --cat-config` on scratch files).
+  `systemd-tmpfiles --root=... --cat-config` on scratch files). A name that is a directory, a FIFO or a link to
+  nothing is passed over, and the file of that name in a later directory is read. A link to /dev/null switches that
+  file off (same test).
 - Lines that change files come after those that create them. Seen in the VM of F4.8: a line of a type that takes patterns,
   such as `z /dev/shm/looking* 0600 root root -`, runs after the `f` line and wins, whatever the name of its file is, and
   nothing is logged. With the file as an argument only that file is read, so a conflict shows only at the next boot.
 - On the reference PC no file names /dev/shm, and `/usr/local/lib/tmpfiles.d` does not exist yet. The policy lets
-  `systemd_tmpfiles_t` read files with the label `lib_t`, which this place gets.
+  `systemd_tmpfiles_t` read files with the label `lib_t`, which this place gets. One file is for root only, so a
+  normal user cannot tell what is in it: `/usr/lib/tmpfiles.d/audit.conf` (0640, audit-4.2.1-2.fc45).
 - Sources: tmpfiles.d(5) of systemd 262-3.fc45, test, `matchpathcon` and policy query on the reference PC
 - Design: location of the file and the refusal `other-tmpfiles-entry` (section 6.2).
 

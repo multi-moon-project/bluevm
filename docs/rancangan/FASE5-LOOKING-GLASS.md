@@ -890,22 +890,28 @@ Changes of the plan:
 |---|---|---|
 | `dir:/usr/local/lib/tmpfiles.d` | `dir`, create | only when missing, 0755 |
 | `file:/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf` | `file`, create or update | section 6.1 |
-| `shared-memory:/dev/shm/looking-glass` | `shared-memory`, ensure | only when `lgshm.is_prepared()` is False. Shows owner, group, mode and label, before and after. An existing file is removed although it carries no marker of blueVM, so the plan names exactly what goes |
+| `shared-memory:/dev/shm/looking-glass` | `shared-memory`, ensure | when `lgshm.is_prepared()` is False. Shows owner, group, mode and label, before and after. An existing file is removed although it carries no marker of blueVM, so the plan names exactly what goes. Also when the lines are written and the file is prepared already: then it stays as it is, the plan says so, and the step is there for the rollback (section 6.4) |
 
 The plan is **satisfied** when the file has exactly the bytes of section 6.1 and the runtime file is
 prepared, whatever its size.
 
-Every fact of the plan is readable without root [F: 4.16], so the digest is the same for the preview and
-for the root run. Two facts are deliberately not in the digest: the size of the runtime file, which QEMU
-changes, and the open files, which only root can see.
+Every fact that decides about the changes is readable without root [F: 4.16], so the digest is the same for
+the preview and for the root run. Two facts are deliberately not in the digest: the size of the runtime file,
+which QEMU changes, and the open files, which only root can see.
+
+What a user may not read is no reason to refuse the preview. It says what root has to check, and
+`complete_view` is false. On Fedora 45 that is always so for the lines in one file of another package,
+`/usr/lib/tmpfiles.d/audit.conf` [F: 4.10]. On a computer with other modes it can be our own tmpfiles.d file,
+its directory or `/dev/shm`. When root finds something there that changes the plan, `--expect-plan` ends with
+exit 10 as usual.
 
 Refusals (exit 8):
 
 | Code | Condition | What the message says to do |
 |---|---|---|
 | `container` | `txn.container_refusal()`, as in FASE4 | run it on the host |
-| `foreign-file` | the target exists without blueVM's marker, or cannot be read | look at the file; blueVM does not overwrite it |
-| `other-tmpfiles-entry` | another file in one of the four tmpfiles.d directories has a line whose path is, or matches with wildcards, `/dev/shm/looking-glass`: the earliest file name would win, and a line that changes files (`z` and others) wins whatever the name of its file is [F: 4.10]. A line of a type that also changes everything below its path (`A`, `H`, `T`, `Z`) counts for a directory above the file too. Or `/etc/tmpfiles.d` or `/run/tmpfiles.d` has a file with the name of ours: systemd would read it instead of ours [F: 4.10] | names the file and the line; remove it first |
+| `foreign-file` | the target exists without blueVM's marker, or root cannot read it | look at the file; blueVM does not overwrite it |
+| `other-tmpfiles-entry` | another file in one of the four tmpfiles.d directories has a line whose path is, or matches with wildcards, `/dev/shm/looking-glass`: the earliest file name would win, and a line that changes files (`z` and others) wins whatever the name of its file is [F: 4.10]. A line of a type that also changes everything below its path (`A`, `H`, `K`, `T`, `Z`) counts for a directory above the file too. Or `/etc/tmpfiles.d` or `/run/tmpfiles.d` has a file with the name of ours: systemd would read it instead of ours [F: 4.10] | names the file and the line; remove it first |
 | `no-qemu-user` | the user `qemu` does not exist | install the virtualization packages of Phase 4 first |
 | `no-wheel-group` | the group `wheel` does not exist | not supported in v1 |
 | `no-selinux` | SELinux is switched off, so the label cannot be set | not supported in v1. Permissive mode is not a remedy and is never proposed |
@@ -916,22 +922,27 @@ Refusals (exit 8):
 | `no-systemd-tmpfiles` | `systemd-tmpfiles` is missing, or others can change it | reinstall systemd |
 
 The last two, `not-a-file` and `shm-in-use` appear only when the runtime file has to be made: a prepared one
-that a VM uses is satisfied. `no-restorecon` comes from the engine (FASE4 section 5.5).
+that a VM uses is satisfied. `no-restorecon` comes from the engine (FASE4 section 5.5). Of the files in the
+tmpfiles.d directories only those count that systemd reads: a directory or a link to nothing hides no file of
+the same name in a later directory [F: 4.10].
 
 Notes shown before the confirmation:
 
 - "Administrators of this computer (the group wheel), and every program they run, can see and change the
   picture of a VM that uses Looking Glass."
-- "The current content of the file is discarded." (only when it exists)
+- "The current content of the file is discarded." (only when it exists and is made anew)
 - "No restart is needed."
+- "Needs root to check: ..." for what a normal user cannot see. For root, "The lines for systemd in %s cannot
+  be read and were not checked."; nobody else can look, so the command goes on and `complete_view` is false.
 
 ### 6.3 The step `shared-memory`
 
 `lgsetup.SharedMemoryStep`, kind `shared-memory`, `derived=True`, no parameters from outside.
 
-`apply` does this, as root. Before it changes anything, it looks that the tmpfiles.d file has exactly the
-bytes of section 6.1 and that only root can change it, because root will do what it says; and that the tool is
-there, so that a missing one leaves the old file.
+A file that the plan found prepared stays: then `apply` only looks that it still is, and the step is marked
+`untouched`. Otherwise `apply` does this, as root. Before it changes anything, it looks that the tmpfiles.d
+file has exactly the bytes of section 6.1 and that only root can change it, because root will do what it says;
+and that the tool is there, so that a missing one leaves the old file.
 
 1. Open `/dev/shm` with `O_DIRECTORY|O_NOFOLLOW` and check that it belongs to root and is sticky. When this
    check fails, nothing is changed yet, so the step sets `untouched` again (FASE4 section 5.4). Otherwise its
@@ -941,7 +952,8 @@ there, so that a missing one leaves the old file.
    constant and two operations of their own in the allowlist.)
 2. Remove the old name, then create the file with `O_CREAT|O_EXCL|O_NOFOLLOW`, mode 0600, owner root.
    From this moment nobody else can hold the new file open, not even a process that had opened the old
-   one. Writing to the old file would fail for root anyway when somebody else owns it [F: 4.12].
+   one. Writing to the old file would fail for root anyway when somebody else owns it [F: 4.12]. When another
+   program takes the name in between, the step fails, and the message says to run the command again.
 3. Run `systemd-tmpfiles --create /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf`. The same tool
    reads the same lines as at every boot, so a mistake in them shows now and not after the next
    restart. Any exit code but 0 is a failure (65 = a wrong line or an unknown user [F: 4.8]). The runner
@@ -965,7 +977,7 @@ same reason as for `setup-iommu`: the change is harmless while unused.
 |---|---|
 | the tmpfiles.d file | removed, or the previous bytes restored |
 | the directory | removed when bluevm-host created it and it is empty |
-| the runtime file (`after_undo_all`) | removed when no process has it open. Otherwise it stays, with the note "It disappears at the next restart." Both count as undone. So does a file that is still exactly as before the change, for example when the step failed before it removed it: it stays. When blueVM's tmpfiles.d file still exists after the undo, because this record did not create it, the runtime file is prepared again from it |
+| the runtime file (`after_undo_all`) | removed when no process has it open, also when the change found it prepared and kept it: an earlier rollback may have left it to a running VM, and nothing else would remove it before the next restart. Otherwise it stays, with the note "It disappears at the next restart." Both count as undone. So does a file that is not prepared and still exactly as before the change, for example when the step failed before it removed it: it stays. When blueVM's tmpfiles.d file still exists after the undo, because this record did not create it, the runtime file is prepared again from it |
 
 - The state of the runtime file is never drift: QEMU changes its size, and it is gone after a restart. Only
   when it cannot be examined, the rollback is refused with `shm-unreadable` (section 6.2), because the undo
@@ -975,11 +987,17 @@ same reason as for `setup-iommu`: the change is harmless while unused.
   lines does, and the rollback removes this file too. `InitramfsStep` of FASE4 has the same rule for the
   images of new kernels.
 - When the undo has to make the file again and cannot, no file stays, and the result says so. The rollback has
-  ended well all the same: QEMU makes its own file, and the next restart tries again.
+  ended well all the same: QEMU makes its own file, and the next restart tries again. When not even the old file
+  can be removed, for example because `/dev/shm` is not safe any more, that one stays until the next restart, and
+  the result says that instead. Only a new file that stays without its owner and its label keeps the record open,
+  because no VM can use it.
 - `restart_required` is False.
-- A failure or crash in the middle leaves at worst no runtime file, and then QEMU makes its own as
-  before Phase 5. The operation cannot make a VM or the host unbootable, so it is no emergency exit in
-  the sense of FASE4 section 5.5.
+- A failure in the middle, or a crash of the computer, leaves at worst no runtime file, and then QEMU makes its
+  own as before Phase 5. When only bluevm-host is killed, after step 2 and before the end of step 3 of section
+  6.3, an empty file stays that systemd has not prepared, and with it no VM that uses Looking Glass starts
+  [F: 4.7]. The rollback that `bluevm-host check` names takes it away, and so does a restart of the computer. A
+  rollback that is killed while it makes the file again leaves the same, and running it again helps.
+- The operation cannot make the host unbootable, so it is no emergency exit in the sense of FASE4 section 5.5.
 - Manual removal, for FASE4 section 11.6 and `txn.MANUAL_REMOVAL`:
   `sudo rm -f /usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf /dev/shm/looking-glass`
 - **The command does not empty a prepared file**, although the last pictures stay in it (section 10,
@@ -1551,16 +1569,24 @@ so L4 changes these two files too.
 
 `..._golden_file` (exact bytes), `..._plan_fresh`, `..._plan_satisfied_any_size`,
 `..._plan_shows_existing_file` (owner, group, mode, label; a name with control characters is printed safely),
-`..._digest_equal_root_and_user`, `..._refusal_table`, `..._other_tmpfiles_entry_wildcard`,
+`..._plan_keeps_a_prepared_file` (when only the lines are missing, whoever uses it), `..._owner_and_group` (the
+user id of `qemu` and the group id of `wheel`, not the two the wrong way round),
+`..._digest_equal_root_and_user`, `..._refusal_table`, `..._closed_lines` and `..._closed_shm` (what only root can
+read is a note in the preview), `..._other_tmpfiles_entry_wildcard`, `..._other_tmpfiles_entry_no_file` (a name that
+systemd passes over),
 `..._change_ids` (every change of every plan fits `OPERATION_CHANGE_IDS["setup-looking-glass"]`),
 `..._never_reads_the_file` (`HostWriter.state()`, `read()` and `copy_out()` fail for the path),
 `..._new_inode` (a process that held the old file does not see the new one), `..._argv_exact`,
 `..._tool_exit_65_undoes`, `..._wrong_label_undoes`, `..._no_content_in_backups` (a marker text in the old
 file appears in no file below `/var/lib/bluevm` and in no log), `..._rollback`,
-`..._rollback_while_in_use` (the preview shows the kept file as `ensure`), `..._rollback_restores_older_file`,
+`..._rollback_while_in_use` (the preview shows the kept file as `ensure`), `..._rollback_of_a_kept_file` (it goes
+with the lines, although the change found it prepared), `..._rollback_restores_older_file`,
 `..._rollback_of_second_run` (the tmpfiles.d file belongs to the first record: the runtime file is prepared
-again), `..._reboot_makes_file_again`, `..._crash_at_every_step` (`fakes.CrashMatrix`),
-`..._crash_then_rollback` (at every point, with and without a restart in between), `..._name_taken_meanwhile`
+again), `..._rollback_cannot_replace_it` (the old file stays and the record is closed),
+`..._record_without_a_field` (a damaged record is reported as such),
+`..._reboot_makes_file_again`, `..._crash_at_every_step` (`fakes.CrashMatrix`),
+`..._crash_then_rollback` (at every point, with and without a restart in between),
+`..._crash_of_the_rollback_too` (two crashes, the second while the file is made again), `..._name_taken_meanwhile`
 (another program takes the name between the removal and the new file), `..._command` (the whole command as
 the other modules name it: `sudo bluevm-host setup-looking-glass`). In
 `tests/test_bluevm_hostrun.py`: `systemd-tmpfiles` with any other argument is refused (`--remove`, `--clean`, a
@@ -1628,7 +1654,7 @@ Each slice proves that its tests fail when one of these is put into the code:
 | L2a | probe with `--version`; `B7-895` accepted as B7; `Looking Glass (client)` taken for the version; a missing table reported as `client-unknown`; root check after the probe; an error result kept; the `OSError` of the probe not caught; `0.0.0.0` accepted; `-C` or `win:fullScreen` added; `shell=True`; environment not cleaned; log opened with `O_TRUNC` instead of a new file; no size limit; `restore_signals` left out; only one SIGTERM; stored instead of live XML; a client of an unknown version refused; no VM screen without a setup record; the size of the memory file compared with the VM's; the lines of the log not quoted |
 | L2b | start error searched in the whole log, or also in its last part; rows 1 and 3 of the start errors swapped; row 7 without its second text; row 8 without its first; `Starting session` counted as `connected` or as `waiting`; exit code 255 shown as an error; rules 5 and 6 swapped; rule 6 without the condition "a status line exists", without `gave_up`, or only with `Disconnected`; `gave_up` searched before the last status line or in lines of other files; no `START_LIMIT`; `START_LIMIT` for every client that is still `starting`, or without the look for `start_end`; the first part not asked when the last one has no line of the status table; a `previous` of `starting` kept; rows 9 and 10 searched in the whole start part; row 5 only within one line; a log without a version line taken for an unknown version; time taken from the log; `stopping` treated as running; a quoted part without `quote()`; only the last 40 lines without the one that decided; the way +W the same for all five; `should_auto_open` without `was_active` |
 | L2c | a rule of B7 used for a log of B8 and the other way round; one of the four extra options left out; the table of the installed client instead of the one that the log names |
-| L3 | file created without `O_EXCL`; old file kept; label not checked; content copied into the backup; size added to the digest; `/etc/tmpfiles.d` as target; exit 65 ignored; class missing in `OPERATION_CHANGE_IDS`; the exact rule for `systemd-tmpfiles` removed |
+| L3 | file created without `O_EXCL`; old file kept; label not checked; content copied into the backup; size added to the digest; `/etc/tmpfiles.d` as target; exit 65 ignored; class missing in `OPERATION_CHANGE_IDS`; the exact rule for `systemd-tmpfiles` removed; the ids of `qemu` and `wheel` swapped, or the group of `qemu` taken for its user; no step in the plan when only the lines are missing |
 | L4 | WARNING and ERROR swapped for `missing` and `bad-label`; item also in direct mode; the VM counted as its own second VM; the file asked before the other running VM; the sentence for a finalised VM left out, or added in every WARNING state; the advice left out of the Start confirmation; the recovery command after the rest; no warning before finalising without a picture, or that warning at the end; `shut_down()` without the marker check |
 | L5 | console setting not switched off, or not put back, or put back by the waiter of an older session; second client without a question, or after a failed close; message after a normal shutdown; `show_err()` instead of `show_error()`; log lines in the visible text; expander open at the start |
 | L6 | opens for a VM that already ran; ignores the switch; ignores the emulated display |
@@ -1767,13 +1793,13 @@ numbers from the code that it finds.
 | 4.2 | checks | no new check (section 5.2). In check #15, `setupcheck._TOOL_USES`: the new line `"systemd-tmpfiles": ("systemd", ("setup-looking-glass",))`, and the operation joins the line of `restorecon`, which labels the tmpfiles.d file. Test: the tool lists in `test_bluevm_setupcheck.py` |
 | 5.1 | `hostrun.TOOLS`, `Runner.authorize()` | `systemd-tmpfiles`, with an exact rule like the one for the hook: it runs only as a changing call and only with the arguments `--create` and `/usr/local/lib/tmpfiles.d/bluevm-looking-glass.conf`. Today `authorize()` compares only which program runs; one wrong call of this one could create, relabel or delete any path. Default time limit. The text list "Changing calls" gets the same line. Tests: `test_bluevm_hostrun_tools`, and `test_bluevm_hostrun_template_timeouts`, which calls every tool with `--version` and needs the two real arguments for this one |
 | 5.2 | `hostwrite.WRITE_ALLOWLIST` | four entries, 21 instead of 17 (†): `/usr/local/lib/tmpfiles.d` (mkdir, rmdir); the file in it (write, remove); `/usr/local/lib/tmpfiles.d/.bluevm-bluevm-looking-glass.conf.*.tmp` (remove), the temp file of a write that a crash cut short, which systemd does not read because its name does not end with `.conf`; `/dev/shm/looking-glass` with two operations of its own (section 6.3). Test: `test_bluevm_hostwrite_allowlist_is_fixed` |
-| 5.3 | `Change.kind`, `Change.action` | kind `shared-memory`; action `ensure` in the plan. In the preview of an undo `ensure` means "stays as it is", as for the other steps, and is used for a runtime file that is in use |
+| 5.3 | `Change.kind`, `Change.action` | kind `shared-memory`; action `ensure` in the plan, also for a prepared file that stays. In the preview of an undo `ensure` means "stays as it is", as for the other steps, and is used for a runtime file that is in use |
 | 5.3 | operations whose digest must be equal for the preview and the root run | `setup-looking-glass` joins that test (†) |
 | 5.4 | `txn.STEP_KINDS` | `"shared-memory": "virtinst.bluevm.lgsetup:SharedMemoryStep"`, and a sample in `fakes.STEP_SAMPLES`. Not in `BOOT_KINDS` |
 | 5.5 | `txn.OPERATION_CHANGE_IDS` | `"setup-looking-glass"` with the three ids of section 6.2. Without this class `txn.apply()` refuses to run the operation, and a damaged record of it would block the emergency exits too. With it only the emergency exits stay free: an open or damaged record still blocks every other change, `setup-vfio` and `install-hooks` included, as every such record does, until it is closed (an open one with `rollback` or `--abandon`, a damaged one with `--abandon`). Not in `EMERGENCY_EXITS` |
 | 5.6 | record validation | follows from the lists above. The fields `mode`, `uid`, `gid` and `size` have fixed types in every step record; the label gets a field name of its own |
 | 9.1 | polkit actions, equal to `SUBCOMMANDS` | `org.bluevm.host.setup-looking-glass`, `auth_admin`: ten actions. Test: the policy test in `test_bluevm_registration.py`, which on main only asks that every subcommand has an action, and from S9 on `test_bluevm_policy.py`, which asks that both sets are equal (†) |
-| 9.2 | `hostclient.SUBCOMMAND_ARGS`, `GUI_ACTIONS` (†) | `{}`; `False`. No check result names the command, so no "Fix..." button can appear |
+| 9.2 | `hostclient.SUBCOMMAND_ARGS`, `GUI_ACTIONS` (†) | `{}`; `False`. No check result names the command, so no "Fix..." button can appear. So the message for a user without root does not say "or use blueVM" (FASE4 section 3.4, step 7) |
 | 10 point 3 | table "Every input the root process reads" | three rows: (1) the lines of all tmpfiles.d files: read as text, only the type and path fields are compared, nothing of them is executed or written; (2) the ids of the user `qemu` and the group `wheel` from the name service: integers, a missing name is a refusal; (3) type, owner, mode, size, label and ACL of `/dev/shm/looking-glass`, a file in a folder that everybody can write to: compared with constants, never the content. What is shown of them goes through `printable()` |
 | 10 point 4 | commands | the exact rule of 5.1 |
 | 10 point 5 | writes | the two narrow methods for `/dev/shm` |

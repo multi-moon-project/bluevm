@@ -30,7 +30,7 @@ from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
 from virtinst import cli, log
-from virtinst.bluevm import hostcheck, hostcli, hostrun
+from virtinst.bluevm import hostcheck, hostcli, hostclient, hostrun
 from virtinst.connection import VirtinstConnection
 
 EXPECTED_EXIT_CODES = {
@@ -1063,7 +1063,7 @@ def test_bluevm_hostcli_needs_root(tmp_path, demo):
     code, out, err = fakes.assert_read_only(env, [DEMO])
     assert code == hostcli.EXIT_NEEDS_ROOT
     assert out.startswith("bluevm-host will make these changes:\n\n  Create /etc/bluevm-demo.conf")
-    assert "Needs root: run 'sudo bluevm-host demo-change' or use blueVM." in err
+    assert err == "Needs root: run 'sudo bluevm-host demo-change'.\n"
     code, out, err = fakes.assert_read_only(env, [DEMO, "--json", "--yes"])
     obj = _one_json(out)
     assert code == obj["exit"] == hostcli.EXIT_NEEDS_ROOT
@@ -1083,6 +1083,15 @@ def test_bluevm_hostcli_needs_root(tmp_path, demo):
     assert obj["dry_run"] is True
     assert set(obj) == CHANGE_KEYS
     assert not demo["applied"]
+
+
+@pytest.mark.usefixtures("demo")
+@pytest.mark.parametrize(("offered", "way"), [(True, " or use blueVM"), (False, "")])
+def test_bluevm_hostcli_needs_root_names_the_gui(tmp_path, monkeypatch, offered, way):
+    # Only when it has a button for the command
+    monkeypatch.setitem(hostclient.GUI_ACTIONS, DEMO, offered)
+    _code, _out, err = fakes.run_cli(fakes.make_env(tmp_path, euid=1000), [DEMO])
+    assert err == "Needs root: run 'sudo bluevm-host demo-change'%s.\n" % way
 
 
 @pytest.mark.usefixtures("demo")

@@ -2185,16 +2185,18 @@ class ConfigFile:
     One of CONFIG_PATHS as it is now. ``data`` is its content, None when it
     does not exist or cannot be read. ``problem`` says why blueVM may not
     touch it, else None. ``good_mode``: its mode and owner are right.
+    ``denied``: this user may not read it.
     """
 
-    __slots__ = ("path", "exists", "data", "problem", "good_mode")
+    __slots__ = ("path", "exists", "data", "problem", "good_mode", "denied")
 
-    def __init__(self, path, exists=False, data=None, problem=None, good_mode=True):
+    def __init__(self, path, exists=False, data=None, problem=None, good_mode=True, denied=False):
         self.path = path
         self.exists = exists
         self.data = data
         self.problem = problem
         self.good_mode = good_mode
+        self.denied = denied
 
     @property
     def ours(self):
@@ -2217,7 +2219,7 @@ def read_config(env, path):
         return ConfigFile(path)
     except (OSError, ValueError) as e:
         problem = _("%(path)s cannot be read: %(error)s") % dict(names, error=printable(e))
-        return ConfigFile(path, True, None, problem, False)
+        return ConfigFile(path, True, None, problem, False, isinstance(e, PermissionError))
     problem = None
     if not txn.has_marker(data, MARKER):
         problem = _("%(path)s was not written by bluevm-host.") % names

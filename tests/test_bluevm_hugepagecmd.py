@@ -922,7 +922,7 @@ def test_bluevm_hugepagecmd_needs_root(tmp_path, argv, command):
     code, out, err = host.read(*argv)
     assert code == hostcli.EXIT_NEEDS_ROOT
     assert out.startswith("bluevm-host will make these changes:")
-    assert err == ("Needs root: run 'sudo bluevm-host hugepages %s' or use blueVM.\n" % command)
+    assert err == "Needs root: run 'sudo bluevm-host hugepages %s'.\n" % command
     assert not host.libvirt.calls
 
 

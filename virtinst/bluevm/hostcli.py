@@ -678,6 +678,13 @@ def _engine():
     return importlib.import_module(".txn", __package__)
 
 
+def _gui_offers(name):
+    """True when the GUI has a button for the command ``name``"""
+    # hostclient imports this module
+    hostclient = importlib.import_module(".hostclient", __package__)
+    return bool(hostclient.GUI_ACTIONS.get(name))
+
+
 def _apply_transaction(env, op, argv, plan, replan):
     txn = _engine()
     return txn.apply(env, txn.TxStore(env), op.name, argv, plan, replan=replan)
@@ -744,10 +751,11 @@ def run_operation(env, args, op, out, argv):
         return finish(EXIT_OK)
     if not env.privileged:
         command = printable(" ".join(argv))
-        message = _("Needs root: run 'sudo bluevm-host %(command)s' or use blueVM.") % {
-            "command": command
-        }
-        return finish(EXIT_NEEDS_ROOT, "needs-root", message)
+        if _gui_offers(op.name):
+            message = _("Needs root: run 'sudo bluevm-host %(command)s' or use blueVM.")
+        else:
+            message = _("Needs root: run 'sudo bluevm-host %(command)s'.")
+        return finish(EXIT_NEEDS_ROOT, "needs-root", message % {"command": command})
     if args.expect_plan and args.expect_plan != plan.digest():
         message = _("The plan changed: it is %(new)s now, not %(old)s.") % {
             "new": plan.digest(),
