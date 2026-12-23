@@ -196,7 +196,7 @@ Sekarang update Fedora yang menunggu boleh dipasang: restart dari desktop dan bi
 3. Buka **Virtual Machine Manager** dan masukkan password Fedora Anda dalam 30 detik. Kalau muncul **Timeout was reached** (waktunya habis), klik dua kali baris **QEMU/KVM** dan coba lagi.
 4. Klik baris **QEMU/KVM**, lalu pilih menu **blueVM > New Windows VM...**. Jendela yang terbuka menuntun Anda (**Forward** berarti maju). Pilih yang berikut, dan biarkan sisanya seperti usulannya:
    - **Balanced: 16 GiB for Windows** untuk memori; sisanya untuk Fedora.
-   - **Windows 11 ISO:** klik **Browse...**, lalu pilih file `Windows11…` di **Downloads**. Kalau foldernya tidak tampil, klik dulu **Browse Local**.
+   - **Windows 11 ISO:** klik **Browse...**, lalu pilih file `Windows11…` di folder **Downloads**.
    - **virtio-win ISO** (driver untuk VM): file `virtio-win…`, dengan cara yang sama.
    - **Create a new disk in a storage pool** (buat disk baru di SSD Fedora). **Jangan memilih SSD 512 GB:** penjaga VM tidak melindunginya, dan isinya bisa tertimpa.
    - **Fix Permissions...** (perbaiki izin) di halaman terakhir kalau ada, baru **Create** (buat).
@@ -219,6 +219,8 @@ Cari dulu baris **[Error]** atau **[Warning]**-nya di sini:
 | **Unfinished change …** | Satu perubahan terputus. Bereskan dulu, sebelum restart: [Ada perubahan yang belum selesai](#ada-perubahan-yang-belum-selesai) |
 
 Kalau tidak ada di tabel, ikuti saran **How to fix:** di bawah baris itu. **[Error]** harus beres sebelum VM dipakai. **[OK]** dan **[Information]** tidak perlu ditindaklanjuti. Di **libvirt group**, abaikan usul perintah `sudo usermod …`: lebih aman kalau Fedora meminta password saat Anda membuka Virtual Machine Manager.
+
+Pemeriksaan yang sama ada di Virtual Machine Manager: klik baris **QEMU/KVM**, lalu menu **blueVM > Host Check...**. Tombol **Fix...** (perbaiki) di sebuah baris menampilkan dulu daftar perubahannya, dan baru menjalankannya setelah Anda menekan **Apply** (terapkan) dan mengisi password. Penyerahan RTX di langkah 5 tetap lewat Terminal.
 
 ## Memori untuk VM
 
