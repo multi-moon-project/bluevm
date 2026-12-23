@@ -44,6 +44,7 @@ from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable
 from tests.bluevm_testutil import (
     GPU_ADDRESSES,
     IMAGES,
+    OTHER_ISO,
     SECOND_GPU_ADDRESSES,
     VARIANT_MAIN,
     VARIANT_NONQEMU,
@@ -138,6 +139,10 @@ RESOURCES_HINT = (
     "Change the name, the memory or the CPU cores on this page, then click Forward again."
 )
 MEDIA_HINT = "Correct the files or the disk on this page, then click Forward again."
+OTHER_ISO_WARNING = (
+    "Warning: '%s' does not look like the virtio-win ISO. If it has no virtio storage driver, "
+    "Windows Setup cannot see the disk of the VM. The virtio-win ISO has that driver."
+)
 GPU_HINT = "Change the GPU or the display on this page, then click Forward again."
 GPU_READY = "Every function of this GPU is bound to vfio-pci: the VM can take it."
 CARD_VM_TEXT = "The VM '%s' uses this card too. Only one of them can run at a time."
@@ -183,6 +188,7 @@ _WIDGETS = {
     "iso-virtio": Gtk.Entry,
     "iso-virtio-browse": Gtk.Button,
     "iso-virtio-pool": Gtk.Button,
+    "iso-warnings": Gtk.Label,
     "media-help": Gtk.Label,
     "disk-new": Gtk.RadioButton,
     "disk-existing": Gtk.RadioButton,
@@ -722,6 +728,13 @@ def _pool(name, free_gib, **overrides):
     }
     values.update(overrides)
     return wizard.PoolInfo(**values)
+
+
+def _other_iso(tmp_path):
+    """The path of an ISO image whose header does not name virtio-win"""
+    image = tmp_path / "other.iso"
+    image.write_bytes(bytes(16 * 2048) + b"\x01CD001\x01".ljust(2048, b"\0"))
+    return str(image)
 
 
 def _preview(choices, **overrides):
@@ -2101,11 +2114,12 @@ def test_bluevm_wizard_ui_browse_file(make, entry):
     assert ui.browsers == []
 
 
-def test_bluevm_wizard_ui_browse_folder(make, tmp_path):
+def test_bluevm_wizard_ui_browse_folder(make, monkeypatch, tmp_path):
     """
     The file chooser starts where the user finds the file: in the folder of
     the file in the field, else in the one of the last choice, else in
-    Downloads. A folder that is gone counts for nothing.
+    Downloads. A folder that is gone or that the user cannot read counts for
+    nothing.
     """
     downloads, last, own, gone = [
         str(tmp_path / name) for name in ("downloads", "last", "own", "gone")
@@ -2137,6 +2151,12 @@ def test_bluevm_wizard_ui_browse_folder(make, tmp_path):
     os.rmdir(last)
     assert start("iso-virtio") == downloads
 
+    # Like the folder of a pool. The patch is for root, who can read every folder.
+    access = os.access
+    monkeypatch.setattr(os, "access", lambda path, *args: path != own and access(path, *args))
+    ui.write("iso-virtio", own + "/virtio-win.iso")
+    assert start("iso-virtio") == downloads
+
 
 def test_bluevm_wizard_ui_connection_lost_while_browsing(make):
     """
@@ -2165,6 +2185,20 @@ def test_bluevm_wizard_ui_connection_lost_while_browsing(make):
     assert ui.errors() == []
 
 
+def test_bluevm_wizard_ui_no_connection_after_browsing(make):
+    """
+    The connection is still away when the file chooser ends: the file stays
+    in its field, and no check runs without libvirt
+    """
+    ui = make().goto(PAGE_MEDIA)
+    ui.chooser.meanwhile = lambda: ui.set_conn_state("disconnected")
+    ui.chooser.answers = [ISO_IN_HOME]
+    ui.click("iso-windows-browse")
+    assert ui.widget("iso-windows").get_text() == ISO_IN_HOME
+    assert ui.win._threads == []
+    assert "The connection is not active." in ui.line()[2]
+
+
 @pytest.mark.parametrize(
     ("variant", "button", "entry", "reason", "path"),
     [
@@ -2180,6 +2214,7 @@ def test_bluevm_wizard_ui_browse_pools(make, variant, button, entry, reason, pat
     """
     The buttons for the storage pools let the storage browser fill their own
     field. On a remote host these are the Browse buttons, and no others show.
+    Only an ISO file is checked at once.
     """
     ui = make(variant=variant).goto(PAGE_MEDIA)
     for name in ("iso-windows-pool", "iso-virtio-pool"):
@@ -2198,6 +2233,7 @@ def test_bluevm_wizard_ui_browse_pools(make, variant, button, entry, reason, pat
         name: ui.widget(name).get_text() for name in ("iso-windows", "iso-virtio", "disk-path")
     }
     assert paths == dict({"iso-windows": "", "iso-virtio": "", "disk-path": ""}, **{entry: path})
+    assert bool(ui.win._threads) == (entry != "disk-path")
     assert ui.chooser.shown == []
 
 
@@ -2507,6 +2543,83 @@ def test_bluevm_wizard_ui_wrong_iso(make, tmp_path):
     assert ui.errors() == [("val_err", message, MEDIA_HINT, "Input Error")]
     assert ui.rows("media-problems") == [("Error: " + message, "")]
     assert ui.focus() == "iso-windows"
+
+
+@pytest.mark.parametrize("button", ["iso-virtio-browse", "iso-virtio-pool"])
+def test_bluevm_wizard_ui_iso_warning(make, tmp_path, button):
+    """
+    Another ISO in the virtio-win field gives only a warning. The page shows
+    it as soon as a button has filled the field, and not twice after Back.
+    """
+    iso = _other_iso(tmp_path)
+    ui = make().goto(PAGE_MEDIA)
+    ui.write("iso-windows", WINDOWS_ISO)
+    ui.chooser.answers = [iso]
+    ui.click(button)
+    for browser in ui.browsers:
+        gtkstub.choose_path(browser, iso)
+    # A thread reads the file
+    assert ui.line() == (True, None, "Checking your choices...")
+    assert not ui.sees("iso-warnings")
+    ui.work()
+    assert ui.line() == IDLE_LINE
+    assert ui.text("iso-warnings") == OTHER_ISO_WARNING % iso
+
+    ui.forward()
+    assert ui.page == PAGE_GPU
+    ui.click("wizard-back")
+    assert ui.text("iso-warnings") == OTHER_ISO_WARNING % iso
+    assert ui.rows("media-problems") == []
+    assert ui.errors() == []
+
+
+def test_bluevm_wizard_ui_iso_warning_typed(make, tmp_path):
+    """
+    Nothing reads the file of a path that the user types. So Forward stays
+    on the page once, for a warning that the page did not show yet.
+    """
+    iso = _other_iso(tmp_path)
+    ui = make().goto(PAGE_MEDIA)
+    ui.write("iso-windows", WINDOWS_ISO)
+    ui.write("iso-virtio", iso)
+    assert ui.win._threads == []
+    assert not ui.sees("iso-warnings")
+    ui.forward()
+    assert ui.page == PAGE_MEDIA
+    assert ui.text("iso-warnings") == OTHER_ISO_WARNING % iso
+    assert ui.rows("media-problems") == []
+    assert ui.focus() == "iso-virtio"
+    assert ui.line() == (
+        False,
+        "dialog-warning",
+        "Read the warning below the ISO files. Choose another file, or click Forward again to "
+        "continue.",
+    )
+    assert ui.errors() == []
+    ui.turn("disk-size", 70)
+    assert ui.line() == IDLE_LINE
+    assert ui.text("iso-warnings") == OTHER_ISO_WARNING % iso
+    ui.forward()
+    assert ui.page == PAGE_GPU
+
+
+@pytest.mark.parametrize(
+    ("entry", "left"), [("iso-windows", "virtio_win_iso"), ("iso-virtio", "install_iso")]
+)
+def test_bluevm_wizard_ui_iso_warning_of_a_field(make, entry, left):
+    """
+    A warning is about the file in one field: another path there takes it
+    away, and one in the other field does not
+    """
+    ui = make().goto(PAGE_MEDIA)
+    found = [_warning(PAGE_MEDIA, field, field) for field in ("install_iso", "virtio_win_iso")]
+    ui.recorders["wizard.check_page"].func = lambda *_args: found
+    ui.forward()
+    assert ui.page == PAGE_MEDIA
+    assert ui.text("iso-warnings") == "Warning: install_iso\nWarning: virtio_win_iso"
+    assert ui.focus() == "iso-windows"
+    ui.write(entry, OTHER_ISO)
+    assert ui.text("iso-warnings") == "Warning: " + left
 
 
 def test_bluevm_wizard_ui_media_worker(make):

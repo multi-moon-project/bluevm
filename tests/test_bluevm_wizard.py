@@ -301,16 +301,17 @@ def _warnings(problems, field=None):
     return _texts(problems, SEVERITY_WARNING, field)
 
 
-def _make_iso(path, name="CCCOMA_X64FRE_EN-US_DV9", total=40 * 2048, size=None):
+def _make_iso(path, name="CCCOMA_X64FRE_EN-US_DV9", total=40 * 2048, size=None, block=2048):
     """
     Make the file ``path`` with the header of an ISO image: the volume
-    ``name`` and ``total`` bytes. The file has ``size`` bytes, or all of them.
+    ``name`` and ``total`` bytes in blocks of ``block`` bytes. The file has
+    ``size`` bytes, or all of them.
     """
     sector = 2048
     descriptor = bytearray(sector)
     descriptor[:7] = b"\x01CD001\x01"
     descriptor[40:72] = name.encode().ljust(32)
-    for offset, value, length in ((80, total // sector, 4), (128, sector, 2)):
+    for offset, value, length in ((80, total // block, 4), (128, block, 2)):
         # Each number is there twice, for both byte orders
         numbers = value.to_bytes(length, "little") + value.to_bytes(length, "big")
         descriptor[offset : offset + 2 * length] = numbers
@@ -1493,6 +1494,35 @@ def test_bluevm_wizard_storage_iso_content(tmp_path, role):
         assert _make_iso(path, name, total, size) == iso
         message = _storage_message(conn, path, role)
         assert message == (incomplete % missing if missing else None)
+    # The header names the size of a block too
+    _make_iso(path, name, 3 * mib, block=1024)
+    assert _storage_message(conn, path, role) is None
+
+
+@pytest.mark.parametrize("role", [ROLE_WINDOWS, ROLE_VIRTIO_WIN])
+def test_bluevm_wizard_storage_iso_volume(tmp_path, monkeypatch, role):
+    """
+    virt-manager makes a pool of the folder of a chosen ISO, so a download
+    can be a volume: its content counts like that of any other file
+    """
+    conn = wizard_conn()
+    xml = "<pool type='dir'><name>downloads</name><target><path>%s</path></target></pool>"
+    pool = conn.storagePoolDefineXML(xml % tmp_path, 0)
+    pool.create(0)
+    pool.createXML("<volume><name>x.iso</name><capacity>1024</capacity></volume>", 0)
+    image = tmp_path / "x.iso"
+    assert conn.storageVolLookupByPath(str(image)).name() == "x.iso"
+    image.write_text("milk, bread")
+    message = _storage_message(conn, str(image), role)
+    assert message == "'%s' is not an ISO image." % image
+    _make_iso(image, "virtio-win-0.1.302" if role == ROLE_VIRTIO_WIN else "CCCOMA_X64FRE")
+    assert _storage_message(conn, str(image), role) is None
+
+    # A FIFO is a file volume too, and open() would wait for its other end
+    image.unlink()
+    os.mkfifo(image)
+    monkeypatch.setattr(wizard, "open", _never("open()"), raising=False)
+    assert _storage_message(conn, str(image), role) is None
 
 
 def test_bluevm_wizard_storage_iso_unreadable(tmp_path, monkeypatch):

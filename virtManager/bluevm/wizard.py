@@ -69,6 +69,7 @@ _FIELD_FOCUS = {
     "disk_gib": "disk-size",
     "disk_path": "disk-path",
 }
+_ISO_FIELDS = ("install_iso", "virtio_win_iso")
 # The order of the rows of a list
 _STATUS_ORDER = (
     hostcheck.STATUS_ERROR,
@@ -79,7 +80,7 @@ _STATUS_ORDER = (
 # The labels of a page that can show one of its problems already
 _LIVE_LABELS = {
     wizard.PAGE_RESOURCES: ("mem-warnings", "cpu-warnings"),
-    wizard.PAGE_MEDIA: ("disk-warnings", "disk-erase-note"),
+    wizard.PAGE_MEDIA: ("iso-warnings", "disk-warnings", "disk-erase-note"),
     wizard.PAGE_GPU: ("gpu-readiness",),
 }
 
@@ -332,6 +333,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._suggested = None
         # The code changes the widgets, not the user
         self._filling = False
+        # The wizard.Problem list in the label "iso-warnings"
+        self._iso_warnings = []
 
         # Every worker gets a new generation. Results of an older one are dropped.
         self._generation = 0
@@ -365,6 +368,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
                 "on_bluevm_wizard_resources_changed": self._resources_changed_cb,
                 "on_bluevm_wizard_strategy_changed": self._strategy_changed_cb,
                 "on_bluevm_wizard_media_changed": self._media_changed_cb,
+                "on_bluevm_wizard_iso_changed": self._iso_changed_cb,
                 "on_bluevm_wizard_iso_windows_browse_clicked": self._browse_iso_windows_cb,
                 "on_bluevm_wizard_iso_windows_pool_clicked": self._pool_iso_windows_cb,
                 "on_bluevm_wizard_iso_virtio_browse_clicked": self._browse_iso_virtio_cb,
@@ -855,12 +859,17 @@ class vmmBlueVMWizard(vmmGObjectUI):
         problems, users, facts = found
         if facts is not self._facts:
             self._load_facts(facts)
+        new_warnings = []
         if self._page() == wizard.PAGE_MEDIA:
             self._show_disk_users(users)
-        self._finish_page(problems)
+            new_warnings = self._show_iso_warnings(problems)
+        self._finish_page(problems, new_warnings)
 
-    def _finish_page(self, problems):
-        """Go to the next page, or stay and say what is wrong"""
+    def _finish_page(self, problems, new_warnings=()):
+        """
+        Go to the next page, or stay and say what is wrong. Warnings that
+        the page shows only since this check keep the user here once.
+        """
         page = self._page()
         live = "\n".join(self.widget(name).get_text() for name in _LIVE_LABELS.get(page, ()))
         self._set_rows(
@@ -880,6 +889,14 @@ class vmmBlueVMWizard(vmmGObjectUI):
                 hint = "%s %s" % (more, hint)
             self._set_focus(_FIELD_FOCUS.get(errors[0].field, "wizard-forward"))
             self.err.val_err(errors[0].message, hint)
+            return
+        if new_warnings:
+            self._set_focus(_FIELD_FOCUS[new_warnings[0].field])
+            text = _(
+                "Read the warning below the ISO files. Choose another file, or click Forward "
+                "again to continue."
+            )
+            self._show_line(text, hostcheck.STATUS_WARNING)
             return
 
         self._set_page(wizard.PAGES[wizard.PAGES.index(page) + 1])
@@ -1046,8 +1063,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
     def _disk_warnings(self, pool, gib):
         """
         What check_page() warns about for a new disk of ``gib`` GiB in
-        ``pool``, in its words. That check asks libvirt, so it runs only on
-        Forward, and a warning does not keep the user on the page.
+        ``pool``, in its words. That check asks libvirt, so it does not run
+        on every change, and these warnings do not keep the user on the page.
         """
         warnings = []
         if self.widget("disk-growth-ack").get_active():
@@ -1087,11 +1104,48 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._set_text("disk-erase-note", "\n".join([note] + texts))
         self._show_tick("disk-shared-ack", bool(texts))
 
+    def _check_isos(self):
+        """Warn about an ISO file as soon as the user has chosen it with a button"""
+        if self.conn.is_active():
+            self._start_worker(
+                _("Checking your choices..."),
+                wizard.check_page,
+                [wizard.PAGE_MEDIA, self._read_choices(), self._facts, self._results],
+                self._show_iso_warnings,
+            )
+
+    def _show_iso_warnings(self, problems):
+        """
+        Show the warnings among ``problems`` about the two ISO files, and
+        return those that the page did not show before
+        """
+        warnings = [
+            problem
+            for problem in problems
+            if problem.field in _ISO_FIELDS and problem.severity == wizard.SEVERITY_WARNING
+        ]
+        new = [problem for problem in warnings if problem not in self._iso_warnings]
+        self._iso_warnings = warnings
+        lines = [_status_line(hostcheck.STATUS_WARNING, problem.message) for problem in warnings]
+        self._set_text("iso-warnings", "\n".join(lines))
+        return new
+
     def _media_changed_cb(self, src_ignore):
         if self._filling:
             return
         self._update_media()
         self._choices_changed()
+
+    def _iso_changed_cb(self, src):
+        # A warning about the other file still holds
+        self._show_iso_warnings(
+            [
+                problem
+                for problem in self._iso_warnings
+                if self.widget(_FIELD_FOCUS[problem.field]) != src
+            ]
+        )
+        self._media_changed_cb(src)
 
     def _pool_changed_cb(self, src_ignore):
         if self._filling:
@@ -1116,6 +1170,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
 
         def finish_cb(src_ignore, path):
             self.widget(name).set_text(path)
+            if reason == vmmStorageBrowser.REASON_ISO_MEDIA:
+                self._check_isos()
 
         self._storage_browser.set_vm_name(self.widget("vm-name").get_text().strip())
         self._storage_browser.set_finish_cb(finish_cb)
@@ -1149,6 +1205,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
             return
         self.config.set_default_directory(data.gsettings_key, os.path.dirname(path))
         self.widget(name).set_text(path)
+        self._check_isos()
 
     def _browse_iso_windows_cb(self, src_ignore):
         self._browse_iso("iso-windows")

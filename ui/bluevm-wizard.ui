@@ -863,7 +863,7 @@
                                 <property name="can-focus">True</property>
                                 <property name="hexpand">True</property>
                                 <property name="activates-default">True</property>
-                                <signal name="changed" handler="on_bluevm_wizard_media_changed" swapped="no"/>
+                                <signal name="changed" handler="on_bluevm_wizard_iso_changed" swapped="no"/>
                                 <child internal-child="accessible">
                                   <object class="AtkObject" id="iso-windows-atkobject">
                                     <property name="AtkObject::accessible-name">iso-windows</property>
@@ -933,7 +933,7 @@
                                 <property name="can-focus">True</property>
                                 <property name="hexpand">True</property>
                                 <property name="activates-default">True</property>
-                                <signal name="changed" handler="on_bluevm_wizard_media_changed" swapped="no"/>
+                                <signal name="changed" handler="on_bluevm_wizard_iso_changed" swapped="no"/>
                                 <child internal-child="accessible">
                                   <object class="AtkObject" id="iso-virtio-atkobject">
                                     <property name="AtkObject::accessible-name">iso-virtio</property>
@@ -981,6 +981,24 @@
                               <packing>
                                 <property name="left-attach">3</property>
                                 <property name="top-attach">1</property>
+                              </packing>
+                            </child>
+                            <child>
+                              <object class="GtkLabel" id="iso-warnings">
+                                <property name="can-focus">False</property>
+                                <property name="wrap">True</property>
+                                <property name="xalign">0</property>
+                                <property name="wrap-mode">word-char</property>
+                                <child internal-child="accessible">
+                                  <object class="AtkObject" id="iso-warnings-atkobject">
+                                    <property name="AtkObject::accessible-name">iso-warnings</property>
+                                  </object>
+                                </child>
+                              </object>
+                              <packing>
+                                <property name="left-attach">0</property>
+                                <property name="top-attach">2</property>
+                                <property name="width">4</property>
                               </packing>
                             </child>
                           </object>

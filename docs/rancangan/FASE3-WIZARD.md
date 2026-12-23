@@ -693,8 +693,8 @@ because v1 has no use for host devices as optical media.
 
    A file that blueVM cannot read is no problem of this step: QEMU has to read
    it, and libvirt often gives the files of its pools to root alone. The step
-   runs where the other three do, on Forward and for the preview, and not while
-   the user writes the path.
+   runs where the other three do, on Forward, for the preview and after a button
+   has filled an ISO field (section 5.4), and not while the user writes the path.
 
 The texts:
 
@@ -2122,7 +2122,7 @@ and check buttons have mnemonic labels.
 | `vmm-bluevm-wizard` | GtkWindow | Title "New Windows VM - blueVM" (code sets "%(connection)s - New Windows VM - blueVM"), 760x640 |
 | `wizard-header` | GtkLabel | "Step %(number)d of %(total)d: %(title)s" |
 | `wizard-pages` | GtkNotebook | show-tabs False; pages `page-host`, `page-resources`, `page-media`, `page-gpu`, `page-summary` |
-| `wizard-busy-box`, `wizard-spinner`, `wizard-busy` | GtkBox, GtkSpinner, GtkLabel | Worker in progress, or the inline worker error (section 5.7) |
+| `wizard-busy-box`, `wizard-spinner`, `wizard-busy` | GtkBox, GtkSpinner, GtkLabel | Worker in progress, the inline worker error (section 5.7), or that Forward stayed for a warning (section 5.4) |
 | `wizard-cancel`, `wizard-back`, `wizard-forward`, `wizard-create` | GtkButton | "_Cancel", "_Back", "_Forward", "C_reate" (Create is visible only on the summary page) |
 | `host-summary-icon`, `host-summary` | GtkImage, GtkLabel | `hostcheck.summarize(results)` |
 | `host-list` | GtkListBox | Non-OK results. Rows reuse `virtManager.bluevm.hostcheck.result_markup`, `status_icon_name`, `accessible_name` and `accessible_description` (public helpers; not modified) |
@@ -2137,6 +2137,7 @@ and check buttons have mnemonic labels.
 | `vm-name`, `vm-name-hint` | GtkEntry, GtkLabel | Default `suggest_vm_name()`. The hint: "Letters, digits, dots, hyphens and underscores." |
 | `iso-windows`, `iso-windows-browse`, `iso-windows-pool` | GtkEntry, GtkButton, GtkButton | "Browse..." opens the file chooser, "From a Storage Pool..." the `vmmStorageBrowser` with REASON_ISO_MEDIA (section 5.4) |
 | `iso-virtio`, `iso-virtio-browse`, `iso-virtio-pool` | GtkEntry, GtkButton, GtkButton | Same; pre-filled with `facts.virtio_win_hint` |
+| `iso-warnings` | GtkLabel | What `check_page` warns about for the two ISO files (section 5.4) |
 | `media-help` | GtkLabel | Where the ISOs come from (blueVM downloads nothing) |
 | `disk-new`, `disk-existing` | GtkRadioButton | "Create a _new disk in a storage pool", "Use an _existing disk image file" |
 | `disk-pool`, `disk-size`, `disk-pool-free` | GtkComboBoxText, GtkSpinButton, GtkLabel | Active qcow2-capable pools, default first; GiB (default `suggest_disk_gib`); "%(free)s free, as libvirt last measured it" |
@@ -2186,8 +2187,18 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     the wizard stays on the page.
   - Warnings show inline on the page. They do not keep the user there, so
     labels show them while the user chooses, in the words of `check_page`:
-    `mem-warnings`, `cpu-warnings`, `disk-warnings` and `gpu-readiness`. The
-    list of the page has only what these labels do not say.
+    `mem-warnings`, `cpu-warnings`, `iso-warnings`, `disk-warnings` and
+    `gpu-readiness`. The list of the page has only what these labels do not
+    say.
+  - **Warnings about an ISO file (guiw-c1)** need the content of the file, and
+    nothing reads it while the user types.
+    - When a button has filled an ISO field, a worker runs `check_page` at once,
+      and `iso-warnings` shows what it warns about for the two files. Errors
+      still come on Forward. Without an active connection nothing runs.
+    - Another path in a field takes away the warning about its own file only.
+    - Forward stays on the page once for a warning that `iso-warnings` did not
+      show before, as after a typed path. The field gets the focus, and the line
+      above the buttons says that a second click on Forward continues.
   - After an error about the memory the hint names the largest custom size. When
     the host has too little memory for any size, it says instead that no choice
     on the page can help.
@@ -3128,7 +3139,10 @@ negative:
     each other's field;
   - a text, an empty file, a download that stopped, one byte too few, and data
     after the image;
-  - no more than 40 KiB are read, and a file that cannot be read is no problem.
+  - no more than 40 KiB are read, and a file that cannot be read is no problem;
+  - an image with blocks of 1024 bytes;
+  - a file that is a volume of a pool, as after virt-manager made a pool of the
+    folder of an ISO. A volume that is a FIFO is not opened.
 - **Storage safety (SAF-01).**
   - A block device as the disk and as an ISO, through the
     `stat.S_ISBLK = stat.S_ISREG` monkeypatch of the profile tests on a tmp
@@ -3420,9 +3434,9 @@ selected pool".
   shown before Forward.
 - **Media.**
   - "Browse..." of an ISO field opens the file chooser, which starts in the right
-    folder, remembers it and fills its own field (gui-8). Cancel changes
-    nothing, and neither does a file that the user chooses after the connection
-    was lost or removed.
+    folder, remembers it and fills its own field (gui-8). A folder that the user
+    cannot read counts for nothing. Cancel changes nothing, and neither does a
+    file that the user chooses after the connection was lost or removed.
   - The buttons for the storage pools, and "Browse..." on a remote connection,
     open the storage browser with the right reason.
   - A dir pool is offered and the logical pool is not.
@@ -3432,6 +3446,10 @@ selected pool".
     `disk_shared_ack`.
   - Every warning of `check_page` about a new disk shows before Forward, and
     only once after Back.
+  - The warning about another ISO in the virtio-win field shows as soon as the
+    file chooser or the storage browser has filled the field. After a typed path
+    Forward stays once and says why. Another path in the field takes the warning
+    away, and one in the other field does not (guiw-c1).
 - **GPU and display.**
   - Only ready GPUs get a radio, and the function rows show the drivers.
   - "row-activated" chooses the GPU of the row. A GPU that is gone when the
@@ -3653,10 +3671,15 @@ make at least one test fail.
     is the emulated display or Looking Glass;
   - take a complete ISO for an incomplete one, mind the case of its volume name,
     refuse one that blueVM cannot read, or read that of a remote host here;
+  - skip the content of an ISO that is a volume of a pool, take every block for
+    2048 bytes, or open a FIFO;
+  - show the warning about an ISO only on the summary, keep it for another path,
+    or stay on the page for one that the page shows already;
   - look for the card only in VMs that run, or say of each running VM that it
     uses the card now;
   - show the pool buttons for a remote host, start the file chooser in the
-    remembered folder first, or take a file after the connection was lost;
+    remembered folder first or in one that the user cannot read, or take a file
+    after the connection was lost;
   - do not refresh the pool after Create, or only when it worked, or refresh it
     after Start Over without a deletion.
 
@@ -4074,7 +4097,8 @@ Section numbers in the table refer to this spec.
 
 In the rehearsal somebody used the real program on a virtual screen in a throwaway
 Fedora 45 VM, as the owner would. A second VM confirmed each finding. These rows
-are about the wizard.
+are about the wizard. The rows guiw-c1 and guiw-c2 come from an independent check
+of the fixes.
 
 | ID | Severity | Disposition | What changed |
 |---|---|---|---|
@@ -4083,3 +4107,5 @@ are about the wizard.
 | gui-17 | minor | fixed | **Problem:** the wizard took any file as an ISO, also a text, and each of the two ISO files in the other's field. The user found out at a black screen. <br>**Fix:** the media page reads the header of a local file: is it an ISO image, is it complete, and which of the two is it (§3.5)? <br>**Tests:** §6.5. |
 | gui-18 | minor | fixed (the wizard) | **Problem:** nothing said that another VM has the card and runs. <br>**Fix:** the GPU page and the summary name each other VM with the card, and whether it runs now. That is no error: several VMs can have the card, but only one of them can run (§3.3, §3.4, §3.8). <br>**Tests:** §6.5, §6.6. |
 | gui-20 | minor | fixed | **Problem:** after Create virt-manager did not know the new disk, so Edit > Delete in the same session left the file behind without a word, up to 70 GB. <br>**Fix:** the wizard has virt-manager refresh the pool, after a failed Create too, and the Setup tab after Start Over with the deletion of the disk (§5.5). <br>**Tests:** §6.6. |
+| guiw-c1 | minor | fixed | **Problem:** the page where the user chooses the files did not show the warning about another ISO in the virtio-win field. It came first on the summary, below the part that shows without scrolling. <br>**Fix:** `iso-warnings` shows it as soon as a button has filled the field. After a typed path Forward stays on the page once (§5.3, §5.4). <br>**Tests:** §6.6. |
+| guiw-c2 | minor | fixed | **Problem:** no test noticed when the content of an ISO in a pool was not checked, when the block size in its header was ignored, when a FIFO was opened, or when the file chooser started in a folder that the user cannot read. The code was right. <br>**Fix:** tests (§6.5, §6.6). |
