@@ -34,9 +34,11 @@ import dataclasses
 import logging
 import os
 import re
+import threading
 import types
 import xml.etree.ElementTree as ET
 
+import libvirt
 import pytest
 
 from tests import bluevm_gtkstub as gtkstub
@@ -54,6 +56,7 @@ from tests.bluevm_testutil import (
     WINDOWS_ISO,
     FakeHostTree,
     forbid_real_access,
+    libvirt_error,
     topo,
     wizard_conn,
 )
@@ -730,6 +733,28 @@ def _pool(name, free_gib, **overrides):
     return wizard.PoolInfo(**values)
 
 
+def _measure(monkeypatch, free):
+    """
+    Let a storage pool have the free space of its last refresh, as in libvirt.
+    ``free`` maps a pool to the GiB that it has free now.
+    """
+    found = dict(free)
+    real_info = libvirt.virStoragePool.info
+    real_refresh = libvirt.virStoragePool.refresh
+
+    def info(pool):
+        state = real_info(pool)
+        return state[:3] + [found[pool.name()] * GIB] if pool.name() in found else state
+
+    def refresh(pool, flags=0):
+        if pool.name() in free:
+            found[pool.name()] = free[pool.name()]
+        return real_refresh(pool, flags)
+
+    monkeypatch.setattr(libvirt.virStoragePool, "info", info)
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", refresh)
+
+
 def _other_iso(tmp_path):
     """The path of an ISO image whose header does not name virtio-win"""
     image = tmp_path / "other.iso"
@@ -1072,7 +1097,12 @@ def test_bluevm_wizard_ui_open(make):
     for name in ("host-conn-problem", "host-list", "host-problems"):
         assert not ui.sees(name), name
     # The functions of the model got the libvirt connection
-    for name in ("hostcheck.run_host_checks", "wizard.gather_host_facts", "wizard.suggest_vm_name"):
+    for name in (
+        "hostcheck.run_host_checks",
+        "wizard.refresh_pools",
+        "wizard.gather_host_facts",
+        "wizard.suggest_vm_name",
+    ):
         assert [call["conn"] for call in ui.recorders[name].calls] == [ui.host.conn], name
 
 
@@ -1415,6 +1445,134 @@ def test_bluevm_wizard_ui_worker_error_of_choices(make):
     ui.work()
     assert ui.page == PAGE_MEDIA
     assert ui.checked(PAGE_RESOURCES).name == "windows"
+
+
+def test_bluevm_wizard_ui_refresh_in_worker(make):
+    """
+    POOL-1: libvirt reads the storage pools again each time before the facts
+    are read. That can take a while, so only the threads ask for it.
+    """
+    ui = make()
+    calls = []
+
+    def record(name):
+        recorder = ui.recorders["wizard." + name]
+        func = recorder.func
+        recorder.func = lambda *args: calls.append(name) or func(*args)
+
+    for name in ("refresh_pools", "gather_host_facts", "check_page", "build_preview"):
+        record(name)
+
+    def in_thread(action, *args):
+        """What the thread calls that ``action`` starts"""
+        action(*args)
+        # The main loop checks a page only with the facts that it has
+        assert set(calls) <= {"check_page"}
+        del calls[:]
+        gtkstub.run_thread(ui.win)
+        found = calls[:]
+        del calls[:]
+        gtkstub.run_idle(ui.win)
+        assert set(calls) <= {"check_page"}
+        del calls[:]
+        return found
+
+    new_facts = ["refresh_pools", "gather_host_facts"]
+    assert in_thread(ui.show) == new_facts
+    assert in_thread(ui.click, "host-recheck") == new_facts
+    ui.goto(PAGE_MEDIA)
+    del calls[:]
+    # No ISO file: the check runs again with the new facts
+    assert in_thread(ui.click, "wizard-forward") == ["check_page"] + new_facts + ["check_page"]
+    ui.write("iso-windows", WINDOWS_ISO)
+    ui.write("iso-virtio", VIRTIO_WIN_ISO)
+    assert in_thread(ui.click, "wizard-forward") == ["check_page"]
+    assert ui.page == PAGE_GPU
+    assert in_thread(ui.click, "wizard-forward") == new_facts + ["build_preview"]
+    assert ui.can_use("wizard-create")
+
+
+def test_bluevm_wizard_ui_one_refresh(make):
+    """
+    POOL-1: Cancel does not wait for the worker. When the wizard is opened
+    again meanwhile, the next worker lets the first refresh end.
+    """
+    ui = make()
+    running = []
+    both = threading.Event()
+    seen = []
+
+    def refresh(_conn):
+        running.append(None)
+        if len(running) > 1:
+            both.set()
+        seen.append(both.wait(0.2))
+        running.pop()
+
+    ui.recorders["wizard.refresh_pools"].func = refresh
+    ui.show()
+    ui.click("wizard-cancel")
+    ui.show()
+    threads = [
+        threading.Thread(target=gtkstub.run_thread, args=[ui.win], daemon=True) for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(30)
+    # Each had its turn, and never while the other one ran
+    assert seen == [False, False]
+    gtkstub.run_idle(ui.win)
+    assert ui.can_use("wizard-forward")
+
+
+def test_bluevm_wizard_ui_refresh_error(make, monkeypatch):
+    """POOL-1: libvirt cannot refresh the pools now. The wizard goes on with the old numbers."""
+
+    def busy(_pool, _flags=0):
+        raise libvirt_error(message="the pool has asynchronous jobs running")
+
+    ui = make()
+    free = wizard.gather_host_facts(ui.host.conn).pool("default").available
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", busy)
+    ui.goto(PAGE_SUMMARY)
+    assert ui.recorders["wizard.refresh_pools"].calls
+    assert ui.errors() == []
+    assert ui.win._facts.pool("default").available == free
+    assert ui.can_use("wizard-create")
+
+
+@pytest.mark.parametrize("page", [PAGE_RESOURCES, PAGE_MEDIA])
+def test_bluevm_wizard_ui_error_gone(make, page):
+    """
+    An error that holds only for the old facts keeps nobody on the page. What
+    it said about the other VMs with the disk image is gone too.
+    """
+    ui = make().goto(page)
+    if page == PAGE_MEDIA:
+        ui.write("iso-windows", WINDOWS_ISO)
+        ui.write("iso-virtio", VIRTIO_WIN_ISO)
+        ui.click("disk-existing")
+        ui.write("disk-path", IMAGES + "existing.qcow2")
+    old = ui.win._facts
+    recorder = ui.recorders["wizard.check_page"]
+    check_page = recorder.func
+
+    def check(conn, name, choices, facts, results):
+        if facts is old and not choices.disk_shared_ack:
+            return [_error(name, None, "Another VM used it")]
+        return check_page(conn, name, choices, facts, results)
+
+    recorder.func = check
+    ui.forward()
+    assert ui.page == PAGES[PAGES.index(page) + 1]
+    assert ui.errors() == []
+    assert ui.win._facts is not old
+    ui.click("wizard-back")
+    assert "Another VM used it" not in str(ui.rows(page + "-problems"))
+    if page == PAGE_MEDIA:
+        assert ui.text("disk-erase-note") == ERASE_NOTE
+        assert not ui.sees("disk-shared-ack")
 
 
 @pytest.mark.parametrize(
@@ -2283,9 +2441,7 @@ def test_bluevm_wizard_ui_pools(make):
         pool.uuid,
     )
     assert choices.disk_gib == wizard.suggest_disk_gib(pool)
-    assert ui.text("disk-pool-free") == "%s free, as libvirt last measured it" % (
-        wizard.format_size(pool.available)
-    )
+    assert ui.text("disk-pool-free") == wizard.format_size(pool.available) + " free"
 
     # Another pool brings its own size and its own free space
     small = ui.win._facts.pool("small")
@@ -2346,6 +2502,55 @@ def test_bluevm_wizard_ui_pool_gone(make):
     choices = ui.choices()
     assert (choices.pool_name, choices.pool_uuid) == (None, None)
     assert (choices.install_iso, choices.disk_gib) == (WINDOWS_ISO, 70)
+
+
+def test_bluevm_wizard_ui_free_space(make, monkeypatch):
+    """
+    POOL-1: the user makes room for the disk while virt-manager runs. The
+    next Forward counts it. So do Check Again, and the wizard when it is
+    opened again.
+    """
+    free = {"default": 82}
+    _measure(monkeypatch, free)
+    ui = make().goto(PAGE_MEDIA)
+    assert ui.text("disk-pool-free") == "82 GiB free"
+    ui.write("iso-windows", WINDOWS_ISO)
+    ui.write("iso-virtio", VIRTIO_WIN_ISO)
+    ui.turn("disk-size", 70)
+    ui.forward()
+    assert ui.errors()[0][1].startswith("The pool 'default' has 82 GiB free. A disk of 70 GiB")
+    assert "Choose at most 62 GiB, or tick" in ui.errors()[0][1]
+
+    # Not enough: the error and the page have the same new number
+    free["default"] = 88
+    ui.forward()
+    assert ui.page == PAGE_MEDIA
+    assert ui.errors()[1][1].startswith("The pool 'default' has 88 GiB free. A disk of 70 GiB")
+    assert "Choose at most 68 GiB, or tick" in ui.errors()[1][1]
+    assert ui.text("disk-pool-free") == "88 GiB free"
+
+    free["default"] = 95
+    ui.forward()
+    assert ui.page == PAGE_GPU
+    assert len(ui.errors()) == 2
+    ui.click("wizard-back")
+    assert ui.text("disk-pool-free") == "95 GiB free"
+    assert not ui.sees("disk-growth-ack")
+
+    free["default"] = 120
+    ui.click("wizard-back")
+    ui.click("wizard-back")
+    ui.click("host-recheck")
+    ui.work()
+    ui.goto(PAGE_MEDIA)
+    assert ui.text("disk-pool-free") == "120 GiB free"
+    assert ui.choices().disk_gib == 70
+
+    free["default"] = 148
+    ui.win.close()
+    ui.goto(PAGE_MEDIA)
+    assert ui.text("disk-pool-free") == "148 GiB free"
+    assert ui.choices().disk_gib == 128
 
 
 def test_bluevm_wizard_ui_growth_tick(make):
@@ -3009,6 +3214,33 @@ def test_bluevm_wizard_ui_summary_facts(make):
     assert call["results"] == ui.host.results
     ui.click("wizard-back")
     assert ui.text("gpu-readiness") == GPU_READY + CARD_NOTES
+
+
+def test_bluevm_wizard_ui_summary_free_space(make, monkeypatch):
+    """
+    POOL-1: a download took the room for the disk while the wizard was open.
+    The summary says so, and not only Create.
+    """
+    free = {"default": 110}
+    _measure(monkeypatch, free)
+    ui = make()
+    ui.host.preview = None
+    ui.goto(PAGE_GPU)
+    assert ui.choices().disk_gib == 90
+    free["default"] = 100
+    ui.forward()
+    assert ui.page == PAGE_SUMMARY
+    assert not ui.can_use("wizard-create")
+    ((title, text),) = ui.rows("summary-problems")
+    assert title == "Error: Windows files and disk"
+    assert text.startswith("The pool 'default' has 100 GiB free. A disk of 90 GiB can grow")
+    assert "Choose at most 80 GiB, or tick" in text
+    ui.click("wizard-back")
+    ui.click("wizard-back")
+    assert ui.text("disk-pool-free") == "100 GiB free"
+    ui.turn("disk-size", 80)
+    ui.goto(PAGE_SUMMARY)
+    assert ui.can_use("wizard-create")
 
 
 def test_bluevm_wizard_ui_summary_ends_a_tick(make):

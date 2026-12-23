@@ -12,6 +12,7 @@ tmp_path are used; static fixture domains are never changed.
 """
 
 import dataclasses
+import logging
 import os
 import stat
 import subprocess
@@ -134,6 +135,7 @@ from virtinst.bluevm.wizard import (
     guest_storage_problems,
     max_memory_gib,
     memory_plan,
+    refresh_pools,
     storage_problems,
     suggest_disk_gib,
     suggest_vm_name,
@@ -346,6 +348,41 @@ def _set_free(monkeypatch, name, free):
         return state[:3] + [free] if pool.name() == name else state
 
     monkeypatch.setattr(libvirt.virStoragePool, "info", info)
+
+
+class _Folders:
+    """
+    The folders of the storage pools. As with libvirt's storage driver,
+    info() gives what the last refresh() found there. ``free`` maps a pool to
+    the GiB that it has free now, ``errors`` one to what its refresh raises,
+    and ``refreshed`` names the pools in the order of the refreshes.
+    """
+
+    def __init__(self, monkeypatch, **free):
+        self.free = free
+        self.errors = {}
+        self.refreshed = []
+        self._found = dict(free)
+        self._info = libvirt.virStoragePool.info
+        self._refresh = libvirt.virStoragePool.refresh
+        monkeypatch.setattr(libvirt.virStoragePool, "info", lambda pool: self.info(pool))
+        monkeypatch.setattr(
+            libvirt.virStoragePool, "refresh", lambda pool, flags=0: self.refresh(pool, flags)
+        )
+
+    def info(self, pool):
+        state = self._info(pool)
+        found = self._found.get(pool.name())
+        return state if found is None else state[:3] + [found * GIB]
+
+    def refresh(self, pool, flags):
+        name = pool.name()
+        self.refreshed.append(name)
+        if name in self.errors:
+            raise self.errors[name]
+        if name in self.free:
+            self._found[name] = self.free[name]
+        return self._refresh(pool, flags)
 
 
 def _host(tmp_path, driver="nouveau", audio_driver="snd_hda_intel", **kwargs):
@@ -834,6 +871,91 @@ def test_bluevm_wizard_facts_driver_support(monkeypatch, names, missing, empty, 
         monkeypatch.setattr(libvirt.virConnect, name, _fail(libvirt_error(message="no daemon")))
     with pytest.raises(libvirt.libvirtError, match="no daemon"):
         gather_host_facts(wizard_conn(), topology=topo(APU))
+
+
+def _free_gib(conn):
+    """The free space of each pool for a new disk, as the wizard shows it"""
+    facts = gather_host_facts(conn, topology=topo(APU))
+    return {pool.name: pool.available // GIB for pool in facts.pools if pool.can_create_qcow2}
+
+
+@pytest.mark.parametrize("variant", [VARIANT_MAIN, VARIANT_REMOTE])
+def test_bluevm_wizard_refresh_pools(monkeypatch, variant):
+    """
+    POOL-1: libvirt measures a pool only when it is refreshed. The facts have
+    the free space of now after refresh_pools(), and never refresh by
+    themselves. Nothing else changes, also not the pool that is stopped.
+    """
+    folders = _Folders(monkeypatch, default=82, small=50, isos=100)
+    conn = wizard_conn(variant)
+    folders.free.update(default=95, small=5)
+    before = state_snapshot(conn)
+    assert _free_gib(conn) == {"default": 82, "small": 50, "isos": 100}
+    assert not folders.refreshed
+    refresh_pools(conn)
+    # Each once, and not the logical pool
+    assert sorted(folders.refreshed) == ["default", "isos", "small"]
+    assert _free_gib(conn) == {"default": 95, "small": 5, "isos": 100}
+    assert state_snapshot(conn) == before
+
+
+def test_bluevm_wizard_refresh_pools_network_share(monkeypatch):
+    """
+    A pool on a network share can hold a new disk too, but its refresh would
+    wait for a server that is gone, and the wizard with it
+    """
+    folders = _Folders(monkeypatch)
+    conn = wizard_conn()
+    for pool_type, source in (
+        ("fs", "<device path='/dev/bluevm-vg/data'/>"),
+        ("netfs", "<host name='nas.example.com'/><dir path='/export'/>"),
+    ):
+        xml = (
+            "<pool type='%s'><name>on-%s</name><source>%s</source>"
+            "<target><path>/bluevm-%s</path></target></pool>"
+            % (pool_type, pool_type, source, pool_type)
+        )
+        conn.storagePoolDefineXML(xml, 0).create(0)
+    assert sorted(_free_gib(conn)) == ["default", "isos", "on-fs", "on-netfs", "small"]
+    refresh_pools(conn)
+    assert sorted(folders.refreshed) == ["default", "isos", "on-fs", "small"]
+
+
+@pytest.mark.parametrize("name", ["default", "isos", "small"])
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        (libvirt.VIR_ERR_INTERNAL_ERROR, "the pool has asynchronous jobs running"),
+        (libvirt.VIR_ERR_OPERATION_DENIED, "read only access"),
+        (libvirt.VIR_ERR_NO_STORAGE_POOL, "no pool with matching uuid"),
+    ],
+)
+def test_bluevm_wizard_refresh_pools_error(monkeypatch, caplog, name, code, reason):
+    """
+    A pool that libvirt cannot refresh now keeps its old number and stops
+    nothing, whichever it is. The log has the reason.
+    """
+    caplog.set_level(logging.DEBUG, logger="virtinst")
+    folders = _Folders(monkeypatch, default=82, small=82, isos=82)
+    folders.free.update(default=95, small=95, isos=95)
+    folders.errors[name] = libvirt_error(code, reason)
+    conn = wizard_conn()
+    refresh_pools(conn)
+    assert sorted(folders.refreshed) == ["default", "isos", "small"]
+    assert _free_gib(conn) == dict({"default": 95, "small": 95, "isos": 95}, **{name: 82})
+    assert "Cannot refresh the storage pool %s: %s" % (name, reason) in caplog.text
+
+
+@pytest.mark.parametrize("code", [libvirt.VIR_ERR_NO_SUPPORT, libvirt.VIR_ERR_INTERNAL_ERROR])
+def test_bluevm_wizard_refresh_pools_no_list(monkeypatch, code):
+    """
+    Without storage pools, or without an answer about them, there is nothing
+    to refresh: gather_host_facts() tells the two apart
+    """
+    conn = wizard_conn(VARIANT_NONQEMU)
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", _never("virStoragePool.refresh"))
+    monkeypatch.setattr(libvirt.virConnect, "listAllStoragePools", _fail(libvirt_error(code)))
+    refresh_pools(conn)
 
 
 ###########
@@ -2215,9 +2337,8 @@ def test_bluevm_wizard_page_media_growth():
     """SAF-05: a disk that can fill the host's storage needs the tick"""
     session = _Session()
     numbers = (
-        "The pool 'small' has 50 GiB free, as libvirt last measured it. A disk of %d GiB can grow "
-        "until less than 20 GiB is left for the host, and then the host system and the VM stop "
-        "working properly."
+        "The pool 'small' has 50 GiB free. A disk of %d GiB can grow until less than 20 GiB is "
+        "left for the host, and then the host system and the VM stop working properly."
     )
     advice = (
         " Choose at most 30 GiB, or tick 'I understand that this disk can grow until it fills this "
@@ -3244,8 +3365,7 @@ def test_bluevm_wizard_create_confirmation_new(tmp_path):
     assert not confirmation.checkbox_required
     assert confirmation.details == [
         "blueVM creates the 80 GiB qcow2 volume 'win11-nvidia.qcow2' in the storage pool "
-        "'default'. It grows as Windows writes, up to 80 GiB; the pool has 100 GiB free, as "
-        "libvirt last measured it.",
+        "'default'. It grows as Windows writes, up to 80 GiB; the pool has 100 GiB free.",
         "If Create fails, blueVM deletes this volume again unless the new VM still refers to it.",
         "Create defines the VM. It does not start it and does not touch the GPU.",
         "The summary shows 1 warning.",
@@ -4078,6 +4198,35 @@ def test_bluevm_wizard_create_missing_file(monkeypatch, disk_mode):
     assert error.details == missing
 
 
+@pytest.mark.usefixtures("xml_backend")
+@both_disks
+def test_bluevm_wizard_create_after_refresh(monkeypatch, disk_mode):
+    """
+    POOL-1: after refresh_pools(), which the wizard calls before the summary,
+    libvirt does not list a file any more that was deleted by hand
+    """
+    session = _Session()
+    preview = _preview_for(session, disk_mode)
+    describe = libvirt.virStorageVol.XMLDesc
+    refresh = libvirt.virStoragePool.refresh
+
+    def no_file(vol, *args):
+        if vol.path() == OTHER_ISO:
+            raise libvirt_error(libvirt.VIR_ERR_NO_STORAGE_VOL)
+        return describe(vol, *args)
+
+    def read_folder(pool, flags=0):
+        if pool.name() == "isos":
+            pool.storageVolLookupByName("other.iso").delete(0)
+        return refresh(pool, flags)
+
+    monkeypatch.setattr(libvirt.virStorageVol, "XMLDesc", no_file)
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", read_folder)
+    assert _refused(monkeypatch, session, preview).message == _NO_ANSWER % _disk_of(preview)
+    refresh_pools(session.conn)
+    assert _create(session, preview).name == DEFAULT_VM_NAME
+
+
 def test_bluevm_wizard_create_search_bug(monkeypatch):
     """A bug in the search is no answer either, and its traceback is in the details"""
     session = _Session()
@@ -4257,8 +4406,12 @@ def test_bluevm_wizard_create_error_details():
 
 
 def test_bluevm_wizard_reads_only(tmp_path, monkeypatch):
-    """T-13: before Create, nothing in libvirt changes and no pool or network starts"""
+    """
+    T-13: before Create, nothing in libvirt changes and no pool or network
+    starts. No pool is refreshed either: only refresh_pools() does that.
+    """
     monkeypatch.setattr(DeviceDisk, "check_path_search", staticmethod(_Checker()))
+    monkeypatch.setattr(libvirt.virStoragePool, "refresh", _never("virStoragePool.refresh"))
     session = _Session(_host(tmp_path))
     conn = session.conn
     before = state_snapshot(conn)

@@ -195,7 +195,7 @@ tests. In particular:
 | `tests/test_bluevm_profile.py` | test | W0 | Assert `managed='no'` on every hostdev and regenerate the compare files. |
 | `tests/data/bluevm/compare/profile-default.xml`, `profile-install.xml` | data | W0 | Regenerated with `managed='no'` |
 | `virtinst/bluevm/provisioning.py` | new | W1 | Record model and XML, metadata store, marker check, stages, `evaluate()`, readiness and start gate, start/force-off/finalise/restore/discard/adopt, confirmations |
-| `virtinst/bluevm/wizard.py` | new | W2 | `WizardChoices`, `HostFacts`/`gather_host_facts()`, CPU options, page checks, storage safety, path access, `build_preview()`, `create_vm()` with rollback |
+| `virtinst/bluevm/wizard.py` | new | W2 | `WizardChoices`, `HostFacts`/`gather_host_facts()`, `refresh_pools()`, CPU options, page checks, storage safety, path access, `build_preview()`, `create_vm()` with rollback |
 | `virtinst/bluevm/diskusers.py` | new | W1b | Who uses a disk image (`disk_users()`, `DiskUsers`) and the comparison of storage paths, shared by `wizard.py` and `provisioning.py`. It imports no other blueVM module. |
 | `virtManager/bluevm/wizard.py` | new | W4 | `vmmBlueVMWizard` window (GTK) |
 | `ui/bluevm-wizard.ui` | new | W4 | Wizard window, GTK 3.22 |
@@ -363,6 +363,7 @@ class HostFacts:
     ready_gpus -> list[GPUChoice]
     gpu(address) -> GPUChoice | None
 
+def refresh_pools(conn) -> None
 def gather_host_facts(conn, hostfs=None, topology=None) -> HostFacts
 ```
 
@@ -416,11 +417,48 @@ anything. Its rules:
   `topology_error`.
 - **Pools.** `conn.listAllStoragePools(VIR_CONNECT_LIST_STORAGE_POOLS_ACTIVE)`,
   then `UUIDString()`, `info()` and the parsed pool XML (type, target path).
-  There is no `refresh()`, and an inactive pool is neither listed nor started.
+  There is no `refresh()`, so the free space is that of the last one, and an
+  inactive pool is neither listed nor started.
 - **Networks.** `conn.listAllNetworks()`, then `name()` and `isActive()`. The
   wizard never starts a network.
 - **virtio-win hint.** `VIRTIO_WIN_HINT` when `hfs` exists and
   `hfs.exists(VIRTIO_WIN_HINT)`.
+
+**`refresh_pools(conn)`** (POOL-1) comes before it. libvirt measures the free
+space of a pool, and looks for new and deleted files in it, only at a refresh.
+virt-manager asks for one when it connects ([S]
+virtManager/object/storagepool.py). Without another one, the wizard would show
+the free space of that time until virt-manager is started again, also after the
+user has made room for the disk. Upstream's own dialog for a new VM refreshes
+the default pool for this number too ([S] virtManager/device/addstorage.py:75).
+
+- **What it does.** libvirt reads the folder of the pool and the header of each
+  file in it again. Nothing in the folder changes.
+- **Which pools.** The active ones of the types `dir` and `fs`, one after the
+  other. The third type that can hold a new disk, `netfs`, is a network share.
+  When its server is gone, a refresh waits without an end: NFS tries again for
+  ever unless the mount says otherwise ([D] nfs(5)), and libvirt sets no limit
+  either. libvirt also keeps the pool locked meanwhile, so whatever else reads it
+  waits too, also another window of virt-manager. `info()` alone does not touch
+  the share and answers at once. So such a pool keeps its old number until
+  somebody refreshes it in Connection Details > Storage.
+- **Errors** are only logged, and the wizard goes on with the old number. libvirt
+  refuses a refresh while the pool has a job, for example while somebody makes a
+  volume in it. When it cannot read the folder, it stops the pool, as it does
+  when virt-manager connects. The facts do not have that pool any more then.
+- **On a remote connection** the same rules hold: libvirt works on that host.
+- **Who calls it.** The workers of the window, right before
+  `gather_host_facts()` (section 5.5). `check_page()`, `build_preview()` and
+  `create_vm()` never refresh a pool.
+- **Limit.** A pool of the type `dir` can also be on a network share: one that
+  the host itself has mounted. While its server does not answer, the worker
+  waits, the window shows the spinner, and the user can cancel. virt-manager
+  refreshes that pool when it connects, so with a server that was gone before,
+  the connection does not open at all ([S] virtManager/connection.py).
+
+What this says about libvirt was read in its installed storage driver, version
+12.6.0 ([S] `storagePoolRefresh()`, `storagePoolGetInfo()`). Nobody has seen it
+with a real pool yet (section 9 item 22).
 
 ### 3.4 Choices and page checks
 
@@ -491,8 +529,9 @@ pool and never builds a `StorageVolume` on it, because assigning a pool to a
 This qualification covers blueVM's own code only. The upstream storage
 browser, in which the user chooses a file of a storage pool (section 5.4),
 embeds `vmmHostStorage`, which offers pool start, stop and delete, and volume
-add and delete. virt-manager itself refreshes pools on connect (SAF-22), and
-the wizard has it refresh the pool of a new disk after Create (section 5.5).
+add and delete. virt-manager itself refreshes pools on connect (SAF-22). The
+wizard has libvirt refresh them before it reads the facts (`refresh_pools()`,
+section 3.3), and virt-manager the pool of a new disk after Create (section 5.5).
 
 **`suggest_disk_gib(pool)`** (SAF-05).
 - `room = pool.available // GiB - HOST_DISK_RESERVE_GIB`.
@@ -502,11 +541,13 @@ On a pool with 110 GiB free it suggests 90 GiB. On a pool with 60 GiB free
 it suggests 64 GiB, which is above `room`, so the media page shows the
 growth error until the user lowers the size or ticks the box.
 
-The media check and the preview use the free space that the pool has at that
-moment (`virStoragePool.info()`), as Create does, and not the older number of
-the host facts. So Create refuses a size that they accepted only when the pool
-shrank in between. The folder of the pool is read at that moment too, so the
-planned path is the one that the volume will get.
+The media check and the preview ask libvirt for the free space of the pool
+(`virStoragePool.info()`), as Create does, and do not use the older number of
+the host facts. The answer is as new as the last refresh, and the window
+refreshes the pools before the preview. So Create refuses a size that the
+preview accepted only when libvirt has another number since then. The folder of
+the pool is read at that moment too, so the planned path is the one that the
+volume will get.
 
 **`cpu_options`**: as v1.
 - It tries `plan_cpus(topology, max_vm_cores, strategy)` for
@@ -582,7 +623,10 @@ The search reads the lists of VMs, pools and volumes that the connection has
 those of the static fixture (T-11). They have two gaps:
 - They can be old. virt-manager reads the volumes of a pool again only after an
   event of that pool, such as a refresh, which upstream asks for whenever it has
-  made a volume. So an overlay that another program made can be missing.
+  made a volume. So an overlay that another program made can be missing. The
+  wizard's own refresh (section 3.3) is such an event too, but virt-manager
+  handles it in the GTK thread, so the worker that asked for the refresh can
+  still see the old list.
 - Upstream only logs a libvirt error while it makes them, and leaves out what it
   could not read.
 
@@ -601,7 +645,10 @@ refreshed ([S] libvirt 12.6.0 has the error "no storage vol with matching path";
 upstream makes an autostarted pool of the folder of a chosen ISO ([S]
 virtinst/diskbackend.py:138-166), and that can be the download folder. The
 search does not pass over such a volume, because it can also be an overlay on an
-unplugged disk. So the texts of Create and Start Over say how to go on.
+unplugged disk. The refresh before the preview takes such a file off the list
+(POOL-1). So it stops Create only when it was deleted after that, or when its
+pool is a network share. Start Over refreshes nothing. So the texts of both say
+how to go on.
 
 **`check_page` rules.** Every page check is also re-run by `build_preview`,
 so the acknowledgements are enforced without GTK (W-D20).
@@ -641,11 +688,11 @@ deleted while a VM still names it:
   would then be built on the new disk. Choose another name for the new VM or
   its disk volume."
 
-The growth error reads: "The pool '%(pool)s' has %(free)s free, as libvirt
-last measured it. A disk of %(size)d GiB can grow until less than
-%(reserve)d GiB is left for the host, and then the host system and the VM
-stop working properly. Choose at most %(max)d GiB, or tick 'I understand that
-this disk can grow until it fills this computer's storage'."
+The growth error reads: "The pool '%(pool)s' has %(free)s free. A disk of
+%(size)d GiB can grow until less than %(reserve)d GiB is left for the host, and
+then the host system and the VM stop working properly. Choose at most %(max)d
+GiB, or tick 'I understand that this disk can grow until it fills this
+computer's storage'."
 
 ### 3.5 Storage safety (SAF-01, W-D16)
 
@@ -739,7 +786,10 @@ to the stored XML (section 4.7).
 - An overlay outside the active pools that uses an image as its backing file is
   detected only through the XML of its VM, so normally only while that VM runs
   (section 3.4). The same goes for an overlay that another program put into the
-  folder of a pool, until that pool is refreshed ([D] libvirt).
+  folder of a pool, until that pool is refreshed ([D] libvirt), and for one on an
+  unplugged disk, from the next refresh on: libvirt then takes it off the list or
+  stops its pool. The wizard refreshes (section 3.3), and so does each start of
+  virt-manager.
 - Links on a remote host cannot be followed, so a VM that names an image
   through one is not detected there. The same goes on this computer for a link
   in a folder that the user who runs virt-manager may not search.
@@ -753,6 +803,10 @@ to the stored XML (section 4.7).
   (section 3.10).
 - An image file can hold data that Windows Setup erases. The summary and the
   Create confirmation say so for every existing disk.
+- A refresh also renews the format that libvirt reports. When the guest of a raw
+  volume wrote a qcow2 header into it, `profile.py` refuses that volume only
+  until the next refresh. After it, the volume counts as a qcow2 image and gets
+  the checks of one (docs/ARSITEKTUR.md).
 
 ### 3.6 Path access (QEMU must be able to read the disk and ISOs)
 
@@ -2249,7 +2303,7 @@ order and the named placeholders.
    Other names of those modules, such as `status_text` and `summarize`, may
    be imported by name. Two checks enforce the rule:
    `test_bluevm_gtkguard_worker_imports`, which checks the registry against
-   this design (3 modules, 20 names), and `check_workers()` with
+   this design (3 modules, 21 names), and `check_workers()` with
    `kept_workers()`, which run before every `run_thread()` and `run_job()`
    of the stand-ins and fail while a loaded `virtManager.bluevm` module, the
    package included, keeps a real registry function. They do not look into
@@ -2294,7 +2348,7 @@ and check buttons have mnemonic labels.
 | `iso-warnings` | GtkLabel | What `check_page` warns about for the two ISO files (section 5.4) |
 | `media-help` | GtkLabel | Where the ISOs come from (blueVM downloads nothing) |
 | `disk-new`, `disk-existing` | GtkRadioButton | "Create a _new disk in a storage pool", "Use an _existing disk image file" |
-| `disk-pool`, `disk-size`, `disk-pool-free` | GtkComboBoxText, GtkSpinButton, GtkLabel | Active qcow2-capable pools, default first; GiB (default `suggest_disk_gib`); "%(free)s free, as libvirt last measured it" |
+| `disk-pool`, `disk-size`, `disk-pool-free` | GtkComboBoxText, GtkSpinButton, GtkLabel | Active qcow2-capable pools, default first; GiB (default `suggest_disk_gib`); "%(free)s free" |
 | `disk-growth-ack` | GtkCheckButton | "I _understand that this disk can grow until it fills this computer's storage" (shown when the size exceeds the room; SAF-05) |
 | `disk-warnings` | GtkLabel | What `check_page` warns about for the new disk: its growth (with the tick), its size and the default pool |
 | `disk-path`, `disk-browse` | GtkEntry, GtkButton | REASON_IMAGE |
@@ -2374,14 +2428,18 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   - Create is sensitive only when `preview.can_create`.
   - Any change on an earlier page drops the preview, because the generation
     counter increases.
-- **New host facts.** The summary and a page check with an error gather the
-  host facts again. The choices stay, but a storage pool or a GPU that is not
-  offered any more leaves none chosen: the window never chooses another one.
+- **New host facts.** The summary and a page check with an error refresh the
+  storage pools and gather the host facts again. The choices stay, but a storage
+  pool or a GPU that is not offered any more leaves none chosen: the window never
+  chooses another one.
+- **An error is checked a second time** in the same worker, with the new facts
+  (POOL-1). So one click on Forward is enough after the user has made room for
+  the disk, and the number in an error is the one that the page shows.
 - **Back** is always possible, except on page 1 and during a Create job.
-- **The host page** runs `hostcheck.run_host_checks(backend)` and
-  `wizard.gather_host_facts(backend)` in one worker when the wizard opens and
-  on "Check Again". Forward is enabled when `check_page(PAGE_HOST)` has no
-  errors.
+- **The host page** runs `hostcheck.run_host_checks(backend)`,
+  `wizard.refresh_pools(backend)` and `wizard.gather_host_facts(backend)` in one
+  worker when the wizard opens and on "Check Again". Forward is enabled when
+  `check_page(PAGE_HOST)` has no errors.
 - **Cancel or close (SAF-24).** When the choices differ from what the wizard
   suggested on this host (name, CPU split, virtio-win ISO, pool, disk size
   and GPU), the wizard asks first:
@@ -2399,6 +2457,12 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
     `vmmBlueVMHostCheck` does.
   - An unexpected exception in a worker is logged with `log.exception` and
     shown inline (section 5.7).
+- **Refresh of the storage pools (POOL-1).** A worker of the wizard reads the
+  host facts with `_read_facts()`, which calls `wizard.refresh_pools()` first: a
+  refresh can take a while, so it never runs in the GTK thread. Back and Cancel
+  do not wait for a worker, so the next one can start while the last one still
+  refreshes. A lock of the window lets one refresh end before the next begins.
+  Only the workers take it.
 - **Busy state of the wizard.** While a worker runs, the spinner shows and
   Forward and Create are insensitive. Back and Cancel stay sensitive, and a
   Back click increases the generation.
@@ -2445,7 +2509,8 @@ must be registered in `ui/meson.build` and `po/POTFILES` in the same slice.
   does so after a failed one too, which can leave the volume behind and tells
   the user to delete the VM in the main window. The Setup tab does the same
   after Start Over, when that deleted the volume. A refresh that fails is only
-  logged.
+  logged. `wizard.refresh_pools()` cannot do this too: virt-manager does not see
+  its refresh on a connection without events of the storage pools.
 - **Setup actions** (start, force off, finalise, restore, start over, reset)
   each have an `_Action` of their own, which says how the job ended:
 
@@ -2562,7 +2627,7 @@ tick it.
 | Action | Text (key content) | Checkbox |
 |---|---|---|
 | Fix permissions (the wizard and the Setup tab) | "Let QEMU read %(path)s?" Details: "QEMU runs as user %(user)s and cannot open %(path)s, because it may not search these folders: %(dirs)s."; "blueVM first runs 'setfacl --modify user:%(user)s:x' on each folder. If that fails once, it uses 'chmod o+x' for that folder and every folder after it, which lets every user of this computer search them."; "To undo: 'setfacl -x user:%(user)s FOLDER', and 'chmod o-x FOLDER' where chmod was used. The Setup tab lists the folders."; "Alternatively, copy the ISO or the disk image into the storage pool folder %(pool_path)s, which needs administrator rights (for example 'sudo cp'), and choose it from the pool.", for the first qcow2-capable pool that is not below one of these folders or `/dev` | "Don't ask about these folders again" (upstream perms-fix-ignore; the warning stays). In the Setup tab there is no checkbox and no advice to copy the file: the button waits for a click, and the VM has its files already |
-| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free, as libvirt last measured it", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s", and once at the end "Click Cancel, then Fix Permissions." while the summary offers that button (gui-10) | none (the disk ticks are on the media page) |
+| Create | "Create the VM '%(name)s'?" Details: <br>- a new volume: pool, name and size, "it grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s free", and for a size above the room "this disk can grow until it fills this computer's storage"; "if Create fails, blueVM deletes this volume again unless the new VM still refers to it"; <br>- an existing disk: "Windows Setup can erase everything on %(path)s", and with other users "the VMs %(names)s also use it"; <br>- "Create defines the VM. It does not start it and does not touch the GPU."; <br>- the "Before the first start" errors; <br>- the SAF-03 text when the start is unguarded; <br>- the warning count; <br>- unfixed access problems: "the first start fails until QEMU can read %(path)s", and once at the end "Click Cancel, then Fix Permissions." while the summary offers that button (gui-10) | none (the disk ticks are on the media page) |
 | Start | "Start '%(name)s' and give it the NVIDIA GPU?" Details: <br>(1) "libvirt gives the GPU functions %(addresses)s to the VM while it runs. The GPU stays reserved for VMs (vfio-pci) afterwards; the host display is not affected."; <br>(2) "%(gib)d GiB of memory is locked in huge pages while the VM runs. The host keeps about %(host)s."; <br>(3) recovery, local: "If the host desktop stops responding: switch to a text console (Ctrl+Alt+F3), log in, and run 'sudo virsh -c qemu:///system destroy %(vm)s'. Write it down before the first start."; remote: "If the remote host stops responding, use that host's own console and run 'sudo virsh -c qemu:///system destroy %(vm)s' there. Write it down before the first start." `vm` is the name of the VM, or its UUID when `virsh` could read the name in another way (SAF-11). With `sudo`, because a text console has no window that asks for the password; <br>(4) "If the start fails, the VM stays shut off and you can try again."; <br>(5) the gate warnings and "not checked" items, each with its advice. <br>The second question after a changed host starts with "The host changed since you confirmed the start. Check the new list and confirm again." | Remote only, required: "I checked on the remote host that it keeps its own display, disks and input, and that no host driver uses these devices" |
 | Open Console, only without an emulated display | "Open the console of '%(name)s'?" Details: "The console has no picture now, and it takes keyboard and mouse away from Looking Glass if that is open." (gui-13) | none |
 | Force off | "Force off '%(name)s'?" Details: "Force off ends the VM at once, like pulling the power cable. Unsaved work in Windows is lost. Use it before Windows Setup copies files, when Windows does not respond, or when the VM is paused." | none |
@@ -3318,6 +3383,15 @@ of these:
 - **Pools and networks.** The pools are listed with `default` first.
   `offline` is not listed and stays inactive (T-13). Both networks are
   listed with their state.
+- **Refresh of the pools (POOL-1).** The test driver takes a refresh and changes
+  nothing, so stand-ins let `info()` give what the last refresh found.
+  - The facts have the free space of now after `refresh_pools()`, and not
+    before, on the main and the remote URI.
+  - Each active pool of the types `dir` and `fs` is refreshed once. `offline`,
+    `blockpool` and a pool of the type `netfs` are not.
+  - Three errors of libvirt, each in each of the three pools: this pool keeps its
+    old number, the others get the new one, and the log has the reason. No error
+    leaves the function, also not when libvirt has no list of pools.
 - **Connection gate.**
   - The session URI sets `conn_problem`.
   - The non-QEMU URI sets the "Connect to qemu:///system" text (T-20).
@@ -3484,7 +3558,8 @@ negative:
   `listAllVolumes` fails, libvirt does not find a volume that it lists, or the
   search has a bug: refused with the text of section 3.10, for a new and for an
   existing disk. Nothing was created, and the same preview works as soon as
-  libvirt answers.
+  libvirt answers. A volume whose file is gone stops Create only until
+  `refresh_pools()` (POOL-1).
 
 **No side effects (T-13).** `state_snapshot` is equal before and after each
 of these:
@@ -3492,6 +3567,9 @@ of these:
 - every `check_page` page;
 - `build_preview`;
 - a refused `create_vm`.
+
+None of them refreshes a pool. After `refresh_pools()` the snapshot is equal
+too.
 
 **Mutation guard (T-13).** A test patches `StorageVolume.pool`'s setter to
 fail. That catches the mutant "check_page builds a StorageVolume on the
@@ -3616,9 +3694,9 @@ selected pool".
   a registry was replaced by a recorder before it runs a worker. The
   registry covers every libvirt- or host-touching pure function that the GTK
   modules call:
-  - from `wizard`: `gather_host_facts`, `check_page`, `build_preview`,
-    `create_vm`, `find_access_problems`, `fix_access`, `suggest_vm_name`,
-    `suggest_volume_name`;
+  - from `wizard`: `refresh_pools`, `gather_host_facts`, `check_page`,
+    `build_preview`, `create_vm`, `find_access_problems`, `fix_access`,
+    `suggest_vm_name`, `suggest_volume_name`;
   - from `hostcheck`: `run_host_checks`;
   - from `provisioning`: `list_setup_vms`, `evaluate_start_gate`,
     `readiness_items`, `start_vm`, `force_off`, `apply_finalization`,
@@ -3653,6 +3731,14 @@ selected pool".
     (SAF-24).
   - A name of a button or a tick in a message is the label of that widget.
   - The wheel over a combo box or a number field does not change it.
+- **New host facts (POOL-1).**
+  - The worker of the host page, of a page with an error and of the summary
+    refreshes the pools right before it reads the facts. Nothing in the main loop
+    refreshes them, and neither does a page without an error.
+  - Two workers never refresh at the same time.
+  - When libvirt refuses, the wizard goes on to Create with the old number.
+  - An error that holds only for the old facts keeps nobody on the page. What it
+    said about other VMs with the disk image is gone too.
 - **Resources.** The memory radios and the custom spin feed
   `WizardChoices`. The CPU combo lists only `cpu_options`. The warnings are
   shown before Forward.
@@ -3670,6 +3756,9 @@ selected pool".
     `disk_shared_ack`.
   - Every warning of `check_page` about a new disk shows before Forward, and
     only once after Back.
+  - When the user makes room for the disk, the next Forward counts it, and so do
+    Check Again and the wizard when it is opened again. The error and the page
+    have the same number (POOL-1).
   - The warning about another ISO in the virtio-win field shows as soon as the
     file chooser or the storage browser has filled the field. After a typed path
     Forward stays once and says why. Another path in the field takes the warning
@@ -3684,7 +3773,8 @@ selected pool".
 - **Summary.**
   - The preview stub's texts land in the labels and list boxes, including
     "Before the first start" and the SAF-03 text.
-  - Create is insensitive while there are problems.
+  - Create is insensitive while there are problems. One of them is a disk whose
+    room is gone since the page about it (POOL-1).
   - Fix Permissions shows the confirmation. On No, the fixer stub is not
     called. On Yes, `fix_access` gets `ignored_dirs` from `FakeConfig`.
     Ticking "don't ask" calls `add_perms_fix_ignore`, and the warning
@@ -3951,6 +4041,17 @@ make at least one test fail.
   - keep Fix Permissions for a VM that the page cannot start;
   - leave the connection out of the command after a failed undo, or name the local
     one always.
+- **Old numbers of the storage pools** (the end of section 13):
+  - leave out the refresh on the host page, after an error or for the summary, or
+    read the facts before it;
+  - do not check a page with an error again, do that with the old facts, keep what
+    the first check said about other VMs, or show the old facts;
+  - refresh in the GTK thread, at every Forward, in two workers at a time, or in
+    `gather_host_facts()`;
+  - refresh an inactive pool or one of the type `netfs`, or leave out the type
+    `fs`;
+  - let an error of libvirt stop the wizard or the refresh of the other pools, or
+    keep it out of the log.
 
 ---
 
@@ -4220,8 +4321,11 @@ The list stays, because all of it still has to be seen on the reference host:
     and resuming after freeing space (SAF-05, SAF-16).
 20. The fixture's PCI IDs against `lspci -nn` on the reference host.
 21. An image file that is deleted by hand while its pool is active: what the
-    storage driver of libvirt answers for the volume, and that a refresh of the
-    pool in Connection Details lets Create go on (section 3.4).
+    storage driver of libvirt answers for the volume, and that the next summary,
+    which refreshes the pool, lets Create go on (section 3.4).
+22. The refresh of the pools by the wizard (section 3.3): the free space on the
+    media page after Check Again, when a big file was deleted while virt-manager
+    runs, and how long the refresh takes.
 
 ---
 
@@ -4247,7 +4351,9 @@ The list stays, because all of it still has to be seen on the reference host:
   - the refusal of unmanaged hostdevs that are not on vfio-pci (it starts
     them);
   - host driver handling for hostdevs;
-  - `<loader>`/`<nvram>` in the stored XML for `firmware='efi'`.
+  - `<loader>`/`<nvram>` in the stored XML for `firmware='efi'`;
+  - the measuring of a pool at a refresh ([V] libvirt 12.6.0): it takes the call
+    and changes nothing.
 
   Domain wrappers cover these paths in the tests, and section 9 covers them
   on hardware.
@@ -4339,7 +4445,7 @@ Section numbers in the table refer to this spec.
 | SAF-02 | major | accepted | **PCI classification by class code** (§4.7 table): <br>- a display function on a host driver is ERROR; <br>- any host-driver function outside a GPU slot is ERROR (iGPU on amdgpu, nvme, xhci_hcd, NIC, audio outside the slot); <br>- only GPU-slot audio is a WARNING; <br>- `start-boot-vga:<addr>` is ERROR locally; <br>- on remote connections, `start-hostdev-remote` is INFO plus `needs_ack`. <br>`HOST_DISPLAY_DRIVERS` is removed. USB hostdevs get the `start-usb` WARNING, and the direct-mode note no longer invites USB passthrough. <br>**Variant:** GPU slots are derived from the VM's own display-class functions instead of being recorded at Create. That needs no record field and also works for adopted records. <br>**Tests:** a fake-sysfs table covering every case (§6.4). Phase 4's shared guard replaces these items later (§12). |
 | SAF-03 | major | accepted (owner decision O-W17) | **W-D18 and slice W0:** GPU hostdevs `managed='no'`, a coordinated `profile.py` change that is joint with Phase 4. <br>**Until W0 lands or Host Check reports Phase 4's `hook` as OK,** `start_paths_unguarded` drives four warnings: <br>- `summary-start-warning`; <br>- the Create confirmation text; <br>- the Setup-tab banner while `start-gpu-driver` is ERROR (§4.6, §5.3, §5.6, §5.8); <br>- the guide. <br>PROGRESS records the gap (W6). <br>**If O-W17 is declined:** the warnings stay, and the reviewer's alternative (hostdevs added only at the first gated start) is listed in O-W17 as a design revision. <br>Also §8 item 14 (ARSITEKTUR lines 91/100) and §9 item 9 (the refusal text). [V] The test driver cannot model the refusal. |
 | SAF-04 | major | accepted, option (b) | **W-D17 and O-W5:** direct mode keeps the setup VGA, and finalisation removes only the DVD drives. The plan carries a notice that the console window is the keyboard and mouse path (§4.9). `display-direct-note` is rewritten (§5.3). <br>**Tests:** `wizard-final-direct.xml`, and no `CHANGE_VIDEO_NONE` in any direct-mode plan, with a mutant (§6.4, §6.8). <br>[U] two displays with the NVIDIA driver, and console input (§9 items 6 and 8). |
-| SAF-05 | major | accepted | **Size (O-W2):** `suggest_disk_gib` = max(64, min(128, free − 20 GiB reserve)). A size above free − reserve is an error without `disk_growth_ack`; `check_page`, `build_preview` and `create_vm` all check it (W-D20). <br>**Texts:** the Create confirmation repeats the numbers and the growth sentence. The default pool gets a "same file system as the host system" warning. Free space is labelled "as libvirt last measured it" (§3.4, §5.3, §5.6). <br>**Tests:** on the `small` pool (§6.5). <br>The ENOSPC pause is §9 item 19. |
+| SAF-05 | major | accepted | **Size (O-W2):** `suggest_disk_gib` = max(64, min(128, free − 20 GiB reserve)). A size above free − reserve is an error without `disk_growth_ack`; `check_page`, `build_preview` and `create_vm` all check it (W-D20). <br>**Texts:** the Create confirmation repeats the numbers and the growth sentence. The default pool gets a "same file system as the host system" warning. Free space was labelled "as libvirt last measured it" until POOL-2 (§3.4, §5.3, §5.6). <br>**Tests:** on the `small` pool (§6.5). <br>The ENOSPC pause is §9 item 19. |
 | SAF-06 | major | accepted | **Create rollback** deletes the created volume only when no domain was defined, or when `lookupByUUIDString` fails with code 42 after the undefine (§3.10). <br>**`discard_vm`** deletes it only when all of these hold: the parsed disk used the path, the domain is gone, `disk_users()` minus the VM's own name finds nobody and no image built on the volume, and the key and the path match. Otherwise it keeps the volume with a notice ("runs until it stops; its disk was kept") (§4.8, W-D13). <br>**Tests:** a start during the undefine, a second VM, a failing undefine during the rollback, and mutants (§6.4, §6.5, §6.8). |
 | SAF-07 | major | accepted | **Start Over** is visible only while the record is not adopted, holds no step entry other than `start-install`, `boot-from-dvd` and `storage-driver`, and the VM was never finalised, either by an entry or derived from the XML. Otherwise it is hidden, with a tooltip that points to upstream Delete (§4.6, O-W19). <br>Too-new, invalid and mismatched records get no Start Over. `discard_vm` enforces the rule in pure code, both for the record it is given and for the record stored in the VM (§4.8). <br>**RV-4 (decided 22 Dec 2026):** unticking every later answer and then `windows-installed` offers Start Over again. That stays allowed, so a wrong tick can be undone, but the confirmation never states that Windows is not installed: it says that the setup steps do not show it and what is lost if it is. No marker is added to the record. <br>**Tests:** each state, and a refusal before any undefine (§6.4). |
 | SAF-08 | major | accepted | **`disk_users()`** uses `path_in_use_by` and `get_volmap`, for every name of the file (§3.4). The media page gives an error for: <br>- a running user VM; <br>- a backing file of another volume; <br>- other users without `disk_shared_ack`. <br>**Erase warning:** the media page, the summary and the Create confirmation always say Windows Setup can erase everything on the path. <br>**Re-check:** `create_vm` re-checks the users (§3.4, §3.10 step 2, §5.6). <br>**Tests** use the fixture volumes `used`, `busy`, `shared`, `base` and `overlay` (§6.5). |
@@ -4356,7 +4462,7 @@ Section numbers in the table refer to this spec.
 | SAF-19 | minor | accepted | **"Setup finished"** appears only when every report is `on` and every test is `pass`. Otherwise the text is "All steps are answered, but %(count)d items are not confirmed as working:" with the list. "these are your answers" is kept (§4.6, O-W12). <br>**Tests** (§6.4). |
 | SAF-20 | minor | accepted | **New hardware item:** §9 item 3. <br>**Help line** on `boot-from-dvd`: "If the console stays black, look at the monitor on the NVIDIA card" (§4.5). <br>**Later:** a functional install-time profile option, as a coordinated `profile.py` change, if hardware confirms the problem (§12). |
 | SAF-21 | nit | accepted | **Relabelled:** [S] for libvirt keeping the UUID, NVRAM and TPM across a define, and [U] for Windows keeping its reports (§4.5). Before the define, the summary says "configured for UEFI with Secure Boot" (§4.9). |
-| SAF-22 | nit | accepted | **Qualified:** "never refreshes" and "no pool changes" cover blueVM's own code only. The upstream storage browser embeds `vmmHostStorage`, and virt-manager refreshes pools on connect (§3.4). |
+| SAF-22 | nit | accepted | **Qualified:** "never refreshes" and "no pool changes" cover blueVM's own code only. The upstream storage browser embeds `vmmHostStorage`, and virt-manager refreshes pools on connect (§3.4). Since POOL-1 the window has libvirt refresh them too (§3.3). |
 | SAF-23 | nit | accepted (second option) | **`check_page`** has no HostFS argument. It checks local paths with `os.path` on real paths, like `profile.py`, and tests use real `tmp_path` files for both (§3.4, §6.1). |
 | SAF-24 | nit | accepted | **Network:** a `start-network:<name>` item per network interface source of the guest (§4.7). <br>**Cancel and close** ask first when the choices differ from the defaults (§5.4). <br>**Pool:** its UUID is compared with the preview in `check_page` and `create_vm` (§3.4, §3.10). <br>**Tests** (§6.4, §6.5). |
 | T-01 | blocker | accepted | **Import ban** (§5.2 rule 1, W-D21): no `virtManager/bluevm` module imports `vmwindow`, `createvm`, `manager`, `host`, `systray`, `vmmenu`, `addhardware`, `details.*` or `lib.graphwidgets` at module level. The console handler imports lazily. <br>**W3 stand-in:** it installs itself with `monkeypatch.setitem(sys.modules, ...)`, and any signature check reads `vmwindow.py` with `ast` (§6.6). <br>**Tests:** <br>- the pure AST guard in `tests/test_bluevm_gtkguard.py` runs in CI without GTK (§6.7); <br>- a GTK-guarded subprocess import test runs without `DISPLAY`/`WAYLAND_DISPLAY` (§6.6). <br>[V] `tests-probe-imports.out` (SIGABRT). |
@@ -4438,3 +4544,14 @@ a test now (section 6.8).
 | check-4 | nit | fixed | **Problem:** the command after a failed undo did not name the connection, so `virsh` of a normal user does not find the VM. <br>**Fix:** the URI of the connection, and the VM as in the Start confirmation (§4.9). <br>**Tests:** §6.4. |
 | check-5 | nit | fixed (the text) | **Problem:** the error of a start is back after a stop when nothing was stored while the VM ran. <br>**Fix:** the page says "The last try on this page failed", which stays true. It does not write while it reads, because that could lose an answer of the user (§4.6). <br>**Tests:** §6.6. |
 | check-6 | nit | fixed | **Problem:** part D of the hardware checklist in Phase 4 (its section 14) tells what a start did before gui-10. <br>**Fix:** the sentence says that the Setup tab does not start the VM then and offers the same button. |
+
+### Found while the guide was written, 23 December 2026
+
+The author of the wizard guide and the reviewer of that guide found these. The
+first one was seen on libvirt's test driver too.
+
+| ID | Severity | Disposition | What changed |
+|---|---|---|---|
+| POOL-1 | minor | fixed | **Problem:** the media page showed the free space of the time when virt-manager connected, because libvirt measures a pool only at a refresh. After the user had made room for the disk, the page still said "Choose at most 62 GiB", and nothing said that virt-manager had to be started again. For the same reason a file of a pool that was deleted by hand stopped Create. <br>**Fix:** `refresh_pools()`. The workers of the window have libvirt refresh the pools before they read the host facts, one refresh at a time, and check a page with an error again (§3.3, §5.4, §5.5). Pools of the type `netfs` keep the old number: their refresh can wait without an end. <br>**Tests:** §6.5, §6.6. |
+| POOL-2 | nit | fixed | **Problem:** "as libvirt last measured it" tells the owner nothing, and since POOL-1 the number is as new as the page. <br>**Fix:** the words are gone from the media page, the summary and the question before Create (§3.4, §5.3, §5.6). <br>**Tests:** §6.5, §6.6. |
+| POOL-3 | nit | left as it is | **Problem:** who clicks into the field for the disk size, which shows 75, and types 70 gets 7570. Seen on a virtual screen with GTK 3.24.52: Tab selects the number, and so does the wizard when it sets the focus after an error, so typing replaces it. A click selects nothing, as in every field of GTK. The guide says to delete the number first. |

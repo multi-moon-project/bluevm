@@ -12,6 +12,7 @@ checks of each page, the preview and Create. This window shows them, also a
 problem about a field that has no widget here. What reads libvirt or the
 host runs in a worker thread. Before Create the wizard changes nothing,
 except the permissions of the folders that the user lets it open for QEMU.
+It only has libvirt read the storage pools again (wizard.refresh_pools()).
 
 The functions that a worker needs are called as module attributes, such as
 wizard.check_page(), so that tests can replace them.
@@ -19,6 +20,7 @@ wizard.check_page(), so that tests can replace them.
 
 import dataclasses
 import os
+import threading
 
 from gi.repository import Gdk
 from gi.repository import GLib
@@ -339,6 +341,8 @@ class vmmBlueVMWizard(vmmGObjectUI):
         # Every worker gets a new generation. Results of an older one are dropped.
         self._generation = 0
         self._busy = False
+        # An older worker can still be refreshing the storage pools
+        self._refresh_lock = threading.Lock()
         # The arguments of the last _start_worker(), for Try Again
         self._last_worker = None
         self._creating = False
@@ -609,6 +613,16 @@ class vmmBlueVMWizard(vmmGObjectUI):
     def _retry_clicked_cb(self, src_ignore):
         self._start_worker(*self._last_worker)
 
+    def _read_facts(self, backend):
+        """
+        New HostFacts, with the free space that the storage pools have now.
+        Only for the workers: a refresh can take a while. libvirt gets one at
+        a time from this window.
+        """
+        with self._refresh_lock:
+            wizard.refresh_pools(backend)
+        return wizard.gather_host_facts(backend)
+
     #############
     # Host page #
     #############
@@ -620,11 +634,10 @@ class vmmBlueVMWizard(vmmGObjectUI):
         self._clear_host()
         self._start_worker(_("Checking the host..."), self._check_host, [], self._host_checked)
 
-    @staticmethod
-    def _check_host(backend):
+    def _check_host(self, backend):
         return (
             hostcheck.run_host_checks(backend),
-            wizard.gather_host_facts(backend),
+            self._read_facts(backend),
             wizard.suggest_vm_name(backend),
         )
 
@@ -832,28 +845,30 @@ class vmmBlueVMWizard(vmmGObjectUI):
             self._choices_checked,
         )
 
-    @staticmethod
-    def _check_choices(backend, page, choices, facts, results):
+    def _check_choices(self, backend, page, choices, facts, results):
         """
         (problems, the texts of the errors that "Use this disk anyway" would
-        take away, host facts). After an error the facts are new ones: a
-        storage pool can have changed since the last ones.
+        take away, host facts). After an error the facts are new ones, and
+        the page is checked with them: the user can have made room for the
+        disk or started a storage pool since the last ones.
         """
 
         def check(**changes):
             changed = dataclasses.replace(choices, **changes)
             return wizard.check_page(backend, page, changed, facts, results)
 
-        users = []
-        if page == wizard.PAGE_MEDIA and choices.disk_mode == wizard.DISK_EXISTING:
+        def check_all():
+            if page != wizard.PAGE_MEDIA or choices.disk_mode != wizard.DISK_EXISTING:
+                return check(), []
             asked = check(disk_shared_ack=False)
             ticked = check(disk_shared_ack=True)
             users = [problem.message for problem in _errors(asked) if problem not in ticked]
-            problems = ticked if choices.disk_shared_ack else asked
-        else:
-            problems = check()
+            return (ticked if choices.disk_shared_ack else asked), users
+
+        problems, users = check_all()
         if _errors(problems):
-            facts = wizard.gather_host_facts(backend)
+            facts = self._read_facts(backend)
+            problems, users = check_all()
         return problems, users, facts
 
     def _choices_checked(self, found):
@@ -1043,9 +1058,7 @@ class vmmBlueVMWizard(vmmGObjectUI):
         pool = self._chosen_pool()
         text = ""
         if pool:
-            text = _("%(free)s free, as libvirt last measured it") % {
-                "free": wizard.format_size(pool.available)
-            }
+            text = _("%(free)s free") % {"free": wizard.format_size(pool.available)}
         elif not self._offered_pools():
             text = _(
                 "No active storage pool can hold a new disk. In the main window, choose Edit > "
@@ -1071,9 +1084,9 @@ class vmmBlueVMWizard(vmmGObjectUI):
         if self.widget("disk-growth-ack").get_active():
             warnings.append(
                 _(
-                    "The pool '%(pool)s' has %(free)s free, as libvirt last measured it. A disk "
-                    "of %(size)d GiB can grow until less than %(reserve)d GiB is left for the "
-                    "host, and then the host system and the VM stop working properly."
+                    "The pool '%(pool)s' has %(free)s free. A disk of %(size)d GiB can grow until "
+                    "less than %(reserve)d GiB is left for the host, and then the host system and "
+                    "the VM stop working properly."
                 )
                 % {
                     "pool": pool.name,
@@ -1296,10 +1309,9 @@ class vmmBlueVMWizard(vmmGObjectUI):
             self._preview_made,
         )
 
-    @staticmethod
-    def _make_preview(backend, choices, results):
+    def _make_preview(self, backend, choices, results):
         # A driver or a storage pool can have changed since the first page
-        facts = wizard.gather_host_facts(backend)
+        facts = self._read_facts(backend)
         return facts, wizard.build_preview(backend, choices, facts, results)
 
     def _preview_made(self, found):

@@ -10,9 +10,10 @@ access of QEMU's user to the images, the preview, and Create with its
 rollback.
 
 Everything before create_vm() only reads, except fix_access(), which a UI
-calls after its own confirmation. No function here creates, starts or
-refreshes a storage pool, and none starts a VM: provisioning.start_vm()
-does that later, behind the start gate.
+calls after its own confirmation, and refresh_pools(), which has libvirt
+read the folders of its storage pools again. No function here creates or
+starts a storage pool, and none starts a VM: provisioning.start_vm() does
+that later, behind the start gate.
 
 The VM disk and both ISOs must be regular files or file volumes. Windows
 Setup can erase the disk it gets, and on a dual boot computer a disk or
@@ -108,6 +109,12 @@ DEFAULT_DISK_GIB = 128
 HOST_DISK_RESERVE_GIB = 20
 MIN_DISK_GIB = 64
 QCOW2_POOL_TYPES = ("dir", "fs", "netfs")
+# Those of them that refresh_pools() refreshes: the active ones, without netfs
+_REFRESHED_POOLS = (
+    libvirt.VIR_CONNECT_LIST_STORAGE_POOLS_ACTIVE
+    | libvirt.VIR_CONNECT_LIST_STORAGE_POOLS_DIR
+    | libvirt.VIR_CONNECT_LIST_STORAGE_POOLS_FS
+)
 LG_RESOLUTIONS = ((1920, 1080), (2560, 1440), (3840, 2160))
 # build_guest() or libvirt's define needs these: without them there is no VM
 CREATE_BLOCKING_CHECKS = (
@@ -431,12 +438,40 @@ def _network_states(conn):
     return networks
 
 
+def refresh_pools(conn):
+    """
+    Have libvirt read the folders of the active storage pools for a new disk
+    again, one after the other. Only then does it measure the free space and
+    see which files are there. Without this, gather_host_facts() gives the
+    free space of the last refresh, and disk_users() can fail on a file that
+    was deleted by hand. A refresh changes nothing in the folder, but
+    libvirt stops a pool whose folder it cannot read.
+
+    A pool that libvirt cannot refresh now, for example while a volume is
+    made in it, keeps its old numbers and is no error. So does every pool of
+    the type netfs: its refresh waits for the server, without an end when
+    that is gone.
+    """
+    try:
+        pools = conn.listAllStoragePools(_REFRESHED_POOLS)
+    except libvirt.libvirtError as e:
+        # Also from a driver without storage pools
+        log.debug("Cannot list the storage pools to refresh them: %s", e)
+        return
+    for pool in pools:
+        try:
+            pool.refresh(0)
+        except libvirt.libvirtError as e:
+            log.debug("Cannot refresh the storage pool %s: %s", pool.name(), e)
+
+
 def gather_host_facts(conn, hostfs=None, topology=None):
     """
     Read what the wizard needs to know about the host behind ``conn`` and
     return it as HostFacts. Reads only: no pool or network is refreshed or
-    started. Host files come from local_hostfs(conn, hostfs), and never on
-    a remote connection, whatever ``hostfs`` is. ``topology`` replaces the
+    started, so call refresh_pools() first for the free space of now. Host
+    files come from local_hostfs(conn, hostfs), and never on a remote
+    connection, whatever ``hostfs`` is. ``topology`` replaces the
     HostTopology of the connection, for example in tests.
     """
     remote = conn.is_remote()
@@ -1036,9 +1071,9 @@ def _resource_problems(conn, choices, facts):
 
 def _growth_text(pool_name, available, gib):
     return _(
-        "The pool '%(pool)s' has %(free)s free, as libvirt last measured it. A disk of %(size)d "
-        "GiB can grow until less than %(reserve)d GiB is left for the host, and then the host "
-        "system and the VM stop working properly."
+        "The pool '%(pool)s' has %(free)s free. A disk of %(size)d GiB can grow until less than "
+        "%(reserve)d GiB is left for the host, and then the host system and the VM stop working "
+        "properly."
     ) % {
         "pool": pool_name,
         "free": format_size(available),
@@ -1797,7 +1832,7 @@ def create_confirmation(preview):
             _(
                 "blueVM creates the %(gib)d GiB qcow2 volume '%(name)s' in the storage pool "
                 "'%(pool)s'. It grows as Windows writes, up to %(gib)d GiB; the pool has %(free)s "
-                "free, as libvirt last measured it."
+                "free."
             )
             % names
         )

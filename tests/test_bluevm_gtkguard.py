@@ -1095,6 +1095,7 @@ _DESIGN_WORKERS = {
         "read_record",
     },
     "virtinst.bluevm.wizard": {
+        "refresh_pools",
         "gather_host_facts",
         "check_page",
         "build_preview",
@@ -1173,9 +1174,9 @@ def test_bluevm_gtkguard_worker_imports():
     # package
     workers = _worker_functions()
     assert "run_host_checks" in workers["virtinst.bluevm.hostcheck"]
-    # All of it: the 20 functions of the design, each once
+    # All of it: the 21 functions of the design, each once
     assert {module: set(names) for module, names in workers.items()} == _DESIGN_WORKERS
-    assert sum(len(names) for names in workers.values()) == 20
+    assert sum(len(names) for names in workers.values()) == 21
     for module, names in workers.items():
         assert module.startswith("virtinst.bluevm."), module
         assert names, module
