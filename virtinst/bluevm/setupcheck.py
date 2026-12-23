@@ -55,6 +55,7 @@ _GRUB_ARGS = "GRUB_CMDLINE_LINUX"
 # libvirt runs the hook scripts in /etc/libvirt/hooks/qemu.d since 6.5.0
 _MIN_LIBVIRT = (6, 5, 0)
 _LIBVIRT_SOCKET = "virtqemud.socket"
+_ENABLE_LIBVIRT = "sudo systemctl enable --now " + _LIBVIRT_SOCKET
 
 # Tool -> (its Fedora package, the bluevm-host commands that need it).
 # Every command that changes the host labels what it writes, so restorecon
@@ -124,6 +125,11 @@ def _mount_boot_advice():
     return _("Mount /boot, so that 'sudo grubby --info=ALL' lists the boot entries.")
 
 
+def boot_backend_title():
+    """The title of the check, by which other texts name it"""
+    return _("Boot configuration")
+
+
 def check_boot_backend(env, _conn):
     """
     WARNING with the reason codes when bluevm-host cannot change the boot
@@ -131,7 +137,7 @@ def check_boot_backend(env, _conn):
     this check does not read it.
     """
     boot = hostinspect.boot_snapshot(env)
-    title = _("Boot configuration")
+    title = boot_backend_title()
     if boot.reasons:
         lines = [_("bluevm-host cannot change kernel parameters or the initramfs on this host:")]
         lines += ["%s: %s" % (code, _backend_reason_text(code)) for code in boot.reasons]
@@ -609,7 +615,7 @@ def check_libvirt_service(env, _conn):
     packages = hostinspect.libvirt_packages(env)
     missing = [name for name, installed in (packages or {}).items() if not installed]
     version = hostinspect.libvirt_version(env)
-    enabled, active = hostinspect.service_state(env, _LIBVIRT_SOCKET)
+    enabled, active, masked = hostinspect.service_state(env, _LIBVIRT_SOCKET)
     found = []
     if packages is None:
         found.append(
@@ -647,15 +653,22 @@ def check_libvirt_service(env, _conn):
                 None,
             )
         )
-    elif not enabled or not active:
-        detail = _("%(unit)s is not enabled.") if not enabled else _("%(unit)s is not started.")
+    elif masked:
         found.append(
             (
                 STATUS_WARNING,
-                detail % {"unit": _LIBVIRT_SOCKET},
-                "sudo systemctl enable --now " + _LIBVIRT_SOCKET,
+                _("%(unit)s is masked: somebody has switched it off for good.")
+                % {"unit": _LIBVIRT_SOCKET},
+                _("Run '%(unmask)s', then '%(enable)s'.")
+                % {
+                    "unmask": "sudo systemctl unmask " + _LIBVIRT_SOCKET,
+                    "enable": _ENABLE_LIBVIRT,
+                },
             )
         )
+    elif not enabled or not active:
+        detail = _("%(unit)s is not enabled.") if not enabled else _("%(unit)s is not started.")
+        found.append((STATUS_WARNING, detail % {"unit": _LIBVIRT_SOCKET}, _ENABLE_LIBVIRT))
     if not found:
         detail = _("libvirt %(version)s is installed, and %(unit)s is enabled.") % {
             "version": version_text,

@@ -28,7 +28,7 @@ Anda boleh berhenti di antara dua langkah. Hanya langkah 5 yang harus selesai sa
 1. Tekan tombol **Windows**, ketik `terminal`, lalu tekan **Enter**.
 2. Salin satu perintah dari panduan ini, tempel dengan **Ctrl+Shift+V**, lalu tekan **Enter**.
 3. Kata `sudo` berarti "sebagai administrator": Fedora meminta password Anda. Ketikannya tidak terlihat; itu normal. Tekan **Enter** sesudahnya.
-4. Perintah selesai kalau baris yang berakhir dengan `$` muncul lagi. Sebelum itu tunggu saja, walaupun layarnya diam. Baca hasilnya, baru lanjut.
+4. Perintah selesai kalau baris yang berakhir dengan `$` muncul lagi. Sebelum itu tunggu saja, walaupun layarnya diam, dan jangan menutup Terminal. Baca hasilnya, baru lanjut.
 
 Untuk menyalin tulisan dari Terminal, blok dengan mouse, lalu tekan **Ctrl+Shift+C**. Jangan tekan **Ctrl+C**: tombol itu menghentikan perintah.
 
@@ -37,7 +37,8 @@ Untuk menyalin tulisan dari Terminal, blok dengan mouse, lalu tekan **Ctrl+Shift
 Ini yang terjadi setiap kali `bluevm-host` akan mengubah sesuatu. Cukup dibaca dulu.
 
 - Daftar perubahannya muncul, lalu **Apply these changes? [y/N]** (terapkan perubahan ini?). Ketik `y` dan tekan **Enter** untuk setuju. Jawaban lain berarti tidak.
-- File yang akan diganti disalin dulu. Kalau ada yang gagal, atau Anda menekan **Ctrl+C**, keadaan sebelumnya dipulihkan otomatis. Tunggu sampai selesai, satu sampai dua menit.
+- Sebelum pekerjaan yang lama, layar menulis apa yang sedang dikerjakan, misalnya **Reading the boot images; this can take a minute.** (membaca file boot, bisa satu menit) atau **Building the boot image for …** (membuat file boot, bisa sampai lima menit). Sesudah itu layar diam, dan itu normal. Jangan mematikan PC sebelum perintahnya selesai.
+- File yang akan diganti disalin dulu. Kalau ada yang gagal, atau Anda menekan **Ctrl+C**, keadaan sebelumnya dipulihkan otomatis. Itu juga bisa sampai lima menit; tunggu sampai selesai. **Waiting for dracut to finish, …** berarti file boot yang sedang dibuat diselesaikan dulu.
 - Di akhir, layar menampilkan perintah untuk membatalkannya.
 
 Kalau muncul **Refused** (ditolak), tidak ada yang diubah. Di bawahnya ada baris **How to fix:** (cara memperbaikinya), dalam bahasa Inggris. Kalau Anda tidak yakin artinya, jangan ditebak: foto layarnya dan kirim ke Claude.
@@ -104,7 +105,7 @@ Menu saat PC menyala punya satu baris cadangan (entri) bernama rescue, artinya p
 
 Kalau baris `0-rescue` tidak ada, atau desktop tidak muncul, **jangan kerjakan langkah 5** dan kabari Claude. Dari layar yang macet, tahan tombol power sampai PC mati, lalu nyalakan lagi: entri yang biasa tidak berubah.
 
-Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedora) yang ketiga, entri rescue berhenti berfungsi, dan `check` belum memberi tahu hal itu. Jadi ulangi langkah 3 setiap kali Anda akan menjalankan `setup-vfio` lagi.
+Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedora) yang ketiga, entri rescue berhenti berfungsi. Selama RTX diserahkan ke VM, `check` memperingatkan Anda kalau itu terjadi. Ulangi juga langkah 3 setiap kali Anda akan menjalankan `setup-vfio` lagi.
 
 ### Langkah 4: Foto petunjuk darurat ini
 
@@ -121,7 +122,7 @@ Jalan ini tidak berlaku selamanya: paling cepat pada pembaruan kernel (inti Fedo
    sudo bluevm-host remove-vfio
    ```
 
-   Setelah kira-kira setengah menit muncul pertanyaannya. Jawab `y`, lalu tunggu satu sampai empat menit, walaupun layarnya diam. Berhasil kalau muncul **Applied as …** (sudah diterapkan) atau **Nothing to do.** (tidak ada yang perlu dilakukan).
+   Setelah kira-kira setengah menit muncul pertanyaannya. Jawab `y`, lalu tunggu; ini bisa sampai lima menit. Layar menulis **Building the boot image for …** (membuat file boot), lalu diam; jangan matikan PC. Berhasil kalau muncul **Applied as …** (sudah diterapkan) atau **Nothing to do.** (tidak ada yang perlu dilakukan).
 
    Hanya kalau muncul **Refused** (ditolak): jalankan perintah ini, jawab `y`, lalu ulangi perintah di atas.
 
@@ -145,8 +146,8 @@ Setelah langkah ini dan satu kali restart, RTX dipegang oleh **vfio-pci**, drive
    sudo bluevm-host setup-vfio
    ```
 
-   Setelah kira-kira setengah menit muncul daftarnya. Di situ harus ada dua baris **Create …/bluevm-vfio.conf** (buat file pengaturan) dan paling sedikit satu baris **Rebuild /boot/initramfs-…** (buat ulang file boot, yang dibaca PC paling awal saat menyala). Kalau tidak, jawab `n` dan kabari Claude. Baris lain hanya keterangan.
-3. Jawab `y`, lalu tunggu: layar diam selama satu sampai lima menit. Hasil yang benar berakhir seperti ini:
+   Layar menulis **Reading the boot images; …** (membaca file boot), dan kira-kira setengah menit kemudian muncul daftarnya. Di situ harus ada dua baris **Create …/bluevm-vfio.conf** (buat file pengaturan) dan paling sedikit satu baris **Rebuild /boot/initramfs-…** (buat ulang file boot, yang dibaca PC paling awal saat menyala). Kalau tidak, jawab `n` dan kabari Claude. Baris lain hanya keterangan.
+3. Jawab `y`, lalu tunggu; ini bisa sampai lima menit. Layar menulis **Building the boot image for …** (membuat file boot), lalu diam; itu normal. **Selama itu jangan mematikan PC dan jangan menutup Terminal.** Hasil yang benar memuat tiga baris ini:
 
    ```text
    Applied as 20261222T220007Z-setup-vfio-94bb.
@@ -154,10 +155,10 @@ Setelah langkah ini dan satu kali restart, RTX dipegang oleh **vfio-pci**, drive
    Restart required.
    ```
 
-   Artinya: sudah diterapkan, cara membatalkannya, dan perlu restart. Kode panjang itu nomor perubahannya, dan di PC Anda berbeda. Kalau hasilnya lain, jangan restart dulu. Cari [arti pesannya](#perintah-ditolak-atau-gagal-arti-pesannya).
-4. Restart dari desktop, seperti di langkah 3 nomor 2. **Jangan menekan tombol power atau reset di casing PC sekarang:** file boot yang baru ditulis bisa belum tersimpan, dan PC bisa gagal menyala. Kalau itu terlanjur terjadi, lihat [Muncul KERNEL PANIC!](#muncul-kernel-panic).
+   Artinya: sudah diterapkan, cara membatalkannya, dan perlu restart. Kode panjang itu nomor perubahannya, dan di PC Anda berbeda. Di bawahnya ada pengingat tentang kabel monitor, lalu tiga langkah untuk kembali kalau desktop tidak muncul; penjelasannya ada di langkah 4. Kalau hasilnya lain, jangan restart dulu. Cari [arti pesannya](#perintah-ditolak-atau-gagal-arti-pesannya).
+4. Restart dari desktop, seperti di langkah 3 nomor 2, bukan dengan tombol di casing PC.
 
-Desktop muncul seperti biasa di monitor yang sama. Kalau layar menampilkan angka persen, Fedora sedang memasang update: tunggu sampai selesai. Kalau sesudah tiga menit layar tetap gelap, larangan tadi tidak berlaku lagi: kerjakan [langkah 4](#langkah-4-foto-petunjuk-darurat-ini).
+Desktop muncul seperti biasa di monitor yang sama. Kalau layar menampilkan angka persen, Fedora sedang memasang update: tunggu sampai selesai. Kalau sesudah tiga menit layar tetap gelap, kerjakan [langkah 4](#langkah-4-foto-petunjuk-darurat-ini).
 
 Berubah pikiran? Cara mengembalikan RTX ada di [Riwayat dan pembatalan](#riwayat-dan-pembatalan).
 
@@ -167,7 +168,7 @@ Berubah pikiran? Cara mengembalikan RTX ada di [Riwayat dan pembatalan](#riwayat
 sudo bluevm-host check
 ```
 
-Kali ini perintahnya bisa diam lebih dari satu menit. Cari bagian ini:
+Kali ini perintahnya membaca file boot dulu, dan itu bisa lebih dari satu menit. Cari bagian ini:
 
 ```text
 [OK] Passthrough GPU binding at 0000:01:00.0
@@ -206,7 +207,7 @@ Cari dulu baris **[Error]** atau **[Warning]**-nya di sini:
 | Baris | Artinya |
 |---|---|
 | **Passthrough GPU binding** | RTX belum diserahkan ke VM. Sebelum langkah 5 itu normal; sesudahnya kabari Claude |
-| **Early binding did not take effect …** | Penyerahan RTX tidak berlaku kali ini. Normal selama PC menyala lewat entri rescue. Kalau tidak, restart sekali dari desktop; kalau tetap muncul, kabari Claude |
+| **Early binding did not take effect …** | Penyerahan RTX tidak berlaku kali ini. Normal selama PC menyala lewat entri rescue. Kalau layar gelap dengan entri yang biasa, jalankan `sudo bluevm-host remove-vfio` di sini, sebelum restart. Selain itu, restart sekali dari desktop; kalau tetap muncul, kabari Claude |
 | **libvirt hook of blueVM** | Penjaga VM belum dipasang, atau bukan versi terbaru. Kerjakan [langkah 7](#langkah-7-pasang-penjaga-vm) |
 | **Restart to apply …** | Perubahannya baru berlaku setelah PC di-restart |
 | **Memory for huge pages** | Memori bebas saat ini kurang. Lihat [Memori untuk VM](#memori-untuk-vm) |
@@ -260,9 +261,9 @@ TXID                                 OPERATION      STATE    CREATED            
 | `abandoned` | [Ditutup](BLUEVM-HOST-LAMPIRAN.md#menutup-catatan-perubahan-yang-terputus) tanpa dibatalkan |
 | Yang lain, misalnya `applying` | Terputus. Lihat [Ada perubahan yang belum selesai](#ada-perubahan-yang-belum-selesai) |
 
-Semua perintah pembatalan di bawah ini caranya sama: baca daftarnya, jawab `y`, lalu tunggu; layar bisa diam beberapa menit. Berhasil kalau muncul **Applied as …** atau **was rolled back.** (sudah dibatalkan). Kalau muncul **Restart required.** (perlu restart), restart dari desktop, bukan dengan tombol di casing PC.
+Semua perintah pembatalan di bawah ini caranya sama: baca daftarnya, jawab `y`, lalu tunggu, kadang beberapa menit. Layar menulis apa yang sedang dikerjakan, misalnya **Restoring the boot image of …** (mengembalikan file boot). Berhasil kalau muncul **Applied as …** atau **was rolled back.** (sudah dibatalkan). Kalau muncul **Restart required.** (perlu restart), restart dari desktop, bukan dengan tombol di casing PC.
 
-**Mengembalikan RTX ke Fedora.** Cabut dulu kabel DisplayPort dari RTX kalau terpasang. Lamanya satu sampai empat menit, lalu restart. Sesudahnya VM yang memakai RTX tidak bisa menyala, sampai Anda mengulang langkah 3 sampai 6 dan memasang lagi kabelnya.
+**Mengembalikan RTX ke Fedora.** Cabut dulu kabel DisplayPort dari RTX kalau terpasang. Lamanya bisa sampai lima menit, lalu restart. Sesudahnya VM yang memakai RTX tidak bisa menyala, sampai Anda mengulang langkah 3 sampai 6 dan memasang lagi kabelnya.
 
 ```bash
 sudo bluevm-host remove-vfio
@@ -311,7 +312,7 @@ Setelah langkah 3 menunya selalu muncul. Kalau tidak, begitu logo ASRock tampil,
 
 ### Muncul KERNEL PANIC!
 
-Kelihatannya menakutkan, tetapi file Anda tidak hilang: kernel, yaitu inti Fedora, hanya gagal membaca file boot-nya. Ini bisa terjadi kalau PC dimatikan paksa sesaat setelah file boot diubah.
+Kelihatannya menakutkan, tetapi file Anda tidak hilang: kernel, yaitu inti Fedora, hanya gagal membaca file boot-nya. Ini bisa terjadi kalau PC mati mendadak selagi file boot diubah.
 
 1. Cabut kabel DisplayPort dari RTX kalau terpasang. Tekan tombol reset, atau tahan tombol power sampai PC mati dan nyalakan lagi. Di menu hitam, pilih baris `0-rescue`.
 2. Setelah desktop muncul, restart dari desktop. Kali ini jangan menekan apa pun di menu hitam, supaya PC memakai entri yang biasa. Di VM percobaan, entri itu sesudahnya menyala lagi.
@@ -393,11 +394,11 @@ Cukup baca kalimat-kalimat terakhir di layar.
 
 | Pesan | Artinya |
 |---|---|
-| **Nothing was changed.** atau **Interrupted** | Anda tidak menjawab `y`, atau menekan **Ctrl+C** sebelum menjawab. Tidak ada yang berubah |
+| **Nothing was changed.** atau **Interrupted; nothing was changed.** | Anda tidak menjawab `y`, atau menekan **Ctrl+C** sebelum menjawab. Tidak ada yang berubah |
 | **The previous state was restored.** | Gagal atau dihentikan, dan PC sudah seperti semula. Perintahnya boleh diulang |
 | **Finish with these commands:** | Pemulihannya belum lengkap. Lihat [Ada perubahan yang belum selesai](#ada-perubahan-yang-belum-selesai) |
 | **Refused** | Ditolak, tidak ada yang berubah. Baca baris **How to fix:** di bawahnya |
-| **installing updates; wait until it finishes** | Fedora sedang memasang update. Tunggu sampai selesai, lalu ulangi |
+| **installing updates; wait until it finishes**, atau **changing packages or boot files; wait until …** | Fedora sedang memasang update atau membuat file boot. Tunggu sampai selesai, lalu ulangi |
 | **Something changed while this command waited**, atau **Another bluevm-host … is still working** | Keadaan PC berubah saat Anda membaca daftarnya, atau `bluevm-host` lain masih bekerja. Tunggu sebentar, lalu ulangi |
 | **bluevm-host has finished this change in the meantime** | Perubahan yang mau Anda batalkan ternyata sudah selesai dengan baik. Tidak ada yang dibatalkan; lanjutkan seperti biasa |
 | **Needs root** | Kata `sudo` belum ditulis |

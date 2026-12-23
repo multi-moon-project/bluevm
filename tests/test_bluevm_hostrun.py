@@ -437,7 +437,7 @@ def test_bluevm_hostrun_template_package_managers(tmp_path, caplog):
 
     def busy():
         scans.append(1)
-        return ["kernel-install (pid 4242)"]
+        return ["kernel-install"]
 
     env.package_scan = busy
     env.active_step = "step"
@@ -456,9 +456,7 @@ def test_bluevm_hostrun_template_package_managers(tmp_path, caplog):
     with caplog.at_level(logging.WARNING, logger="virtinst"):
         runner.run([grubby, "--update-kernel=ALL", "--args=x"], mutating=True)
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
-    assert warnings == [
-        "Programs that work on boot files run during undo: ['kernel-install (pid 4242)']"
-    ]
+    assert warnings == ["Programs that work on boot files run during undo: ['kernel-install']"]
     assert calls == [[grubby, "--info=ALL"], [grubby, "--update-kernel=ALL", "--args=x"]]
     # The default scan finds nothing
     env.package_scan = getattr(hostrun, "_nothing_busy")
@@ -738,7 +736,7 @@ def _fields(tmp_path):
     return fakes.fake_env_fields(root)
 
 
-def test_bluevm_hostrun_hostenv_fields(tmp_path):
+def test_bluevm_hostrun_hostenv_fields(tmp_path, capsys):
     fields = _fields(tmp_path)
     env = hostrun.HostEnv(**fields)
     for name, value in fields.items():
@@ -748,8 +746,13 @@ def test_bluevm_hostrun_hostenv_fields(tmp_path):
     assert "root" in hostrun.HOST_TOUCHING_FIELDS
     # Internal state starts empty
     assert (env.active_step, env.phase, env.cancel, env.inherit_fds) == (None, None, None, ())
+    assert env.cancel_note is None
     assert not env.package_scan()
     assert env.faults is None
+    # Without a command line nobody reads the progress
+    env.progress("text", once=True)
+    env.progress("text", first=True)
+    assert capsys.readouterr() == ("", "")
     with pytest.raises(TypeError, match="Unknown HostEnv fields: color, size"):
         hostrun.HostEnv(color="blue", size=1, **fields)
 
@@ -1107,7 +1110,9 @@ def test_bluevm_hostrun_signal_guard(monkeypatch):
 
     monkeypatch.setattr(signal, "getsignal", lambda signum: handlers[signum])
     monkeypatch.setattr(signal, "signal", fake_signal)
-    env = types.SimpleNamespace(cancel=None)
+    said = []
+    env = types.SimpleNamespace(cancel=None, cancel_note=None)
+    env.progress = lambda text, once: said.append((text, once))
     with hostrun.SignalGuard(env) as guard:
         for signum in hostrun.IGNORED_SIGNALS:
             assert handlers[signum] == signal.SIG_IGN
@@ -1119,6 +1124,11 @@ def test_bluevm_hostrun_signal_guard(monkeypatch):
         handlers[signal.SIGINT](signal.SIGINT, None)
         assert env.cancel == signal.SIGINT
         assert guard.env is env
+        # A command that runs to its end all the same has a line about that
+        assert not said
+        env.cancel_note = "wait"
+        handlers[signal.SIGHUP](signal.SIGHUP, None)
+        assert said == [("wait", True)]
     assert handlers == {signum: "old-%d" % signum for signum in watched}
     # Restored in reverse order
     restored = calls[len(watched) :]

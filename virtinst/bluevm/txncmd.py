@@ -193,8 +193,12 @@ def _detail_lines(store, entry, files):
             lines.append(_("Requested by user: %s") % printable(entry["requested_by_uid"]))
         if isinstance(entry.get("failure"), dict):
             lines.append(_("Failure: %s") % printable(entry["failure"].get("error")))
-        for step in txn.load_steps(entry):
-            lines += _step_lines(step, store.txdir(entry["txid"]))
+        tx = txn.Transaction.load(store, entry)
+        for step in tx.steps:
+            lines += _step_lines(step, tx.txdir)
+        if entry["state"] == "applied":
+            for step in tx.steps:
+                lines += [printable(line) for line in step.restart_lines(store.env)]
     if files:
         lines.append(_("Files:"))
         lines += ["  %s (%d B)" % (printable(path), size) for path, size in files]
@@ -366,6 +370,7 @@ def run_rollback(env, args, out):
     def confirm(plan):
         show(plan)
         if args.yes:
+            out.changing = True
             return True
         if args.json:
             message = _("Refusing to change the host without --yes when --json is given.")
@@ -375,6 +380,7 @@ def run_rollback(env, args, out):
                 "or pass --yes."
             )
         elif hostcli.confirm(env, _("Apply these changes?")):
+            out.changing = True
             return True
         else:
             message = _("Nothing was changed.")

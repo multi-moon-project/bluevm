@@ -1040,7 +1040,11 @@ def _to_remove(words):
 
 
 def _says(output, *texts):
-    """A command says the ``texts``, and section 14 quotes them"""
+    """
+    A command says the ``texts``, and section 14 quotes them, with <version>
+    in place of that of a kernel
+    """
+    output = re.sub("|".join(map(re.escape, [KERNEL, *UPDATES])), "<version>", output)
     for text in texts:
         assert text in _checklist(), text
         assert text in output, "%r is not in:\n%s" % (text, output)
@@ -1093,12 +1097,21 @@ def _part_c(pc):
     plans = [re.findall(r"^Plan: .*$", out, re.MULTILINE) for out in outs]
     assert len(plans[0]) == 1
     assert plans[0] == plans[1]
+    reading = "Reading the boot images; this can take a minute."
+    _says(outs[0], reading)
+    assert reading not in outs[1]
 
     # 2
     inhibit = fakes.FakeInhibit()
     out = pc.run("setup-vfio", answer="y", inhibit=inhibit)
     assert plans[0][0] in out
-    _says(out, "Restart required.")
+    _says(
+        out,
+        "Building the boot image for <version>. This can take several minutes. Do not switch the "
+        "computer off.",
+        "Restart required.",
+        "If the desktop does not come up after the restart:",
+    )
     assert [what for what, _why in inhibit.calls] == ["shutdown:sleep"]
     assert pc.early()
     image = fakes.FakeImage.read(pc.build, _image())
@@ -1110,9 +1123,11 @@ def _part_c(pc):
 
     # 5, the H-9 gate. No choice at the GRUB menu lasts longer than one start.
     pc.boot(typed="module_blacklist=vfio_pci")
-    _not_bound(pc, HOST_DRIVERS, "vfio_pci in the module_blacklist= argument")
+    cause = "This start had vfio_pci in the module_blacklist= argument of the kernel."
+    _not_bound(pc, HOST_DRIVERS, cause)
     pc.boot("rescue")
-    _not_bound(pc, ["nouveau", VFIO], "The rescue entry was started")
+    cause = "The rescue entry was started, whose image has no early binding."
+    _not_bound(pc, ["nouveau", VFIO], cause)
     # The default entry is another one now, as if the menu had saved the choice
     pc.build.default_entry("rescue")
     _says(pc.check(ERRORS).text, "After a normal restart", "stays with its host driver")
@@ -1121,7 +1136,8 @@ def _part_c(pc):
     pc.reboot()
 
     # 6
-    pc.run("rollback", "--last", answer="y")
+    out = pc.run("rollback", "--last", answer="y")
+    _says(out, "Restoring the boot image of <version>.")
     pc.reboot()
     assert pc.tree() == start
     assert pc.check(ERRORS, user=True).actions()[BINDING] == "setup-vfio"
@@ -1130,7 +1146,9 @@ def _part_c(pc):
     # 7
     pc.build.dnf_kernel(UPDATES[0])
     assert pc.early(UPDATES[0])
-    pc.run("rollback", pc.newest("setup-vfio"), answer="y")
+    _says(pc.run("setup-vfio", answer="y"), "Nothing to do.")
+    out = pc.run("rollback", pc.newest("setup-vfio"), answer="y")
+    _says(out, "Rebuild <version> (installed after the change)")
     assert [pc.early(), pc.early(UPDATES[0])] == [False, False]
     _setup_again(pc)
 
@@ -1154,9 +1172,10 @@ def _not_bound(pc, drivers, cause):
     assert (pc.drivers(), len(pc.nodes())) == (drivers, 4)
     check = pc.check(ERRORS)
     assert check.status(BINDING) == ["error", "info"]
-    _says(check.text, "Early binding did not take effect")
-    assert cause in check.text
-    assert "Restart into the default boot entry." in check.advice()[0]
+    _says(check.text, "Early binding did not take effect", cause)
+    # The default entry can be the one with the dark screen
+    assert 'stays dark, run "sudo bluevm-host remove-vfio" here first.' in check.advice()[0]
+    assert "run `sudo bluevm-host remove-vfio` in one of these boots" in _checklist()
 
 
 def _setup_again(pc):
@@ -1290,10 +1309,17 @@ def _signals(pc):
     before = pc.tree()
     restored = pc.exit_after("then the change is restored;")
     for signum in (signal.SIGINT, signal.SIGHUP):
-        cancel = DuringDracut(lambda env, signum=signum: setattr(env, "cancel", signum))
-        out = pc.run("setup-vfio", wanted=restored, answer="y", faults=cancel)
+        cancel = DuringDracut(lambda _env, signum=signum: signal.raise_signal(signum))
+        env = pc.env(answer="y", faults=cancel)
+        env.signal_guard = functools.partial(hostrun.SignalGuard, env)
+        out = "".join(pc.call(env, "setup-vfio", wanted=restored))
         assert _cancelled_by(signum) in out
         assert pc.tree() == before
+        _says(
+            out.replace(hostrun.signal_name(signum), "SIGINT"),
+            "Received SIGINT; stopping at the next safe point",
+            "Waiting for dracut to finish, then the boot images are restored. Please wait.",
+        )
     assert len(pc.transactions("setup-vfio", "failed-restored")) == 2
 
     orphan = Orphan(pc)
@@ -1423,7 +1449,7 @@ def _part_e8(pc):
     assert last["changes"][0]["target"] == HOOK
 
     out = pc.run("rollback", applied, wanted=pc.exit_after("with its TXID"), answer="y")
-    assert "Skip %s (kernel removed since the change)" % KERNEL in out
+    _says(out, "Skip <version> (kernel removed since the change)")
     assert not any(pc.early(kver) for kver in UPDATES)
     _setup_again(pc)
     pc.gate()
@@ -1622,18 +1648,25 @@ def test_bluevm_hostflow_other_order(path):
 
 
 def test_bluevm_hostflow_rescue(path):
-    # Step 3 of part C: the desktop does not come up after the restart. The
-    # start with the rescue entry leads back, with either command.
+    # Step 3 of part C: the desktop does not come up after the restart. A
+    # start with the entry that setup-vfio names at its end leads back, and
+    # so does one with the escape, with either command.
     pc = PC(path)
     start = pc.tree()
-    for command in (("rollback", "--last"), ("remove-vfio",)):
-        pc.run("setup-vfio", "--yes")
-        pc.boot("rescue")
-        assert (pc.drivers(), len(pc.nodes())) == (["nouveau", VFIO], 4)
-        pc.run(*command, answer="y")
-        pc.reboot()
-        assert (pc.drivers(), pc.early()) == (HOST_DRIVERS, False)
-        assert _differences(start, pc.tree()) == [], command
+    entries = fakes.FakeGrubby(pc.build).entries()
+    [rescue] = [entry["title"] for entry in entries if entry["kver"].startswith("0-rescue-")]
+    for how, drivers in (
+        ({"entry": "rescue"}, ["nouveau", VFIO]),
+        ({"typed": "module_blacklist=vfio_pci"}, HOST_DRIVERS),
+    ):
+        for command in (("rollback", "--last"), ("remove-vfio",)):
+            assert '\n2. Choose "%s";' % rescue in pc.run("setup-vfio", "--yes")
+            pc.boot(**how)
+            assert (pc.drivers(), len(pc.nodes())) == (drivers, 4)
+            pc.run(*command, answer="y")
+            pc.reboot()
+            assert (pc.drivers(), pc.early()) == (HOST_DRIVERS, False)
+            assert _differences(start, pc.tree()) == [], command
 
 
 def test_bluevm_hostflow_no_rescue(path):
@@ -1924,10 +1957,16 @@ def test_bluevm_hostflow_updates_at_work(path):
     before = pc.tree()
     out = pc.run("setup-vfio", wanted=REFUSED, answer="y", rpm_lock=fakes.FakeRpmLock(busy=True))
     assert "(package-manager)" in out
-    pc.build.process(4711, "dracut", "/usr/bin/bash")
+    # One dracut is several processes, which are one reason
+    for pid in (4711, 4712):
+        pc.build.process(pid, "dracut", "/usr/bin/bash")
     out = pc.run("setup-vfio", wanted=REFUSED, answer="y")
-    assert "dracut (pid 4711)" in out
-    pc.build.remove("/proc/4711")
+    assert [line.strip() for line in out.splitlines() if "package-manager" in line] == [
+        "Refused (package-manager): dracut is changing packages or boot files; wait until it "
+        "finishes, then run the command again."
+    ]
+    for pid in (4711, 4712):
+        pc.build.remove("/proc/%d" % pid)
     assert pc.tree() == before
 
 

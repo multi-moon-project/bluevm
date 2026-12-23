@@ -5497,6 +5497,17 @@ def test_bluevm_ui_read_plan_warning(monkeypatch):
             ),
             "ran",
         ),
+        # What it did last is not why it ended
+        (
+            (-9, "", hostcli.PROGRESS_PREFIX + "Building the boot image for 7.1.\n"),
+            (
+                ERROR,
+                _NOT_KNOWN,
+                "bluevm-host gave no usable answer (exit status -9).\n\n" + _HISTORY,
+                None,
+            ),
+            "ran",
+        ),
         (
             _answer(12, plan=_PLAN, result=_result_field("applied", "A new status.")),
             (ERROR, _NOT_KNOWN, "A new status.\n\n" + _HISTORY, None),
@@ -6436,6 +6447,11 @@ def test_bluevm_ui_flow_vfio(monkeypatch, tmp_path):
     assert (shown.icon, shown.message) == ("emblem-default", "The change was made.")
     assert "Warning: " not in shown.text
     assert shown.notes == ["restart"]
+    # Each step of the way back is a line of its own
+    lines = shown.text.split("\n")
+    start = lines.index("If the desktop does not come up after the restart:")
+    assert [line[:3] for line in lines[start + 1 :]] == ["1. ", "2. ", "3. "]
+    assert "Building the boot image" not in shown.text
     assert _history(env) == [("setup-vfio", "applied")]
 
 

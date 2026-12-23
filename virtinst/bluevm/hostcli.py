@@ -24,6 +24,7 @@ import importlib
 import json
 import os
 import re
+import select
 import sys
 
 from ..logger import log
@@ -53,6 +54,10 @@ _NOT_DONE = (EXIT_FAILED_RESTORED, EXIT_RESTORE_INCOMPLETE, EXIT_BUSY)
 _ENGINE_REFUSALS = ("open-transaction", "record-invalid", "no-restorecon")
 
 JSON_FORMAT = 1
+
+# With --json, every line of Output.progress() starts with this and is no
+# error. Never translated: hostclient.py goes by it.
+PROGRESS_PREFIX = "progress: "
 
 # The subcommands (coordinator-owned registry, one line per slice; section
 # 13): name -> (module, function). The module is imported only when the
@@ -311,12 +316,23 @@ def write_best_effort(stream, text):
         discard_output(stream)
 
 
+def _takes_output(stream):
+    """False when a write would wait, as on a terminal that Ctrl+S has stopped"""
+    try:
+        return bool(select.select([], [stream], [], 0)[1])
+    except (OSError, TypeError, ValueError):
+        # No file descriptor, so nothing that could wait
+        return True
+
+
 class Output:
     """
     The output of one run. Writes are best effort: a closed pipe or
     terminal (EPIPE, EIO) is logged and ignored, so it cannot stop a
     restore. With --json, stdout gets exactly one JSON object and human
-    text goes to stderr only with --debug.
+    text goes to stderr only with --debug, except for progress().
+
+    changing: a change that the user confirmed may have begun.
     """
 
     def __init__(self, env, json_mode=False, debug=False):
@@ -324,6 +340,8 @@ class Output:
         self.json_mode = json_mode
         self.debug = debug
         self.emitted = False
+        self.changing = False
+        self._told = set()
 
     def line(self, text=""):
         """A line of human text"""
@@ -336,6 +354,25 @@ class Output:
         """A line of human text about a problem: stderr, not with --json"""
         if not self.json_mode or self.debug:
             write_best_effort(self.env.stderr, text + "\n")
+
+    def progress(self, text, once=False, first=False):
+        """
+        A line on stderr before work that takes long, also with --json.
+        ``once``: not again in this run; ``first``: not after another one.
+        It comes in the middle of a change or a restore, which goes on
+        whatever becomes of the line.
+        """
+        if (once and text in self._told) or (first and self._told):
+            return
+        self._told.add(text)
+        prefix = PROGRESS_PREFIX if self.json_mode else ""
+        if not _takes_output(self.env.stderr):
+            return
+        try:
+            write_best_effort(self.env.stderr, prefix + printable(text) + "\n")
+        except (OSError, ValueError, RuntimeError) as e:
+            # RuntimeError: a signal came while the same stream was written
+            log.debug("Output lost: %s", e)
 
     def emit(self, obj):
         """The JSON object of a --json run"""
@@ -733,6 +770,7 @@ def run_operation(env, args, op, out, argv):
         return op.plan(op.inspect(env, args), args)
 
     apply = op.apply or _apply_transaction
+    out.changing = True
     result = apply(env, op, argv, plan, replan)
     _finish_by_hand(env, op, result)
     fresh = getattr(result, "plan", None)
@@ -782,6 +820,7 @@ def main(argv=None, env=None):
         if env is None:
             env = hostrun.HostEnv()
         out = Output(env, json_mode=json_mode, debug=args.debug)
+        env.progress = out.progress
         try:
             env.process_setup()
             hostrun.setup_logging(env, args.debug, quiet=json_mode)
@@ -801,7 +840,11 @@ def main(argv=None, env=None):
             return op.run(env, args, out)
         except KeyboardInterrupt:
             log.debug("Interrupted", exc_info=True)
-            return _failed(env, op, args, out, _("Interrupted"))
+            if env.isatty():
+                # The terminal shows "^C", at the question behind it
+                out.error("")
+            message = _("Interrupted; nothing was changed.")
+            return _failed(env, op, args, out, _("Interrupted") if out.changing else message)
         except Exception as e:
             log.debug("Unexpected error", exc_info=True)
             message = _("Unexpected error: %(error)s") % {"error": printable(str(e))}

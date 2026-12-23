@@ -34,11 +34,13 @@ import shlex
 import stat
 
 from ..logger import log
+from . import bootargs
 from . import detect
 from . import hostcli
 from . import hostinspect
 from . import hostrun
 from . import qemuhook
+from . import setupcheck
 from . import txn
 from . import txncmd
 from .hostcheck import STATUS_ERROR, STATUS_INFO, STATUS_OK, STATUS_WARNING, CheckResult
@@ -112,7 +114,10 @@ def _sha256(text):
 def _lsinitrd(env, *args):
     """The result of lsinitrd, or None when it did not run or did not finish"""
     try:
-        return env.runner.run([hostrun.resolve_tool(env, "lsinitrd"), *args], check=False)
+        argv = [hostrun.resolve_tool(env, "lsinitrd"), *args]
+        # After a build, its own line covers the look at the new image
+        env.progress(_("Reading the boot images; this can take a minute."), first=True)
+        return env.runner.run(argv, check=False)
     except (hostrun.ToolMissing, hostrun.CommandError, OSError) as e:
         log.info("lsinitrd %s: %s", " ".join(args), e)
         return None
@@ -809,8 +814,8 @@ class InitramfsStep(txn.Step):
     "regenerate" it must not hold them. ``config_created``: the transaction
     created a configuration file, so its rollback removes it.
     ``before_sha256`` and ``after_sha256`` are the hashes of MODPROBE_CONF
-    around the change, None without that file. ``after_apply`` holds
-    translated lines for the result of apply(), which are not recorded.
+    around the change, None without that file. ``after_restart`` holds the
+    restart_lines() of an apply, which are not recorded.
 
     The undo needs no backup to end in a good state: an image that someone
     else built after the change, a pruned backup, and a kernel that was
@@ -830,7 +835,7 @@ class InitramfsStep(txn.Step):
         config_created=False,
         before_sha256=None,
         after_sha256=None,
-        after_apply=(),
+        after_restart=(),
     ):
         super().__init__()
         if purpose not in (CONFIGURE, REGENERATE):
@@ -839,7 +844,7 @@ class InitramfsStep(txn.Step):
         self.config_created = bool(config_created)
         self.before_sha256 = before_sha256
         self.after_sha256 = after_sha256
-        self.after_apply = list(after_apply)
+        self.after_restart = list(after_restart)
         self.kernels = [KernelBuild(kver) for kver in kvers]
         # The images that this step leaves alone, as {kver: sha256}; None
         # until its snapshot starts
@@ -860,6 +865,8 @@ class InitramfsStep(txn.Step):
         self._waited = 0
         # (image, its sha256, that of the configuration) of images that agree
         self._checked = set()
+        # Which dracut run comes next, and of how many
+        self._build_number = (1, 1)
 
     @property
     def target(self):
@@ -915,6 +922,13 @@ class InitramfsStep(txn.Step):
         if not found:
             return True
         log.info("Waiting for %s", found)
+        env.progress(
+            _(
+                "Another program is working on the boot files. Waiting until it has finished, at "
+                "most five minutes."
+            ),
+            once=True,
+        )
         start = env.monotonic()
         try:
             while _builders(env):
@@ -1014,13 +1028,11 @@ class InitramfsStep(txn.Step):
     def apply(self, env, txdir):
         busy = hostinspect.package_managers(env).busy
         if busy:
-            pid, comm, _exe = busy[0]
-            text = _("%(name)s (pid %(pid)d) is changing the boot files now.")
-            raise StepFailed(text % {"name": printable(comm), "pid": pid})
+            raise StepFailed(txn.busy_refusal(busy).message)
         self._sweep(env)
-        for kernel in self.kernels:
-            if kernel.status == SKIPPED:
-                continue
+        waiting = [kernel for kernel in self.kernels if kernel.status != SKIPPED]
+        for number, kernel in enumerate(waiting, 1):
+            self._build_number = (number, len(waiting))
             env.check_cancel()
             if not self._image_state(env, kernel.image).same_as(kernel.before):
                 raise StepFailed(self._changed_text(kernel.image))
@@ -1029,7 +1041,6 @@ class InitramfsStep(txn.Step):
             kernel.building = False
             kernel.status = APPLIED
             self.transaction.save()
-        self.messages += self.after_apply
 
     def _sweep(self, env):
         """Remove the temp images of interrupted builds for good: they only fill /boot"""
@@ -1045,6 +1056,26 @@ class InitramfsStep(txn.Step):
             )
             self.transaction.save()
 
+    def _announce_build(self, env, kernel):
+        """Say what the next minutes bring, and what a signal does in them"""
+        env.cancel_note = _(
+            "Waiting for dracut to finish, then the boot images are restored. Please wait."
+        )
+        number, count = self._build_number
+        text = _(
+            "Building the boot image for %(kver)s. This can take several minutes. Do not switch "
+            "the computer off."
+        )
+        if count > 1:
+            text = _(
+                "Building the boot image for %(kver)s (%(number)d of %(count)d). This can take "
+                "several minutes. Do not switch the computer off."
+            )
+        env.progress(text % {"kver": kernel.kver, "number": number, "count": count})
+        if env.cancel:
+            # The signal came before dracut, which starts all the same
+            env.progress(env.cancel_note, once=True)
+
     def _run_dracut(self, env, kernel, save):
         """
         Have dracut write the image of ``kernel``. Returns its FileState and
@@ -1056,11 +1087,14 @@ class InitramfsStep(txn.Step):
         kernel.building = True
         save()
         kernel.output = None
+        self._announce_build(env, kernel)
         try:
             result = env.runner.run([dracut, "--force", kernel.image, kernel.kver], mutating=True)
         except hostrun.CommandError as e:
             kernel.output = _one_line(_dracut_output(e.result.stderr)) or None
             raise StepFailed(self._dracut_failure(kernel, e)) from e
+        finally:
+            env.cancel_note = None
         said = _dracut_output(result.stderr)
         kernel.output = _one_line(said) or None
         state = self._image_state(env, kernel.image)
@@ -1376,6 +1410,8 @@ class InitramfsStep(txn.Step):
                 "which driver the GPU has."
             )
             notes += host_driver_notes() if self.config_created else [text]
+        if self.purpose == REGENERATE and self.restart_required:
+            notes.append(_bound_again_note())
         plain = self._plain_kernels()
         built = {each.kver for each in self._queued_after(env) + self._later}
         for kernel in self.kernels:
@@ -1478,6 +1514,7 @@ class InitramfsStep(txn.Step):
         if not self._good_backup(env, txdir, kernel):
             raise StepFailed(_("The backup %(path)s is missing or damaged.") % {"path": backup})
         before = kernel.before
+        env.progress(_("Restoring the boot image of %(kver)s.") % {"kver": kernel.kver})
         env.writer.atomic_copy_in(backup, kernel.image, before.mode, owner=(before.uid, before.gid))
 
     @staticmethod
@@ -1540,7 +1577,8 @@ class InitramfsStep(txn.Step):
                     % {"images": ", ".join(kernel.image for kernel in queued)}
                 )
         problems = []
-        for kernel in queued:
+        for number, kernel in enumerate(queued, 1):
+            self._build_number = (number, len(queued))
             if not self._wait_for_builders(env):
                 kernel.status = UNDO_FAILED
                 if self._busy_text() not in problems:
@@ -1683,6 +1721,18 @@ class InitramfsStep(txn.Step):
                 lines.append("  " + text % shown)
         return lines
 
+    def restart_lines(self, env):
+        if self.purpose == REGENERATE:
+            return [_bound_again_note()] if self.status == "undone" else []
+        if self.status != "applied":
+            return []
+        if not self.from_record:
+            return self.after_restart
+        boot = hostinspect.boot_snapshot(env)
+        fallback = self.transaction.record.get("fallback")
+        look = functools.partial(image_facts, env)
+        return _recovery_lines(boot, _rescue_of(env, boot), fallback, look)
+
     def history_lines(self):
         lines = [
             _("Removed %(path)s (%(size)s), left by an interrupted dracut run")
@@ -1777,10 +1827,54 @@ def host_driver_notes():
             "will not start until setup-vfio runs again and the host restarts."
         ),
         _(
-            "A VM whose GPU hostdevs still say managed='yes' may instead make libvirt take the "
-            "card from its host driver when it starts; 'bluevm-host check' lists such VMs under "
-            "domain-guard."
+            "A VM made by hand with managed='yes' can still take the card from its host driver; "
+            "'bluevm-host check' lists such VMs."
         ),
+    ]
+
+
+def _bound_again_note():
+    """The note for the rollback of remove-vfio"""
+    return _(
+        "After the restart the GPU goes to vfio-pci again. To give it back to the host, run 'sudo "
+        "bluevm-host remove-vfio' before you restart."
+    )
+
+
+def _fallback_title(boot, rescue, fallback, look):
+    """
+    The title of the boot entry of ``fallback``, or None when it does not
+    start or its image does not leave the GPU to the host.
+    ``look(image)`` returns the ImageFacts of an image, or None.
+    """
+    kernel = _KERNEL_PREFIX + fallback if fallback not in (None, RESCUE) else None
+    if fallback == RESCUE and rescue is not None and rescue.starts:
+        kernel = rescue.kernel
+    titles = [entry.title for entry in boot.entries or () if kernel and entry.kernel == kernel]
+    if not any(titles):
+        return None
+    facts = look(_image_of(kernel[len(_KERNEL_PREFIX) :]))
+    if facts is None or not facts.readable or facts.config or not facts.keeps_display:
+        return None
+    return printable(next(filter(None, titles)))
+
+
+def _recovery_lines(boot, rescue, fallback, look):
+    """
+    The way back when the desktop does not come up after setup-vfio, step by
+    step; the arguments are those of _fallback_title()
+    """
+    title = _fallback_title(boot, rescue, fallback, look)
+    second = "2. " + escape_advice()
+    if title is not None:
+        second = _(
+            '2. Choose "%(title)s"; with it Fedora drives the GPU itself, as before the change.'
+        ) % {"title": title}
+    return [
+        _("If the desktop does not come up after the restart:"),
+        bootargs.boot_menu_step(),
+        second,
+        _('3. After logging in, run "sudo bluevm-host remove-vfio" and restart.'),
     ]
 
 
@@ -1990,16 +2084,16 @@ class VfioSnapshot:
 
     privileged, container (a Refusal or None), kernels, rescue, running,
     boot (a BootSnapshot), configs (the ConfigFile of each CONFIG_PATHS),
-    missing (Refusals about tools and directories), busy (pid and comm of
-    programs that work on boot files), leftovers with now, and disk
-    (boot, store and tmp as DiskSpace).
+    missing (Refusals about tools and directories), busy (that of
+    PackageManagers), leftovers with now, and disk (boot, store and tmp as
+    DiskSpace).
     unfinished: a setup-vfio or remove-vfio is open or invalid.
     images: {image: ImageFacts}, for root and only as far as a plan needs
     them.
     Only inspect_setup() fills the rest: devices, gpus, functions and
-    drivers by address, connectors, group_count, recorded (the fallback of
-    the last setup-vfio), settings and unreadable of other_settings(), and
-    inventory.
+    drivers by address, connectors, group_count and remaps_interrupts of
+    IOMMUState, recorded (the fallback of the last setup-vfio), settings and
+    unreadable of other_settings(), and inventory.
     """
 
     def __init__(self, env):
@@ -2011,7 +2105,7 @@ class VfioSnapshot:
         self.running = running_kernel(env.hostfs)
         self.configs = [read_config(env, path) for path in CONFIG_PATHS]
         self.missing = _missing_tools(env)
-        self.busy = [(pid, comm) for pid, comm, _exe in hostinspect.package_managers(env).busy]
+        self.busy = hostinspect.package_managers(env).busy
         leftovers = (find_leftover(env, kernel.image) for kernel in self.kernels)
         self.leftovers = [found for found in leftovers if found is not None]
         self.now = env.clock()
@@ -2028,6 +2122,7 @@ class VfioSnapshot:
         self.drivers = {}
         self.connectors = []
         self.group_count = 0
+        self.remaps_interrupts = None
         self.recorded = None
         self.settings = []
         self.unreadable = []
@@ -2069,7 +2164,9 @@ def inspect_setup(env, _args=None):
     snapshot.devices = hostinspect.pci_devices(hostfs)
     snapshot.gpus = detect.gpus_from_devices(snapshot.devices)
     snapshot.connectors = hostinspect.drm_connectors(hostfs)
-    snapshot.group_count = hostinspect.iommu_state(hostfs).group_count
+    iommu = hostinspect.iommu_state(hostfs)
+    snapshot.group_count = iommu.group_count
+    snapshot.remaps_interrupts = getattr(iommu, "remaps_interrupts", None)
     snapshot.inventory = qemuhook.host_inventory(hostfs)
     snapshot.settings, snapshot.unreadable = other_settings(env, snapshot.boot.entries)
     snapshot.recorded = (_applied_setup(_journal(env)) or {}).get("fallback")
@@ -2117,12 +2214,7 @@ def _nvidia_gpus(gpus):
     return list(found.values())
 
 
-def _joined(names):
-    """ "a", "a and b" or "a, b and c" """
-    names = [str(name) for name in names]
-    if len(names) < 2:
-        return "".join(names)
-    return _("%(first)s and %(last)s") % {"first": ", ".join(names[:-1]), "last": names[-1]}
+_joined = txn.joined
 
 
 def _id_of(state):
@@ -2158,13 +2250,8 @@ def _general_refusals(snapshot):
             advice = _("Look at the file, and move it away if it is not needed.")
             refusals.append(Refusal("foreign-file", config.problem, advice))
     refusals += snapshot.missing
-    for pid, comm in snapshot.busy:
-        message = _("%(name)s (pid %(pid)d) is changing the boot files now.") % {
-            "name": printable(comm),
-            "pid": pid,
-        }
-        advice = _("Wait until it has finished, then run the command again.")
-        refusals.append(Refusal("package-manager", message, advice))
+    if snapshot.busy:
+        refusals.append(txn.busy_refusal(snapshot.busy))
     return refusals
 
 
@@ -2452,7 +2539,9 @@ def _boot_refusals(snapshot, fallback, config_sha256):
     if boot.backend != hostinspect.BACKEND_GRUBBY_BLS or not snapshot.kernels:
         reasons = ", ".join(boot.reasons) or _("no installed kernel was found")
         message = _("bluevm-host cannot rebuild the boot images here: %s") % reasons
-        advice = _("'bluevm-host check' explains it under boot-backend.")
+        advice = _("'bluevm-host check' explains it under '%(title)s'.") % {
+            "title": setupcheck.boot_backend_title()
+        }
         return [Refusal("backend", message, advice)]
     if not snapshot.privileged:
         return []
@@ -2564,6 +2653,28 @@ def _unchanged_note():
     )
 
 
+def _interrupts_warning(snapshot):
+    """The warning about what the Host Check reports as an error of the IOMMU, as a list"""
+    if snapshot.remaps_interrupts is not False:
+        return []
+    text = _("Interrupt remapping is off, so no PCI device can be given to a VM.")
+    advice = _(
+        "Update the firmware (BIOS) of the motherboard. If it worked before a kernel update, "
+        "choose the previous kernel in the boot menu."
+    )
+    return ["%s %s" % (text, advice)]
+
+
+def _after_restart(snapshot, fallback):
+    """The end of the result: what to do before the restart, and the way back"""
+    monitor = _(
+        "Before you restart, check that the monitor is plugged into the motherboard. The graphics "
+        "card will not show a picture any more."
+    )
+    look = snapshot.images.get
+    return [monitor] + _recovery_lines(snapshot.boot, snapshot.rescue, fallback, look)
+
+
 def _monitor_note():
     return _(
         "Keep the monitor on the motherboard output. If the firmware ever makes the NVIDIA card "
@@ -2573,22 +2684,22 @@ def _monitor_note():
 
 
 def _fallback_notes(snapshot, fallback):
-    """(what the plan says about the way back, what the result repeats)"""
+    """What the plan says about the way back; without one, a warning does"""
     if fallback is None:
-        return [], [_("No boot entry is left without early binding.")]
+        return []
     names = {"kver": fallback}
     facts = snapshot.images.get(_fallback_image(fallback, snapshot.rescue))
     if facts is not None and not (facts.keeps_display and facts.lacks_vfio):
         if fallback == RESCUE:
-            return [_("The rescue boot entry stays as a fallback.")], []
+            return [_("The rescue boot entry stays as a fallback.")]
         text = _("%(kver)s keeps its current image as a fallback until a kernel update removes it.")
-        return [text % names], [text % names]
+        return [text % names]
     if fallback == RESCUE:
         text = _(
             "The rescue boot entry stays as a fallback: with it the display function of the GPU "
             "keeps its host driver, and the other functions go to vfio-pci."
         )
-        return [text], []
+        return [text]
     text = _(
         "%(kver)s keeps its current image as a fallback; when it boots, the display function of "
         "the GPU stays with the host driver, and the other functions go to vfio-pci."
@@ -2597,7 +2708,7 @@ def _fallback_notes(snapshot, fallback):
         "%(kver)s keeps the host driver as a fallback until a kernel update removes it; "
         "'bluevm-host check' warns when no such boot entry remains."
     )
-    return [text % names, lasts % names], [lasts % names]
+    return [text % names, lasts % names]
 
 
 def plan_setup_vfio(snapshot, gpu=None):
@@ -2643,20 +2754,19 @@ def plan_setup_vfio(snapshot, gpu=None):
     no_space = _disk_refusals(snapshot, waiting, backup_bytes) if waiting else []
     refusals += no_space if steps or snapshot.privileged else []
     recorded, warnings = _checked_fallback(snapshot, fallback, {_id_of(state) for state in states})
+    warnings = _interrupts_warning(snapshot) + warnings
     # While another change of these files is unfinished, the engine has to
     # say so, whatever the files and images look like
     satisfied = snapshot.privileged and not snapshot.unfinished and not waiting and not refusals
     restart = _restart_note(states)
-    plan_lines, result_lines = _fallback_notes(snapshot, recorded)
     if satisfied:
         notes = [restart] + warnings + _leftover_notes(snapshot, sweep=False)
     else:
         notes = [_backup_note(saved), restart]
         notes += _leftover_notes(snapshot, sweep=True)
-        notes += [_unchanged_note()] + plan_lines + [_monitor_note()]
+        notes += [_unchanged_note()] + _fallback_notes(snapshot, recorded) + [_monitor_note()]
         if not snapshot.privileged:
             notes += _unseen_notes(snapshot) + ([] if steps else _disk_notes(no_space))
-    after_apply = [restart, _unchanged_note()] + result_lines + [_monitor_note()]
     if rebuilt:
         steps.append(
             InitramfsStep(
@@ -2665,7 +2775,7 @@ def plan_setup_vfio(snapshot, gpu=None):
                 config_created=not all(config.exists for config in snapshot.configs),
                 before_sha256=_content_sha256(snapshot.configs[0]),
                 after_sha256=sha256,
-                after_apply=[line for line in after_apply if line],
+                after_restart=_after_restart(snapshot, recorded),
             )
         )
     return Plan(
@@ -2757,7 +2867,6 @@ def plan_remove_vfio(snapshot):
                 _build_order(snapshot, snapshot.kernels),
                 REGENERATE,
                 before_sha256=_content_sha256(snapshot.configs[0]),
-                after_apply=host_driver_notes(),
             )
         )
     return Plan(
@@ -2964,10 +3073,10 @@ def check_gpu_binding(env, _conn):
     results = []
     slots = [_Slot(env, gpu) for gpu in gpus]
     for slot in slots:
-        reason = _host_card_text(host, slot, slots)
-        if reason is not None:
-            title = _("%(bdf)s is not the passthrough GPU") % {"bdf": slot.address}
-            lines = _function_lines(host, slot) + [reason]
+        kept = _host_card_text(host, slot, slots)
+        if kept is not None:
+            title, reasons = kept
+            lines = _function_lines(host, slot) + reasons
             results.append(slot.result(STATUS_INFO, title, lines, note=True))
             continue
         results.append(_binding_result(host, slot))
@@ -2983,19 +3092,31 @@ def check_gpu_binding(env, _conn):
 
 def _host_card_text(host, slot, slots):
     """
-    Why this computer keeps the card in ``slot`` for itself, or None. A
-    single card is always meant for the virtual machine: when the monitor
-    is on it, the user has to connect that elsewhere.
+    (title, lines) for a card that this computer keeps for itself, or None.
+    A single card is always meant for the virtual machine: when the monitor
+    is on it, the user has to connect that elsewhere. With several, only the
+    configuration says which one is meant.
     """
     if len(slots) < 2 or not slot.unbound or host.covers(slot):
         return None
+    names = {"bdf": slot.address, "command": _setup_command(host, slot)}
     if any(host.covers(each) for each in slots):
-        return _("The configuration files of blueVM name another NVIDIA GPU.")
+        return (
+            _("%(bdf)s is not the passthrough GPU") % names,
+            [_("The configuration files of blueVM name another NVIDIA GPU.")],
+        )
     connected = [each.address for each in host.connectors if each.status == "connected"]
-    if any(address is not None and address.slot_key == slot.key for address in connected):
-        if not host.shows_elsewhere(slot):
-            return _("It is the only graphics card that a monitor is connected to.")
-    return None
+    here = any(address is not None and address.slot_key == slot.key for address in connected)
+    if not here or host.shows_elsewhere(slot):
+        return None
+    way_on = _(
+        "To give this card to a virtual machine, connect the monitor to another graphics card "
+        "first, then run '%(command)s'."
+    )
+    return (
+        _("%(bdf)s drives the monitor of this computer") % names,
+        [_("It is the only graphics card that a monitor is connected to."), way_on % names],
+    )
 
 
 def _kind_text(state):
@@ -3278,7 +3399,10 @@ def _default_cause(host, slot):
 
 def _boot_cause(host, text):
     """A _Cause that lies in the boot entry that was chosen for this start"""
-    advice = _("Restart into the default boot entry.")
+    advice = _(
+        "Restart into the default boot entry. If its screen stays dark, run "
+        '"sudo bluevm-host remove-vfio" here first.'
+    )
     if not host.privileged:
         advice += " " + _(
             "If the default boot entry starts this boot again, run 'sudo bluevm-host check' for "

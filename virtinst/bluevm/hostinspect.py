@@ -1608,18 +1608,19 @@ def package_managers(env):
     return PackageManagers(busy, daemons, commands)
 
 
-def _unit_is(env, verb, unit):
-    """Whether "systemctl is-..." says yes, or None when it gives no answer"""
-    result = _query(env, "systemctl", verb, unit)
-    return None if result is None else result.returncode == 0
-
-
 def service_state(env, unit):
     """
-    (enabled, active) of the systemd unit ``unit``, each True or False, or
-    None when systemctl gives no answer
+    (enabled, active, masked) of the systemd unit ``unit``, each True or
+    False, or None when systemctl gives no answer. As long as a unit is
+    masked, systemd refuses to enable or start it.
     """
-    return _unit_is(env, "is-enabled", unit), _unit_is(env, "is-active", unit)
+    enabled = _query(env, "systemctl", "is-enabled", unit)
+    active = _query(env, "systemctl", "is-active", unit)
+    return (
+        None if enabled is None else enabled.returncode == 0,
+        None if active is None else active.returncode == 0,
+        None if enabled is None else enabled.stdout.strip() == "masked",
+    )
 
 
 def libvirt_version(env):

@@ -153,9 +153,10 @@ class HelperResult:
 
 
 def _last_line(stderr):
-    """The last line of ``stderr`` that says something, or an empty text"""
+    """The last line of ``stderr`` that can be a reason, or an empty text"""
     lines = [line.strip() for line in hostcli.text_lines(stderr)]
     lines = [line for line in lines if line and line != _PKEXEC_CLOSING_LINE]
+    lines = [line for line in lines if not line.startswith(hostcli.PROGRESS_PREFIX)]
     return printable(lines[-1]) if lines else ""
 
 

@@ -1785,6 +1785,16 @@ def test_bluevm_setupcheck_libvirt_socket(tmp_path):
     ):
         _socket(builder, enabled, active)
         assert _facts(_one(env, "libvirt-service")) == (WARNING, detail, advice, None)
+    # systemd refuses that command for a masked unit. Why somebody masked it
+    # is not known, so no button does it.
+    for active in ("inactive", "active"):
+        _socket(builder, "masked", active)
+        assert _facts(_one(env, "libvirt-service")) == (
+            WARNING,
+            "virtqemud.socket is masked: somebody has switched it off for good.",
+            "Run 'sudo systemctl unmask virtqemud.socket', then '%s'." % advice,
+            None,
+        )
     _socket(builder, "enabled", "active")
     assert _one(env, "libvirt-service").status == OK
 
@@ -2001,11 +2011,16 @@ def test_bluevm_setupcheck_texts(tmp_path, name, euid):
     fresh = name != "configured"
     env, _builder = _host(tmp_path, prepare, fresh=fresh, euid=euid, connect=connect)
     code, out, err = fakes.assert_read_only(env, ["check", "--json"])
-    assert err == ""
+    # Only root can look into the images of a host with early binding
+    reads = name == "configured" and euid == 0
+    line = "Reading the boot images; this can take a minute.\n"
+    assert err == (hostcli.PROGRESS_PREFIX + line if reads else "")
     obj = fakes.json_objects(out)[0]
     assert code == obj["exit"]
     for result in obj["results"]:
         assert not _bad_words(result["detail"], result["advice"]), result
+        # Which one? A check follows no command that failed.
+        assert "command again" not in "%(detail)s %(advice)s" % result, result
     # The results of these checks are in the output, none as a failed check
     found = {check_id: [] for check_id in CHECK_IDS}
     for result in obj["results"]:
@@ -2016,6 +2031,6 @@ def test_bluevm_setupcheck_texts(tmp_path, name, euid):
         check_id: [result.status for result in _check(env, check_id)] for check_id in CHECK_IDS
     }
     code, out, err = fakes.assert_read_only(env, ["check"])
-    assert (code, err) == (obj["exit"], "")
+    assert (code, err) == (obj["exit"], line if reads else "")
     # Whatever the host holds, the terminal gets printable lines
     assert all(line.isprintable() for line in out.split("\n"))

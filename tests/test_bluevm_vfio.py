@@ -19,7 +19,9 @@ import copy
 import datetime
 import errno
 import fnmatch
+import functools
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -34,7 +36,7 @@ import pytest
 from tests import bluevm_fakes as fakes
 from tests import utils
 from tests.bluevm_fakes import bluevm_isolation  # noqa: F401  # pylint: disable=unused-import
-from virtinst.bluevm import hostcli, hostinspect, hostrun, txn, vfio
+from virtinst.bluevm import bootargs, hostcli, hostinspect, hostrun, setupcheck, txn, vfio
 from virtinst.bluevm.hostfs import HostFS
 
 OLDEST, OLD, NEW = fakes.SysfsBuilder.KERNELS
@@ -87,13 +89,51 @@ BACK_TO_HOST = (
     "start until setup-vfio runs again and the host restarts."
 )
 MANAGED = (
-    "A VM whose GPU hostdevs still say managed='yes' may instead make libvirt take the card from "
-    "its host driver when it starts; 'bluevm-host check' lists such VMs under domain-guard."
+    "A VM made by hand with managed='yes' can still take the card from its host driver; "
+    "'bluevm-host check' lists such VMs."
+)
+BOUND_AGAIN = (
+    "After the restart the GPU goes to vfio-pci again. To give it back to the host, run 'sudo "
+    "bluevm-host remove-vfio' before you restart."
 )
 NEUTRAL = (
     "The configuration files stay. After the restart, 'bluevm-host check' shows which driver the "
     "GPU has."
 )
+# What a successful setup-vfio says after "Restart required."
+PLUG_IN = (
+    "Before you restart, check that the monitor is plugged into the motherboard. The graphics card "
+    "will not show a picture any more."
+)
+ESCAPE = (
+    '2. Select the normal entry in the boot menu, press e, add "module_blacklist=vfio_pci" to the '
+    'end of the line that starts with "linux", and press Ctrl+X: this one start has no early '
+    "binding."
+)
+
+
+def _choose(name):
+    title = "Fedora Linux (%s) 45 (Workstation Edition)" % name
+    return '2. Choose "%s"; with it Fedora drives the GPU itself, as before the change.' % title
+
+
+def _recovery(second):
+    """The way back that is shown, with this second step"""
+    return [
+        "If the desktop does not come up after the restart:",
+        bootargs.boot_menu_step(),
+        second,
+        '3. After logging in, run "sudo bluevm-host remove-vfio" and restart.',
+    ]
+
+
+RESCUE_FIRST = _recovery(_choose("0-rescue-" + fakes.MACHINE_ID))
+
+
+def _after(result):
+    """What the "result" of an answer says after "Restart required." """
+    messages = result["messages"]
+    return messages[messages.index("Restart required.") + 1 :]
 
 
 #########
@@ -139,7 +179,7 @@ def _build(root, kernels, rescue, selinux):
         build.kernel(kver)
         _put_image(build, kver, _plain(kver))
     if rescue:
-        build.rescue()
+        build.rescue(kver=kernels[0])
         build.write(RESCUE_IMAGE, _plain("rescue"), mode=0o600)
     if selinux != "disabled":
         build.selinux(selinux)
@@ -655,7 +695,11 @@ REFUSALS = {
         "No monitor",
     ),
     "display-on-vfio": (_igpu_driver("vfio-pci", "vfio_pci"), "no-host-display", "No monitor"),
-    "backend": (_write("/run/ostree-booted", ""), "backend", r"ostree.*\n.*boot-backend"),
+    "backend": (
+        _write("/run/ostree-booted", ""),
+        "backend",
+        r"ostree\n'bluevm-host check' explains it under 'Boot configuration'\.$",
+    ),
     "no-kernel": (_no_kernel, "backend", "no installed kernel was found"),
     "foreign-modprobe": (
         _write(MODPROBE_CONF),
@@ -726,7 +770,8 @@ REFUSALS = {
     "package-manager": (
         _write("/proc/4242/comm", "kernel-install\n"),
         "package-manager",
-        r"^kernel-install \(pid 4242\) is changing the boot files now\.\nWait until",
+        "^kernel-install is changing packages or boot files; wait until it finishes, then run the "
+        r"command again\.\nNone$",
     ),
 }
 
@@ -749,6 +794,40 @@ def test_bluevm_vfio_refusals(hosts, name):
     assert host.tree() == before
     assert host.built() == []
     assert fakes.txid_dirs(host.env.root) == []
+
+
+def test_bluevm_vfio_refusal_check_title(hosts):
+    # The advice names the check by the title that "check" shows
+    host = hosts(prepare=_write("/run/ostree-booted", ""))
+    [check] = setupcheck.check_boot_backend(host.env, None)
+    assert "explains it under '%s'.\n" % check.title in host.run(
+        "setup-vfio", "--dry-run", wanted=REFUSED
+    )
+
+
+def test_bluevm_vfio_refusal_busy_programs(hosts, tmp_path):
+    # One dnf run has several processes of dracut and of kernel-install,
+    # which runs its plugins under another name. The user reads each
+    # program once, and the log has the processes.
+    host = hosts(log_path=str(tmp_path / "bluevm-host.log"))
+    for pid, comm, exe in (
+        (4711, "kernel-install", "/usr/bin/kernel-install"),
+        (4720, "(plugins)", "/usr/bin/kernel-install"),
+        (4731, "dracut", "/usr/bin/bash"),
+        (4732, "dracut", "/usr/bin/bash"),
+    ):
+        host.build.write("/proc/%d/comm" % pid, comm + "\n")
+        os.symlink(exe, host.path("/proc/%d/exe" % pid))
+    for command in ("setup-vfio", "remove-vfio"):
+        for each in host.both():
+            [refusal] = each.plan(command, wanted=REFUSED)["refusals"]
+            assert refusal["message"] == (
+                "dracut and kernel-install are changing packages or boot files; wait until they "
+                "finish, then run the command again."
+            )
+    with open(host.env.log_path, encoding="utf-8") as f:
+        [_setup, line] = [line for line in f if "At work on boot files: " in line]
+    assert re.findall(r"\((\d+), ", line) == ["4711", "4720", "4731", "4732"]
 
 
 def test_bluevm_vfio_config_unreadable(hosts):
@@ -1840,7 +1919,7 @@ def test_bluevm_vfio_fallback_rescue(hosts):
 
 def test_bluevm_vfio_fallback_kernel(hosts):
     # Two kernels without a rescue entry: the one that does not run keeps
-    # its image, and the plan and the result say so
+    # its image, and the plan says so. It is the way back.
     host = hosts(rescue=False)
     old = host.read(_image(OLD))
     plan = host.plan("setup-vfio")
@@ -1848,8 +1927,7 @@ def test_bluevm_vfio_fallback_kernel(hosts):
     assert _keeps(OLD) in plan["notes"]
     assert _lasts(OLD) in plan["notes"]
     result = host.json(*SETUP)["result"]
-    notes = (RESTART, UNCHANGED, _lasts(OLD), MONITOR)
-    assert tuple(line for line in result["messages"] if line in notes) == notes
+    assert _after(result) == [PLUG_IN, *_recovery(_choose(OLD))]
     assert _fallbacks(host, result["txid"]) == (OLD, OLD)
     assert host.read(_image(OLD)) == old
     assert host.images(result["txid"]) == {NEW: "applied"}
@@ -1865,7 +1943,7 @@ def test_bluevm_vfio_fallback_none(hosts):
         assert _planned(plan) == [NEW]
     result = host.json(*SETUP)
     assert result["plan"]["warnings"] == [NONE_LEFT]
-    assert NONE_LEFT in result["result"]["messages"]
+    assert _after(result["result"]) == [PLUG_IN, *_recovery(ESCAPE)]
     assert _fallbacks(host, result["result"]["txid"]) == (None, None)
     assert NONE_LEFT in host.run("setup-vfio", "--yes")
     # The only kernel is built, also when a removed one still runs
@@ -1985,8 +2063,8 @@ def test_bluevm_vfio_fallback_image(hosts):
     host = hosts(rescue=False)
     host.build.write(_image(OLD), _plain(OLD, fakes.FakeImage.HOST_MODULES[:1]), mode=0o600)
     result = host.json(*SETUP)
-    for lines in (result["plan"]["notes"], result["result"]["messages"]):
-        assert [line for line in lines if line.startswith(OLD)] == [_stays(OLD)]
+    lines = result["plan"]["notes"]
+    assert [line for line in lines if line.startswith(OLD)] == [_stays(OLD)]
 
     host = hosts()
     host.build.remove("/boot/loader/entries/%s-0-rescue.conf" % fakes.MACHINE_ID)
@@ -2187,8 +2265,9 @@ def test_bluevm_vfio_apply(hosts):
     before = {kver: host.read(_image(kver)) for kver in (OLD, NEW)}
     result = host.json(*SETUP)["result"]
     assert result["state"] == "applied"
-    notes = (RESTART, UNCHANGED, MONITOR)
-    assert tuple(line for line in result["messages"] if line in notes) == notes
+    # What the plan has said already is not said again
+    assert _after(result) == [PLUG_IN, *RESCUE_FIRST]
+    assert not {RESTART, UNCHANGED, MONITOR} & set(result["messages"])
     txid = result["txid"]
     assert host.read(MODPROBE_CONF) == CONFIG
     assert host.read(DRACUT_CONF) == vfio.DRACUT_TEXT.encode()
@@ -2296,7 +2375,7 @@ def test_bluevm_vfio_apply_bound(hosts):
     host.reboot()
     host.build.write(_image(OLD), _plain(OLD), mode=0o600)
     assert not [note for note in host.plan("setup-vfio")["notes"] if "Restart to bind" in note]
-    assert host.json(*SETUP)["result"]["messages"][:2] == [UNCHANGED, MONITOR]
+    assert _after(host.json(*SETUP)["result"]) == [PLUG_IN, *RESCUE_FIRST]
     assert host.configured(OLD, NEW)
 
 
@@ -2798,7 +2877,10 @@ def test_bluevm_vfio_apply_busy(hosts):
     host.env.faults = _Hook("rename", _starts_dracut(host), path=DRACUT_CONF)
     host.env.sleep = lambda _seconds: host.build.remove("/proc/4242")
     result = host.json(*SETUP, wanted=RESTORED)["result"]
-    assert "dracut (pid 4242) is changing the boot files now." in " ".join(result["messages"])
+    assert result["messages"][0] == (
+        "The change failed: dracut is changing packages or boot files; wait until it finishes, "
+        "then run the command again."
+    )
     assert host.built() == []
     assert host.tree() == before
 
@@ -3750,7 +3832,7 @@ def test_bluevm_vfio_undo_way_back_stays(hosts):
         {"undo": "stay"},
         "Keep %s: it has no early binding and stays the fallback" % _image(OLD),
     )
-    assert _notes(host, "rollback", txid) == ["Restart required."]
+    assert _notes(host, "rollback", txid) == ["Restart required.", BOUND_AGAIN]
     details = host.plan("rollback", txid, "--abandon")["changes"][0]["details"]
     assert [line.split()[-1] for line in details if "dracut --force" in line] == [NEW]
     host.run("rollback", txid, "--yes")
@@ -3789,11 +3871,11 @@ def test_bluevm_vfio_undo_way_back_built(hosts, name, backup):
     notes = _notes(host, "rollback", txid)
     host.run("rollback", txid, "--yes")
     if backup == "there":
-        assert (undo, notes) == ("restore", ["Restart required."])
+        assert (undo, notes) == ("restore", ["Restart required.", BOUND_AGAIN])
         assert host.read(_image(OLD)) == _plain(OLD)
         assert host.configured(NEW)
     else:
-        assert (undo, notes) == ("rebuild", ["Restart required.", NO_MORE % OLD])
+        assert (undo, notes) == ("rebuild", ["Restart required.", BOUND_AGAIN, NO_MORE % OLD])
         assert host.configured(OLD, NEW)
 
 
@@ -5185,7 +5267,10 @@ RUN_SETUP = (
     'Run "sudo bluevm-host setup-vfio" and restart. The integrated GPU keeps driving the desktop.'
 )
 REBUILD = "Run 'sudo bluevm-host setup-vfio', then restart."
-NORMAL_BOOT = "Restart into the default boot entry."
+NORMAL_BOOT = (
+    "Restart into the default boot entry. If its screen stays dark, run "
+    '"sudo bluevm-host remove-vfio" here first.'
+)
 ASK_ROOT = (
     " If the default boot entry starts this boot again, run 'sudo bluevm-host check' for the "
     "reason."
@@ -6540,6 +6625,7 @@ def test_bluevm_vfio_binding_two_gpus(hosts):
 
 
 NOT_THE_ONE = "%s is not the passthrough GPU"
+HAS_MONITOR = "%s drives the monitor of this computer"
 
 
 def test_bluevm_vfio_binding_host_card(hosts):
@@ -6555,10 +6641,12 @@ def test_bluevm_vfio_binding_host_card(hosts):
 
     host = hosts(prepare=two)
     for each in host.both():
-        assert _titles(each) == [("error", BOUND), ("info", NOT_THE_ONE % second)]
+        assert _titles(each) == [("error", BOUND), ("info", HAS_MONITOR % second)]
         item = each.checks()[1]
         assert item["detail"].splitlines()[1:] == [
-            "It is the only graphics card that a monitor is connected to."
+            "It is the only graphics card that a monitor is connected to.",
+            "To give this card to a virtual machine, connect the monitor to another graphics card "
+            "first, then run 'sudo bluevm-host setup-vfio --gpu %s'." % second,
         ]
         assert (item["advice"], item["action"]) == (None, None)
     host.run(*SETUP, "--gpu", RTX)
@@ -6578,6 +6666,28 @@ def test_bluevm_vfio_binding_host_card(hosts):
     host.build.drm_connector("card2", "DP-1", "disconnected", second)
     host.build.write("/sys/class/drm/card3-Unknown-1/status", "connected\n")
     assert [item["status"] for item in host.checks()] == ["error", "error"]
+
+    # S5-R-02: as long as no file names a card, the one with the monitor can
+    # just as well be meant, and the detail says how it gets to a VM
+    def plug_into(card):
+        for each in ("card1", "card2"):
+            status = "connected\n" if each == card else "disconnected\n"
+            host.build.write("/sys/class/drm/%s-DP-1/status" % each, status)
+
+    host = hosts(prepare=two)
+    plug_into("card1")
+    for each in host.both():
+        assert _titles(each) == [
+            ("info", HAS_MONITOR % RTX),
+            ("error", BOUND.replace(RTX, second)),
+        ]
+    command = re.search("'sudo bluevm-host (.*)'", host.checks()[0]["detail"]).group(1).split()
+    assert command == ["setup-vfio", "--gpu", RTX]
+    assert _codes(host.plan(*command, wanted=REFUSED)) == ["no-host-display"]
+    plug_into("card2")
+    host.run(*command, "--yes")
+    host.reboot()
+    assert _titles(host) == [("ok", BOUND), ("info", RESCUE_LEFT), ("info", NOT_THE_ONE % second)]
 
 
 def test_bluevm_vfio_binding_only_card(hosts):
@@ -6678,10 +6788,12 @@ def test_bluevm_vfio_notes(hosts, monkeypatch):
     assert not host.record(again)["steps"][-1]["config_created"]
     assert _notes(host, "rollback", again) == ["Restart required.", NEUTRAL]
     host.run("rollback", again, "--yes")
-    # That of remove-vfio brings early binding back
-    removed = host.apply(*REMOVE)
-    assert _notes(host, "rollback", removed) == ["Restart required."]
-    host.run("rollback", removed, "--yes")
+    # That of remove-vfio brings early binding back, before and after it
+    result = host.json(*REMOVE)["result"]
+    assert _after(result) == []
+    removed = result["txid"]
+    assert _notes(host, "rollback", removed) == ["Restart required.", BOUND_AGAIN]
+    assert _after(host.json("rollback", removed, "--yes")["result"]) == [BOUND_AGAIN]
 
     # No note is part of what a person confirms
     argvs = (("remove-vfio",), ("rollback", first))
@@ -6700,6 +6812,322 @@ def test_bluevm_vfio_notes_one_file(hosts):
     assert _notes(host, "rollback", txid)[1:] == [BACK_TO_HOST, MANAGED]
     host.run("rollback", txid, "--yes")
     assert host.read(DRACUT_CONF) == vfio.DRACUT_TEXT.encode()
+
+
+def test_bluevm_vfio_notes_bound_again(hosts):
+    # A power cut in the middle of remove-vfio: its rollback gives the card
+    # to vfio-pci again, and says how to keep it
+    host = _crash(_set_up(hosts), REMOVE, "runner:after", path=DRACUT)
+    [txid] = [each for each in fakes.txid_dirs(host.env.root) if "remove-vfio" in each]
+    assert host.record(txid)["state"] == "applying"
+    host.reboot()
+    assert _notes(host, "rollback", txid) == ["Restart required.", BOUND_AGAIN]
+    assert _after(host.json("rollback", txid, "--yes")["result"]) == [BOUND_AGAIN]
+    host.reboot()
+    assert _drivers(host, RTX, AUDIO) == [VFIO, VFIO]
+
+
+def test_bluevm_vfio_notes_interrupts(hosts, monkeypatch):
+    # As the Host Check has it. No refusal: a new BIOS or kernel can bring it
+    # back. Another version of the check may not know it.
+    host = hosts()
+    warning = (
+        "Interrupt remapping is off, so no PCI device can be given to a VM. Update the firmware "
+        "(BIOS) of the motherboard. If it worked before a kernel update, choose the previous "
+        "kernel in the boot menu."
+    )
+    for state, warnings in (({}, []), (None, []), (True, []), (False, [warning])):
+        facts = {"group_count": 2}
+        if state != {}:
+            facts["remaps_interrupts"] = state
+        found = types.SimpleNamespace(**facts)
+        monkeypatch.setattr(hostinspect, "iommu_state", lambda _hostfs, found=found: found)
+        for each in host.both():
+            plan = each.plan("setup-vfio")
+            assert (plan["warnings"], plan["refusals"]) == (warnings, [])
+    # Also when there is nothing left to do
+    host.run(*SETUP)
+    host.reboot()
+    assert host.run(*SETUP).splitlines() == [NOTHING, warning]
+
+
+################
+# The way back #
+################
+
+
+def _history(host, txid):
+    """The end of "history" after the steps, without the list of files"""
+    lines = host.run("history", txid).splitlines()
+    lines = lines[: lines.index("Files:")]
+    return lines[lines.index("2. initramfs /boot: applied") + 1 :]
+
+
+def test_bluevm_vfio_recovery(hosts):
+    # What to do in front of a dark screen names an entry only when that
+    # entry starts, and only when its image leaves the card to the host
+    def no_title(build):
+        path = "/boot/loader/entries/%s-0-rescue.conf" % fakes.MACHINE_ID
+        with open(build.local(path), encoding="utf-8") as f:
+            text = f.read()
+        build.write(path, re.sub("(?m)^title .*$", "title", text))
+
+    def no_modules(build):
+        build.write("/boot/vmlinuz-0-rescue-" + fakes.MACHINE_ID, fakes.kernel_head(OLDEST), 0o755)
+
+    def no_driver(build):
+        build.write(RESCUE_IMAGE, fakes.FakeImage("rescue", modules=()).to_bytes(), 0o600)
+
+    assert bootargs.boot_menu_step().startswith("1. ")
+    cases = [(hosts(), RESCUE_FIRST), (hosts(rescue=False), _recovery(_choose(OLD)))]
+    for prepare in (no_title, no_modules, no_driver):
+        cases.append((hosts(prepare=prepare), _recovery(ESCAPE)))
+    cases.append((hosts(kernels=(NEW,), rescue=False), _recovery(ESCAPE)))
+    for host, wanted in cases:
+        result = host.json(*SETUP)["result"]
+        assert _after(result) == [PLUG_IN, *wanted]
+        assert _history(host, result["txid"])[-4:] == wanted
+
+
+def test_bluevm_vfio_recovery_history(hosts):
+    # "history" looks at the host as it is now
+    host = hosts()
+    txid = host.apply(*SETUP)
+    # Somebody makes a new rescue entry, which gets early binding
+    rescue = host.read(RESCUE_IMAGE)
+    host.build.write(RESCUE_IMAGE, host.read(_image(NEW)), mode=0o600)
+    assert _history(host, txid)[-4:] == _recovery(ESCAPE)
+    host.build.write(RESCUE_IMAGE, rescue, mode=0o600)
+    host.build.remove("/usr/lib/modules/" + OLD)
+    assert _history(host, txid)[-4:] == _recovery(ESCAPE)
+    # Once the change is undone there is no way back to show, and there is
+    # none for a remove-vfio
+    host = hosts(rescue=False)
+    txid = host.apply(*SETUP)
+    host.reboot()
+    removed = host.apply(*REMOVE)
+    assert "If the desktop" not in host.run("history", removed)
+    host.run("rollback", removed, "--yes")
+    assert _history(host, txid)[-4:] == _recovery(_choose(OLD))
+    assert "vfio-pci again" not in host.run("history", removed)
+    host.run("rollback", txid, "--yes")
+    assert "If the desktop" not in host.run("history", txid)
+
+
+#########################
+# While a command works #
+#########################
+
+READING = "Reading the boot images; this can take a minute."
+WAITING = "Waiting for dracut to finish, then the boot images are restored. Please wait."
+OTHERS = (
+    "Another program is working on the boot files. Waiting until it has finished, at most five "
+    "minutes."
+)
+
+
+def _building(kver, number=""):
+    return (
+        "Building the boot image for %s%s. This can take several minutes. Do not switch the "
+        "computer off." % (kver, number)
+    )
+
+
+def _restoring(kver):
+    return "Restoring the boot image of %s." % kver
+
+
+LOOK = "lsinitrd"
+
+
+@pytest.fixture(name="diary")
+def _diary(monkeypatch):
+    """
+    diary(host, *argv): what a run writes to stderr and what takes long in
+    it, in the order in which that happens: a LOOK into one or more images,
+    each call of dracut, and each image that comes to its place
+    """
+    write = hostcli.write_best_effort
+
+    def run(host, *argv, wanted=hostcli.EXIT_OK):
+        found = []
+        env = host.env
+
+        def told(stream, text):
+            if stream is env.stderr:
+                found.extend(text.splitlines())
+            write(stream, text)
+
+        def tool(name, words):
+            real = env.runner.handlers.get(name) or fakes.SIMULATORS[name](env)
+            return lambda argv, data: found.append(words(argv)) or real(argv, data)
+
+        def placed(point, path, _env, hit=env.faults.hit):
+            if point == "rename" and path.startswith("/boot/"):
+                found.append("rename " + path)
+            hit(point, path, _env)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(hostcli, "write_best_effort", told)
+            patch.setattr(env.faults, "hit", placed)
+            handlers = env.runner.handlers
+            patch.setitem(handlers, "lsinitrd", tool("lsinitrd", lambda argv: LOOK))
+            patch.setitem(handlers, "dracut", tool("dracut", lambda argv: "dracut " + argv[-1]))
+            host.run(*argv, wanted=wanted)
+        return [line for line, _same in itertools.groupby(found)]
+
+    return run
+
+
+def _builds(*kvers):
+    """How the images of ``kvers`` are built: only one image has no number"""
+    lines = []
+    for number, kver in enumerate(kvers, 1):
+        number = " (%d of %d)" % (number, len(kvers)) if len(kvers) > 1 else ""
+        lines += [_building(kver, number), "dracut " + kver, LOOK]
+    return lines
+
+
+def _restores(*kvers):
+    """How the backups of ``kvers`` are copied back"""
+    return [line for kver in kvers for line in (_restoring(kver), "rename " + _image(kver))]
+
+
+def test_bluevm_vfio_progress(hosts, diary):
+    # Each line comes right before what takes long
+    host = hosts()
+    assert diary(host, "setup-vfio", "--dry-run") == [READING, LOOK]
+    assert diary(host, *SETUP) == [READING, LOOK, *_builds(OLD, NEW)]
+    # With nothing to do, and in the check
+    assert diary(host, *SETUP) == [READING, LOOK]
+    check = ("check", "--setup-only")
+    assert diary(host, *check, wanted=hostcli.EXIT_CHECK_WARNINGS) == [READING, LOOK]
+    # One of the two images fits already, so only the other one is built
+    host.build.write(_image(OLD), _plain(OLD), mode=0o600)
+    assert diary(host, *SETUP) == [READING, LOOK, *_builds(OLD)]
+    # remove-vfio looks at the rescue image only
+    assert diary(host, *REMOVE) == [READING, LOOK, *_builds(OLD, NEW)]
+    # Without one its first look comes after a build, whose line covers it
+    host = hosts(kernels=(OLDEST, OLD, NEW), rescue=False)
+    assert diary(host, *SETUP) == [READING, LOOK, *_builds(OLD, NEW)]
+    assert diary(host, *REMOVE) == _builds(OLD, OLDEST, NEW)
+
+
+def test_bluevm_vfio_progress_undo(hosts, diary):
+    # A rollback copies the backups back
+    host = hosts()
+    host.run(*SETUP)
+    assert diary(host, *UNDO) == _restores(NEW, OLD)
+    # It builds the images that came with kernel updates
+    for updates in ((NEWER,), (NEWER, NEWEST)):
+        host = hosts()
+        host.run(*SETUP)
+        for kver in updates:
+            _update(host, kver)
+        lines = [line for line in diary(host, *UNDO) if line != LOOK]
+        builds = [line for line in _builds(*updates[::-1]) if line != LOOK]
+        assert lines == [READING, *_restores(NEW, OLD), *builds]
+    # A change that failed is undone in the same way
+    host = hosts()
+    host.dracut(None, "before")
+    lines = diary(host, *SETUP, wanted=RESTORED)
+    assert lines == [READING, LOOK, *_builds(OLD, NEW)[:-1], *_restores(OLD)]
+
+
+def test_bluevm_vfio_progress_silent(hosts, diary):
+    # A command that looks at no image says nothing, and a user cannot look
+    host = hosts()
+    txid = host.apply(*SETUP)
+    host.reboot()
+    for argv in (("setup-vfio", "--dry-run"), ("remove-vfio", "--dry-run"), ("history",)):
+        assert diary(host.user(), *argv) == []
+    assert host.user().binding()["status"] == "ok"
+    assert READING not in fakes.run_cli(host.user().env, ["check", "--setup-only"])[2]
+    for argv in (("history",), ("rollback", txid, "--dry-run"), ("test-other", "--dry-run")):
+        assert diary(host, *argv) == []
+
+
+def test_bluevm_vfio_progress_json(hosts, diary):
+    # The application gets the lines too, and can tell them from an error
+    host = hosts(kernels=(NEW,))
+    lines = [line for line in diary(host, *SETUP, "--json") if line != LOOK]
+    said = [READING, _building(NEW), "dracut " + NEW]
+    assert lines == [hostcli.PROGRESS_PREFIX + line for line in said[:2]] + said[2:]
+    [line, _rename] = diary(host, *UNDO, "--json")
+    assert line == hostcli.PROGRESS_PREFIX + _restoring(NEW)
+
+
+def test_bluevm_vfio_progress_others(hosts, diary):
+    # The wait for a dracut of somebody else can take minutes too
+    host = hosts()
+    host.run(*SETUP)
+    host.env.faults = _Hook(UNDO_IMAGES, lambda: _busy_builder(host, 30))
+    assert diary(host, *UNDO) == [OTHERS, *_restores(NEW, OLD)]
+
+
+def _signals(host, *signums, nth=1):
+    """The ``nth`` call of dracut gets these signals, as after Ctrl-C in a terminal"""
+    host.env.signal_guard = functools.partial(hostrun.SignalGuard, host.env)
+    real = fakes.FakeDracut(host.env)
+    calls = []
+
+    def dracut(argv, input_bytes):
+        calls.append(argv)
+        for signum in signums if len(calls) == nth else ():
+            signal.raise_signal(signum)
+        return real(argv, input_bytes)
+
+    host.env.runner.handlers["dracut"] = dracut
+
+
+def _stderr(host, *argv, wanted):
+    code, _out, err = fakes.run_cli(host.env, argv)
+    assert code == wanted, err
+    return err.splitlines()
+
+
+def test_bluevm_vfio_progress_signal(hosts):
+    # After Ctrl-C dracut goes on for a minute or more, and then the images
+    # are restored: one line says so at once, however often it is pressed
+    stops = "WARNING  Received %s; stopping at the next safe point"
+    host = hosts()
+    before = host.tree()
+    _signals(host, signal.SIGINT, signal.SIGTERM)
+    assert _stderr(host, *SETUP, wanted=RESTORED) == [
+        READING,
+        _building(OLD, " (1 of 2)"),
+        stops % "SIGINT",
+        WAITING,
+        stops % "SIGTERM",
+        _restoring(OLD),
+    ]
+    assert host.tree() == before
+    # The application sees it as well, without the line of the log
+    _signals(host, signal.SIGHUP, nth=2)
+    lines = _stderr(host, *SETUP, "--json", wanted=RESTORED)
+    said = [READING, _building(OLD, " (1 of 2)"), _building(NEW, " (2 of 2)"), WAITING]
+    said += [_restoring(NEW), _restoring(OLD)]
+    assert lines == [hostcli.PROGRESS_PREFIX + line for line in said]
+    assert host.tree() == before
+
+
+def test_bluevm_vfio_progress_signal_early(hosts):
+    # A signal while no dracut runs has nothing to wait for. In a rollback
+    # dracut starts all the same afterwards.
+    host = hosts()
+    host.env.signal_guard = functools.partial(hostrun.SignalGuard, host.env)
+    host.env.faults = _Hook(
+        "write", lambda: signal.raise_signal(signal.SIGINT), path="*/initramfs/%s.img" % OLD
+    )
+    assert WAITING not in _stderr(host, *SETUP, wanted=RESTORED)
+    host.env.faults = fakes.FaultPlan()
+    host.run(*SETUP)
+    _update(host)
+    host.env.faults = _Hook(UNDO_IMAGES, lambda: signal.raise_signal(signal.SIGINT))
+    lines = _stderr(host, *UNDO, wanted=hostcli.EXIT_OK)
+    assert lines[-4:] == [_restoring(NEW), _restoring(OLD), _building(NEWER), WAITING]
+    # What a run leaves for the next one
+    assert host.env.cancel_note is None
 
 
 ###########

@@ -544,6 +544,8 @@ class SignalGuard:
     def _handler(self, signum, _frame):
         self.env.cancel = signum
         log.warning("Received %s; stopping at the next safe point", signal_name(signum))
+        if self.env.cancel_note is not None:
+            self.env.progress(self.env.cancel_note, once=True)
 
     def __enter__(self):
         for signum in CANCEL_SIGNALS + IGNORED_SIGNALS:
@@ -998,6 +1000,11 @@ class HostEnv:
         # Set by the engine for operations that change kernel arguments or
         # the initramfs: returns the other programs that work on boot files
         self.package_scan = _nothing_busy
+        # Set by hostcli.main(): Output.progress()
+        self.progress = _no_progress
+        # What the user reads after a signal while a command works that runs
+        # to its end all the same
+        self.cancel_note = None
         self.runner = field("runner", lambda: RealRunner(self))
 
     def _stdin_isatty(self):
@@ -1099,6 +1106,10 @@ class HostEnv:
 def _nothing_busy():
     """The package_scan of a run that changes no boot files"""
     return []
+
+
+def _no_progress(_text, once=False, first=False):  # pylint: disable=unused-argument
+    """The progress of code that no command line runs, such as a check in the GUI"""
 
 
 def _code_dir():

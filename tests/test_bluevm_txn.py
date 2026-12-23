@@ -127,6 +127,7 @@ class Ops:
             )
 
         module.package_managers = package_managers
+        module.BOOT_FILE_PROGRAMS = hostinspect.BOOT_FILE_PROGRAMS
         module.container_state = hostinspect.container_state
         self.patch.setitem(sys.modules, name, module)
         return module
@@ -3656,6 +3657,9 @@ def test_bluevm_txn_rollback_confirmation(hosts):
             return obj["error"]["message"]
         return err
 
+    def interrupted():
+        raise KeyboardInterrupt
+
     for undo in (["rollback", txid], ["rollback", txid, "--abandon"]):
         env = make()
         text = unchanged(env, undo, hostcli.EXIT_NOT_CONFIRMED, None)
@@ -3676,6 +3680,17 @@ def test_bluevm_txn_rollback_confirmation(hosts):
             assert result == code
             assert "Apply these changes? [y/N] " in out
             assert (fakes.record_state(env.root, txid) == "applied") is bool(code)
+        # Ctrl-C at the question
+        env = make()
+        env.isatty = lambda: True
+        env.stdin.readline = interrupted
+        text = unchanged(env, undo, hostcli.EXIT_ERROR, None)
+        assert text == "\nInterrupted; nothing was changed.\n"
+        # Once the undo may have begun, nobody can say that
+        env.stdin.readline = lambda: "y\n"
+        env.signal_guard = interrupted
+        for argv in (undo, undo + ["--yes"]):
+            assert unchanged(env, argv, hostcli.EXIT_ERROR, None) == "\nInterrupted\n"
         env = make()
         obj = _json(env, *undo, "--yes", "--expect-plan", digest)
         assert obj["result"]["state"] == ("abandoned" if "--abandon" in undo else "rolled-back")
@@ -4613,17 +4628,20 @@ def test_bluevm_txn_package_manager_busy(hosts, ops):
     txid = _apply(env, *IMAGES)
     host = fakes.host_tree(env.root)
     known = fakes.txid_dirs(env.root)
-    inspection.busy = [(77, "dracut", None), (78, "grubby\x1b", "/usr/bin/grubby")]
-    for argv in (IMAGES, ("rollback", txid, "--yes")):
-        assert _refusals(env, *argv) == [
-            (
-                "package-manager",
-                "%s (pid %d) is changing packages or boot files; wait until it finishes, then "
-                "run the command again." % (name, pid),
-                "",
-            )
-            for name, pid in (("dracut", 77), ("grubby\\x1b", 78))
-        ]
+    # One refusal, which names each program once, by its own name
+    dracut = [(77, "dracut", None), (79, "dracut", "/usr/bin/bash")]
+    for busy, text in (
+        (dracut, "dracut is changing packages or boot files; wait until it finishes"),
+        (
+            [(78, "x\x1b", "/usr/bin/grubby (deleted)"), *dracut],
+            "dracut and grubby are changing packages or boot files; wait until they finish",
+        ),
+    ):
+        inspection.busy = busy
+        for argv in (IMAGES, ("rollback", txid, "--yes")):
+            assert _refusals(env, *argv) == [
+                ("package-manager", text + ", then run the command again.", "")
+            ]
     # The rpm lock alone tells whether a package manager installs something
     inspection.busy = []
     env.rpm_lock.busy = True
@@ -4694,7 +4712,7 @@ def test_bluevm_txn_real_inspection(hosts, ops):
     program(9, "kernel-install")
     [(code, message, _advice)] = _refusals(env, *IMAGES)
     assert code == "package-manager"
-    assert message.startswith("kernel-install (pid 9) is changing packages or boot files; ")
+    assert message.startswith("kernel-install is changing packages or boot files; ")
 
 
 def test_bluevm_txn_package_manager_appears(hosts, ops):
@@ -4709,7 +4727,7 @@ def test_bluevm_txn_package_manager_appears(hosts, ops):
 
     ops.plans["test-image"] = lambda env: _at_step(_image_plan(env), 1, "apply", dracut)
     out = _run(env, *IMAGES, wanted=hostcli.EXIT_FAILED_RESTORED)
-    assert "The change failed: dracut (pid 77) started to change packages or boot files." in out
+    assert "The change failed: dracut started to change packages or boot files." in out
     assert fakes.host_tree(env.root) == start
     # The backup is lost, so the undo has to call dracut itself
     inspection.busy = []

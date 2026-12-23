@@ -975,6 +975,24 @@ def test_bluevm_hostclient_bad_json(opt_in, stdout):  # pylint: disable=unused-a
     )
 
 
+def test_bluevm_hostclient_progress(opt_in):  # pylint: disable=unused-argument
+    # What bluevm-host says while it works is not why it ended
+    working = "".join(
+        hostcli.PROGRESS_PREFIX + line + "\n"
+        for line in ("Building the boot image for 7.1. This can take several minutes.", "Wait.")
+    )
+    for stderr, details in (
+        (working, ""),
+        ("MemoryError\n" + working, " Details: MemoryError"),
+        (working + "MemoryError\n" + working, " Details: MemoryError"),
+    ):
+        for result in _as_root(fakes.FakeSpawn(answers=[(-9, "", stderr)] * 3)):
+            assert result.stderr == stderr
+            assert result.message == (
+                "bluevm-host gave no usable answer (exit status -9)." + details
+            )
+
+
 def test_bluevm_hostclient_result():
     result = hostclient.HelperResult(0)
     assert [getattr(result, name) for name in hostclient.HelperResult.__slots__] == [
@@ -1157,6 +1175,21 @@ def test_bluevm_hostclient_fake_spawn(tmp_path, opt_in):  # pylint: disable=unus
         True,
         False,
     ]
+
+
+def test_bluevm_hostclient_reads_images(tmp_path, opt_in):  # pylint: disable=unused-argument
+    # The check of root says that it takes long, which is no error
+    env = fakes.make_env(tmp_path, connect=fakes.reference_connect())
+    fakes.SysfsBuilder(env.root, env).reference_host(fresh=False)
+    line = hostcli.PROGRESS_PREFIX + "Reading the boot images; this can take a minute.\n"
+    spawn = fakes.FakeSpawn(env)
+    answer = hostclient.preview("check", [], spawn=spawn, privileged=True)
+    assert (answer.stderr, answer.message) == (line, None)
+    titles = [result.title for result in hostclient.check_results(answer.data)]
+    assert "The rescue entry is the fallback" in titles
+    # A normal user cannot read them
+    answer = hostclient.preview("check", ["--setup-only"], spawn=spawn)
+    assert (answer.stderr, answer.message) == ("", None)
 
 
 def _hook_check(answer):

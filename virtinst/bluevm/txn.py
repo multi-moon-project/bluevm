@@ -480,6 +480,14 @@ class Step:
         """Translated lines for --abandon: what is there now, before and after"""
         return []
 
+    def restart_lines(self, env):  # pylint: disable=unused-argument
+        """
+        Translated lines that the result has after the one that asks for a
+        restart, and "history TXID" of an applied change at the end of the
+        steps
+        """
+        return []
+
     def history_lines(self):
         """
         Translated lines for "history TXID", besides the fields "before",
@@ -2072,7 +2080,7 @@ class _Run:
         env = self.env
         found = _hostinspect().package_managers(env)
         if found.busy:
-            return [_busy_refusal(pid, comm) for pid, comm, _exe in found.busy], []
+            return [busy_refusal(found.busy)], []
         try:
             self.stack.enter_context(env.rpm_lock())
         except hostrun.PackageManagerBusy:
@@ -2082,10 +2090,7 @@ class _Run:
                 "it finishes, then run the command again."
             )
             return [Refusal("package-manager", message, advice)], []
-        env.package_scan = lambda: [
-            "%s (pid %d)" % (printable(comm), pid)
-            for pid, comm, _exe in _hostinspect().package_managers(env).busy
-        ]
+        env.package_scan = lambda: busy_programs(_hostinspect().package_managers(env).busy)
         if not found.commands and not found.daemons:
             return [], []
         note = _(
@@ -2095,11 +2100,37 @@ class _Run:
         return [], [note]
 
 
-def _busy_refusal(pid, comm):
-    message = _(
-        "%(name)s (pid %(pid)d) is changing packages or boot files; wait until it finishes, "
-        "then run the command again."
-    ) % {"name": printable(comm), "pid": pid}
+def joined(names):
+    """ "a", "a and b" or "a, b and c" """
+    names = [str(name) for name in names]
+    if len(names) < 2:
+        return "".join(names)
+    return _("%(first)s and %(last)s") % {"first": ", ".join(names[:-1]), "last": names[-1]}
+
+
+def busy_programs(busy):
+    """
+    The names of the programs in PackageManagers.busy, each once: one dracut
+    is several processes, and kernel-install has some with another comm
+    """
+    if busy:
+        log.info("At work on boot files: %s", busy)
+    known = _hostinspect().BOOT_FILE_PROGRAMS
+    # The path of a program that was replaced ends with " (deleted)"
+    names = [(comm, os.path.basename(exe or "").partition(" ")[0]) for _pid, comm, exe in busy]
+    return sorted(known & {name for pair in names for name in pair})
+
+
+def busy_refusal(busy):
+    """The refusal "package-manager" for the programs in PackageManagers.busy"""
+    names = busy_programs(busy)
+    message = ngettext(
+        "%(names)s is changing packages or boot files; wait until it finishes, then run the "
+        "command again.",
+        "%(names)s are changing packages or boot files; wait until they finish, then run the "
+        "command again.",
+        len(names),
+    ) % {"names": joined(names)}
     return Refusal("package-manager", message)
 
 
@@ -2377,6 +2408,10 @@ def _step_messages(steps):
     return [message for step in steps for message in step.messages]
 
 
+def _restart_lines(env, steps):
+    return [line for step in steps for line in step.restart_lines(env)]
+
+
 #########
 # Apply #
 #########
@@ -2495,6 +2530,7 @@ def _apply_steps(env, run, tx, plan, notes):
     messages.append(_("Undo: %(command)s") % {"command": _rollback_command(tx.txid)})
     if plan.reboot_required:
         messages.append(_restart_message())
+        messages += _restart_lines(env, tx.steps)
     return TxResult(
         "applied",
         tx.txid,
@@ -2858,6 +2894,7 @@ def _run_rollback(env, run, found):
     messages = messages + [_("%(txid)s was rolled back.") % {"txid": tx.txid}] + signals
     if reboot:
         messages.append(_restart_message())
+        messages += _restart_lines(env, started)
     return TxResult(state, tx.txid, hostcli.EXIT_OK, messages, reboot_required=reboot)
 
 

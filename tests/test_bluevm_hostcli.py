@@ -17,8 +17,12 @@ import io
 import json
 import logging
 import os
+import select
 import subprocess
 import sys
+import threading
+import time
+import types
 
 import pytest
 
@@ -52,6 +56,9 @@ DEMO = "demo-change"
 DEMO_TARGET = "/etc/bluevm-demo.conf"
 DEMO_TXID = "20261221T101500Z-demo-change-0001"
 OTHER_DIGEST = "sha256:" + "0" * 64
+# What the check of root on the configured host says while it works
+READING = "Reading the boot images; this can take a minute.\n"
+UNCHANGED = "Interrupted; nothing was changed."
 
 
 ###########
@@ -688,6 +695,85 @@ def test_bluevm_hostcli_output(tmp_path):
         assert env.stderr.getvalue() == ("human\nproblem\n" if debug else "")
 
 
+def test_bluevm_hostcli_progress(tmp_path):
+    # Always on stderr, and with --json marked as no error
+    for json_mode, prefix in ((False, ""), (True, "progress: ")):
+        env = fakes.make_env(tmp_path)
+        out = hostcli.Output(env, json_mode=json_mode)
+        for text, kwargs in (
+            ("first", {"first": True}),
+            ("first", {"first": True}),
+            ("build \x1b", {}),
+            ("build \x1b", {}),
+            ("not first", {"first": True}),
+            ("wait", {"once": True}),
+            ("wait", {"once": True}),
+        ):
+            out.progress(text, **kwargs)
+        lines = ["first", "build \\x1b", "build \\x1b", "wait"]
+        assert env.stderr.getvalue() == "".join(prefix + line + "\n" for line in lines)
+        assert env.stdout.getvalue() == ""
+
+
+def test_bluevm_hostcli_progress_lost(tmp_path):
+    # Half a change is worse than a lost line, whatever the reason. A signal
+    # handler that writes to a stream in use gets a RuntimeError.
+    class Broken(io.StringIO):
+        def __init__(self, error):
+            super().__init__()
+            self.error = error
+
+        def write(self, _text):
+            raise self.error
+
+    errors = [OSError(number, "x") for number in (errno.EPIPE, errno.ENOSPC, errno.EIO)]
+    env = fakes.make_env(tmp_path)
+    out = hostcli.Output(env)
+    for error in (*errors, ValueError("closed"), RuntimeError("reentrant call")):
+        env.stderr = Broken(error)
+        out.progress("text")
+    env.stderr = None
+    out.progress("text")
+
+
+def test_bluevm_hostcli_progress_stopped(tmp_path):
+    # Ctrl+S stops a terminal until Ctrl+Q, and whoever writes to it waits.
+    # A change must not: it holds every lock.
+    env = fakes.make_env(tmp_path)
+    master, slave = os.openpty()
+
+    def press(key, stopped):
+        # The kernel acts on it a moment later
+        os.write(master, key)
+        deadline = time.monotonic() + 10
+        while bool(select.select([], [slave], [], 0)[1]) is stopped:
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+    def waits(text):
+        thread = threading.Thread(target=out.progress, args=(text,), daemon=True)
+        thread.start()
+        thread.join(5)
+        return thread.is_alive()
+
+    try:
+        with open(slave, "w", encoding="utf-8", closefd=False) as env.stderr:
+            out = hostcli.Output(env)
+            assert not waits("one")
+            press(b"\x13", True)
+            found = waits("two")
+            press(b"\x11", False)
+            assert not found
+            assert not waits("three")
+        said = b""
+        while not said.endswith(b"three\r\n") and select.select([master], [], [], 5)[0]:
+            said += os.read(master, 1024)
+        assert said == b"one\r\nthree\r\n"
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
 def test_bluevm_hostcli_confirm(tmp_path):
     answers = {
         "y": True,
@@ -739,12 +825,12 @@ def test_bluevm_hostcli_check(tmp_path, prepare, code, status, summary):
     env = _env(tmp_path / "text", prepare)
     result, out, err = fakes.assert_read_only(env, ["check"])
     assert result == code
-    assert err == ""
+    assert err == READING
     deadline = fakes.InlineDeadline()
     env = _env(tmp_path / "json", prepare, call_with_deadline=deadline)
     result, json_out, err = fakes.assert_read_only(env, ["check", "--json"])
     assert result == code
-    assert err == ""
+    assert err == hostcli.PROGRESS_PREFIX + READING
     obj = _one_json(json_out)
     assert set(obj) == CHECK_KEYS
     assert obj["format"] == 1
@@ -799,7 +885,7 @@ def test_bluevm_hostcli_check_setup_only(tmp_path, monkeypatch):
     assert code == hostcli.EXIT_OK
     assert out.startswith("blueVM host check\n\n[")
     assert out.splitlines()[-1].startswith("No problems found")
-    assert err == ""
+    assert err == READING
     monkeypatch.setattr(hostcli, "CHECK_PROVIDERS", [(__name__, "check_demo_info")])
     _PROVIDER_CALLS.clear()
     code, out, _err = fakes.assert_read_only(env, ["check", "--setup-only", "--json"])
@@ -859,11 +945,11 @@ def test_bluevm_hostcli_check_provider_interrupt(tmp_path, monkeypatch):
     env = fakes.make_env(tmp_path, connect=_refusing_connect(calls))
     monkeypatch.setattr(hostcli, "CHECK_PROVIDERS", [(__name__, "check_demo_interrupted")])
     code, out, err = fakes.run_cli(env, ["check", "--setup-only"])
-    assert (code, out, err) == (hostcli.EXIT_ERROR, "", "Interrupted\n")
+    assert (code, out, err) == (hostcli.EXIT_ERROR, "", UNCHANGED + "\n")
     code, out, err = fakes.run_cli(env, ["check", "--setup-only", "--json"])
     obj = _one_json(out)
     assert code == obj["exit"] == hostcli.EXIT_ERROR
-    assert obj["error"] == {"code": "error", "message": "Interrupted"}
+    assert obj["error"] == {"code": "error", "message": UNCHANGED}
     assert "results" not in obj
     assert err == ""
     monkeypatch.setattr(hostcli, "CHECK_PROVIDERS", [(__name__, "check_demo_crash")])
@@ -1215,12 +1301,33 @@ def test_bluevm_hostcli_unexpected_errors(tmp_path, demo):
     assert err.endswith("Details are in %s.\n" % (tmp_path / "bluevm-host.log"))
     with open(tmp_path / "bluevm-host.log", encoding="utf-8") as f:
         assert "Unexpected error" in f.read()
-    # An interrupt
+
+
+def test_bluevm_hostcli_interrupted(tmp_path, demo, monkeypatch):
+    # Ctrl-C before anything was changed: at any time before the question,
+    # and at the question, where the terminal has written "^C" behind it
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    env = fakes.make_env(tmp_path / "start")
     demo["inspect_error"] = KeyboardInterrupt()
-    code, out, err = fakes.run_cli(env, [DEMO, "--json"])
-    obj = _one_json(out)
-    assert code == obj["exit"] == hostcli.EXIT_ERROR
-    assert obj["error"]["message"] == "Interrupted"
+    code, out, err = fakes.assert_read_only(env, [DEMO, "--yes"])
+    assert (code, out, err) == (hostcli.EXIT_ERROR, "", UNCHANGED + "\n")
+    demo["inspect_error"] = None
+    env = fakes.make_env(tmp_path / "question", tty_answers=["y"])
+    monkeypatch.setattr(env.stdin, "readline", interrupted)
+    code, out, err = fakes.assert_read_only(env, [DEMO])
+    assert code == hostcli.EXIT_ERROR
+    assert out.endswith("Apply these changes? [y/N] ")
+    assert err == "\n" + UNCHANGED + "\n"
+    # Once the change has begun, nobody can say that
+    monkeypatch.setitem(demo, "applied", types.SimpleNamespace(append=interrupted))
+    env = fakes.make_env(tmp_path / "change", tty_answers=["y"])
+    code, _out, err = fakes.run_cli(env, [DEMO])
+    assert (code, err) == (hostcli.EXIT_ERROR, "\nInterrupted\n")
+    code, out, err = fakes.run_cli(env, [DEMO, "--yes", "--json"])
+    assert _one_json(out)["error"] == {"code": "error", "message": "Interrupted"}
+    assert (code, err) == (hostcli.EXIT_ERROR, "")
 
 
 def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
@@ -1232,7 +1339,7 @@ def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
     assert out.endswith("No problems found.\n")
     assert err == (
         "Running as root from /usr/share/virt-manager, which is not owned by root: "
-        "anyone who can write there can run commands as root.\n"
+        "anyone who can write there can run commands as root.\n" + READING
     )
     assert setup.calls == 1
     # Without root there is nothing to warn about
@@ -1242,7 +1349,7 @@ def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
     assert err == ""
     os.chmod(_local(env, fakes.CODE_DIR), 0o755)
     # The privileged log keeps the warning too, also for a --json run
-    # without --debug (the GUI), whose stderr stays empty
+    # without --debug (the GUI), whose stderr stays without it
     log_path = str(tmp_path / "bluevm-host.log")
     warning = "Running as root from /usr/share/virt-manager, which is not owned by root"
     runs = (
@@ -1260,7 +1367,7 @@ def test_bluevm_hostcli_untrusted_code_dir(tmp_path):
         if "--json" in argv:
             assert _one_json(out)["exit"] == hostcli.EXIT_OK
         if argv == ["check", "--setup-only", "--json"]:
-            assert err == ""
+            assert err == hostcli.PROGRESS_PREFIX + READING
         else:
             # Once: without --debug the log record stays off stderr, and with
             # it only the log record goes there
