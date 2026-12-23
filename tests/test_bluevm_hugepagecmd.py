@@ -2761,13 +2761,12 @@ def test_bluevm_hugepagecmd_check_capacity_warnings(tmp_path):
         "memory for 8192 pages of 2 MiB plus about 512 MiB for QEMU are needed; the host has 18 "
         "GiB available and must keep 2 GiB."
     )
-    # Once, although both need it, and the command of each
+    # Once, although both need it, and the commands as a choice (MEM-1)
     assert result.advice == (
         "Close applications or other VMs, or choose a profile with less memory. "
-        "Or reserve the pages right after a restart with 'sudo bluevm-host hugepages alloc "
-        "--profile default'. "
-        "Or reserve the pages right after a restart with 'sudo bluevm-host hugepages alloc "
-        "--profile balanced'."
+        "Or reserve the pages right after a restart with one of these commands: "
+        "'sudo bluevm-host hugepages alloc --profile default', "
+        "'sudo bluevm-host hugepages alloc --profile balanced'."
     )
     host.builder.meminfo(30 * GIB, 28 * GIB)
     (result,) = _capacity(host, None)
@@ -2843,6 +2842,39 @@ def test_bluevm_hugepagecmd_check_capacity_reserve(tmp_path, gib, page_kib, comm
     (result,) = _capacity(host, host.libvirt)
     assert "(low-memory)" in result.detail
     assert result.advice == "Close applications or other VMs."
+
+
+def test_bluevm_hugepagecmd_check_capacity_reserve_choice(tmp_path):
+    # Every command once and behind the other advice (MEM-1): "alloc" takes
+    # only one of them
+    host = Host(tmp_path, 32201008, 17 * GIB)
+    host.libvirt.domains = [
+        FakeDomain(uuid, name, xml=domain_xml(uuid, gib))
+        for uuid, name, gib in (
+            (UUID, "a", 24),
+            (OTHER, "b", 16),
+            (THIRD, "c", 64),
+            (FOURTH, "d", 16),
+        )
+    ]
+    (result,) = _capacity(host, host.libvirt)
+    assert re.findall(r"now \(([a-z-]+)\)", result.detail) == [
+        "low-memory",
+        "low-memory",
+        "host-too-small",
+        "low-memory",
+    ]
+    assert result.advice == (
+        "Close applications or other VMs. "
+        "Lower the memory of the VM in its details (both values). "
+        "Or reserve the pages right after a restart with one of these commands: "
+        "'sudo bluevm-host hugepages alloc --gib 24', "
+        "'sudo bluevm-host hugepages alloc --gib 16'."
+    )
+    host.builder.meminfo(32201008, 28 * GIB)
+    assert host.run("alloc", "--gib", "16", "-y")[0] == 0
+    code, out, _err = host.run("alloc", "--gib", "24", "-y")
+    assert (code, "Refused (manual-exists)" in out) == (8, True)
 
 
 @pytest.mark.parametrize(

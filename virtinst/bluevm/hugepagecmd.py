@@ -1225,6 +1225,8 @@ class _CapacityReport:
         self.lines = []
         self.warned = False
         self.advice = []
+        # The "alloc" for each start that lacks free memory
+        self.reserve = []
 
     def warn(self, text, *advice):
         self.warned = True
@@ -1232,6 +1234,20 @@ class _CapacityReport:
         for item in advice:
             if item is not None and item not in self.advice:
                 self.advice.append(item)
+
+    def advice_text(self):
+        """
+        What helps against the warnings, or None. Several commands are a
+        choice: "alloc" refuses a second reservation of the same page size.
+        """
+        advice = list(self.advice)
+        commands = ", ".join("'%s'" % command for command in self.reserve)
+        if len(self.reserve) == 1:
+            advice.append(_("Or reserve the pages right after a restart with %s.") % commands)
+        elif self.reserve:
+            text = _("Or reserve the pages right after a restart with one of these commands: %s.")
+            advice.append(text % commands)
+        return " ".join(advice) or None
 
     def add_start(self, what, memory_kib, page_kib, overhead_kib, uuid=None, profile=None):
         """
@@ -1255,8 +1271,10 @@ class _CapacityReport:
             close = _("Close applications or other VMs.")
             less = _("Lower the memory of the VM in its details (both values).")
         if fit.refusal == "low-memory":
-            reserve = self._reserve_advice(memory_kib, page_kib, profile)
-            self._warn_refused(what, fit.refusal, fit.refusal_text(), close, reserve)
+            self._warn_refused(what, fit.refusal, fit.refusal_text(), close)
+            command = self._reserve_command(memory_kib, page_kib, profile)
+            if command is not None and command not in self.reserve:
+                self.reserve.append(command)
             if pool.nr > pool.free:
                 used = _pages_text(pool.nr - pool.free, page_kib)
                 self.lines.append(_("In use now, for example by a running VM: %s.") % used)
@@ -1273,7 +1291,7 @@ class _CapacityReport:
             if fit.below_recommended:
                 self.warn(self._about(what, fit.recommended_text()), less)
 
-    def _reserve_advice(self, memory_kib, page_kib, profile):
+    def _reserve_command(self, memory_kib, page_kib, profile):
         """
         The "alloc" for the pages of this start, in whole GiB, and not for
         those of a bigger VM. None when it has no option for their size.
@@ -1288,7 +1306,7 @@ class _CapacityReport:
             if option is None:
                 return None
             command += " --page-size %s" % option
-        return _("Or reserve the pages right after a restart with '%s'.") % command
+        return command
 
     def _warn_refused(self, what, code, reason, *advice):
         text = _("a start would be refused now (%(code)s). %(reason)s")
@@ -1363,8 +1381,7 @@ def check_hugepages_capacity(env, conn):
     if report.warned:
         status = STATUS_WARNING
     detail = "\n".join(report.lines + ledgers + unknown)
-    advice = " ".join(report.advice) or None
-    results = [CheckResult(CHECK_CAPACITY, status, title, detail, advice)]
+    results = [CheckResult(CHECK_CAPACITY, status, title, detail, report.advice_text())]
     return results + _stale_results(stale, names) + _overcommit_results(env)
 
 
