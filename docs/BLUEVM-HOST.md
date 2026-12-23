@@ -192,15 +192,8 @@ Sekarang update Fedora yang menunggu boleh dipasang: restart dari desktop dan bi
 ### Langkah 8: Sambungkan DisplayPort, lalu buat VM
 
 1. Sambungkan RTX 3070 Ti ke monitor yang sama dengan kabel DisplayPort. PC boleh tetap menyala, dan kabel HDMI tetap terpasang. Kalau monitor tidak punya input DisplayPort, kabari Claude dulu.
-2. Fedora tetap tampil di input HDMI. Kalau layar gelap karena monitor pindah sendiri, pilih lagi input HDMI dengan tombol di monitor. Layar Windows nanti muncul di input DisplayPort. Bagian ini belum diuji di PC asli.
-3. Buka **Virtual Machine Manager** dan masukkan password Fedora Anda dalam 30 detik. Kalau muncul **Timeout was reached** (waktunya habis), klik dua kali baris **QEMU/KVM** dan coba lagi.
-4. Klik baris **QEMU/KVM**, lalu pilih menu **blueVM > New Windows VM...**. Jendela yang terbuka menuntun Anda (**Forward** berarti maju). Pilih yang berikut, dan biarkan sisanya seperti usulannya:
-   - **Balanced: 16 GiB for Windows** untuk memori; sisanya untuk Fedora.
-   - **Windows 11 ISO:** klik **Browse...**, lalu pilih file `Windows11…` di folder **Downloads**.
-   - **virtio-win ISO** (driver untuk VM): file `virtio-win…`, dengan cara yang sama.
-   - **Create a new disk in a storage pool** (buat disk baru di SSD Fedora). **Jangan memilih SSD 512 GB:** penjaga VM tidak melindunginya, dan isinya bisa tertimpa.
-   - **Fix Permissions...** (perbaiki izin) di halaman terakhir kalau ada, baru **Create** (buat).
-5. Tab **Setup** (penyiapan) lalu menuntun Anda menyalakan VM dan memasang Windows. Membukanya lagi nanti: klik baris **QEMU/KVM**, lalu menu **blueVM > Continue Setup...**. Panduan ini selesai di sini.
+2. Fedora tetap tampil di input HDMI. Kalau layar gelap karena monitor pindah sendiri, pilih lagi input HDMI dengan tombol di monitor. Selama dipasang, Windows tampil di sebuah jendela di Fedora; di input DisplayPort baru setelah driver NVIDIA terpasang di dalamnya. Bagian ini belum diuji di PC asli.
+3. Buat VM-nya dan pasang Windows dengan panduan [Membuat VM Windows 11](PANDUAN-WIZARD.md). Untuk memori, pilih **Balanced: 16 GiB for Windows** di sana; sisanya untuk Fedora. Panduan ini selesai di sini.
 
 Sebelum mengembalikan RTX ke Fedora, cabut kabel DisplayPort-nya. Kalau tidak, kotak login bisa muncul di layar yang tidak terlihat. Cabut juga kabel itu kalau jendela atau penunjuk mouse hilang di Windows asli.
 
