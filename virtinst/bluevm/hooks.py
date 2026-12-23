@@ -574,11 +574,13 @@ def _strays_change(found):
     )
 
 
+def _safe_dirs_text():
+    text = _("%(path)s and %(top)s must be directories, no links, that only root can change.")
+    return text % {"path": QEMU_D, "top": HOOKS_DIR}
+
+
 def _unsafe_refusal(found, advice=""):
-    fix = _(
-        "%(path)s and %(top)s must be directories, no links, that only root can change. Repair "
-        "that, then run the command again."
-    ) % {"path": QEMU_D, "top": HOOKS_DIR}
+    fix = _safe_dirs_text() + " " + _("Repair that, then run the command again.")
     return txn.Refusal("unsafe-path", found.unsafe, fix + advice)
 
 
@@ -1706,8 +1708,9 @@ def check_hook(env, _conn):
     if not found.readable:
         add(STATUS_INFO, _needs_root())
     elif found.unsafe is not None:
-        refusal = _unsafe_refusal(found)
-        add(STATUS_ERROR, refusal.message, refusal.advice)
+        # No button: install-hooks refuses until then
+        advice = _install_advice(env, _safe_dirs_text(), _("Repair that."))
+        add(STATUS_ERROR, found.unsafe, advice)
     else:
         packaged = packaged_hook(env)
         for problem in (_file_problem(env, found, packaged), _package_problem(packaged)):

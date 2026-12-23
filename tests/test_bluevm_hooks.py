@@ -758,6 +758,7 @@ def _container(build):
     build.write("/run/.containerenv", "")
 
 
+SAFE_DIRS = "%s and %s must be directories, no links, that only root can change. " % (QEMU_D, HOOKS)
 UNSAFE = {
     "link-hooks": _link(HOOKS, "/srv/hooks"),
     "link-qemu.d": _link(QEMU_D, "/srv/hooks"),
@@ -773,7 +774,7 @@ def test_bluevm_hooks_unsafe_path(hosts, command, name):
     env = hosts(UNSAFE[name])
     message, advice = _refusal(env, command, "unsafe-path")
     assert (HOOKS if name.endswith("-hooks") else QEMU_D) in message
-    assert "%s and %s must be directories, no links" % (QEMU_D, HOOKS) in advice
+    assert advice.startswith(SAFE_DIRS + "Repair that, then run the command again.")
     # The hook itself can still be removed by hand, which is said once
     assert advice.count("sudo rm -f %s" % HOOK) == (command == "remove-hooks")
 
@@ -2358,7 +2359,8 @@ def test_bluevm_hooks_check_hook_unsafe(hosts, name):
     [(status, text, advice, action, _note)] = _hook_results(hosts(UNSAFE[name]))
     assert (status, action) == (ERROR, None)
     assert (HOOKS if name.endswith("-hooks") else QEMU_D) in text
-    assert "must be directories, no links" in advice
+    # Nobody ran a command that could be run again
+    assert advice == SAFE_DIRS + "Repair that. " + INSTALL_ADVICE
 
 
 @pytest.mark.parametrize(
@@ -2425,6 +2427,7 @@ def test_bluevm_hooks_check_hook_unfinished(hosts, state):
         (_files(STRAY), "Run 'sudo bluevm-host remove-hooks', then "),
         (_hook_file(FOREIGN), "If nobody needs it, remove it with "),
         (broken_package, "If nobody needs it, remove it with "),
+        (UNSAFE["mode-hooks"], SAFE_DIRS + "Repair that. "),
     ):
         env = hosts(prepare)
         text = "{" if state == "invalid" else None
